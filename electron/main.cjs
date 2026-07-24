@@ -409,6 +409,9 @@ if (REMOTE_DEBUG_PORT) {
   app.commandLine.appendSwitch("remote-debugging-port", REMOTE_DEBUG_PORT);
   app.commandLine.appendSwitch("remote-allow-origins", "*");
 }
+if (process.env.CLIPIQ_DISABLE_GPU === "1") {
+  app.disableHardwareAcceleration();
+}
 
 protocol.registerSchemesAsPrivileged([
   {

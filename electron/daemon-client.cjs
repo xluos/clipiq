@@ -36,6 +36,29 @@ function tokenPath() {
   return path.join(daemonStorageDir(), ".daemon.token");
 }
 
+function endpointPath() {
+  return path.join(daemonStorageDir(), ".daemon.endpoint");
+}
+
+function dialOptions() {
+  try {
+    const endpoint = fsSync.readFileSync(endpointPath(), "utf8").trim();
+    const separator = endpoint.indexOf(":");
+    const network = endpoint.slice(0, separator);
+    const address = endpoint.slice(separator + 1);
+    if (network === "tcp") {
+      const portSeparator = address.lastIndexOf(":");
+      const host = address.slice(0, portSeparator);
+      const port = Number(address.slice(portSeparator + 1));
+      if (host && Number.isInteger(port) && port > 0) return { host, port };
+    }
+    if (network === "unix" && address) return { socketPath: address };
+  } catch {
+    // endpoint 文件不存在时兼容旧版 daemon 的固定 Unix socket。
+  }
+  return { socketPath: socketPath() };
+}
+
 let cachedToken = null;
 
 function readToken() {
@@ -58,7 +81,7 @@ function authHeaders() {
 function request(method, urlPath, body) {
   return new Promise((resolve, reject) => {
     const opts = {
-      socketPath: socketPath(),
+      ...dialOptions(),
       path: urlPath,
       method,
       headers: authHeaders(),
@@ -154,7 +177,7 @@ function registerClientSync() {
   try {
     const body = JSON.stringify({ id: clientId(), name: CLIENT_NAME, pid: process.pid });
     const req = http.request({
-      socketPath: socketPath(),
+      ...dialOptions(),
       path: "/api/clients/register",
       method: "POST",
       headers: { ...authHeaders(), "Content-Length": Buffer.byteLength(body) },
@@ -182,7 +205,7 @@ function deregisterClientSync() {
   try {
     const body = JSON.stringify({ id: registeredClientId });
     const req = http.request({
-      socketPath: socketPath(),
+      ...dialOptions(),
       path: "/api/clients/deregister",
       method: "POST",
       headers: { ...authHeaders(), "Content-Length": Buffer.byteLength(body) },
@@ -329,7 +352,7 @@ function downloadModel(modelId, onProgress) {
     }
 
     const opts = {
-      socketPath: socketPath(),
+      ...dialOptions(),
       path: `/models/${encodeURIComponent(modelId)}/download?progressInterval=3000`,
       method: "POST",
       headers: { ...authHeaders(), "Accept": "text/event-stream" },
@@ -469,7 +492,7 @@ function downloadBinary(kind, onProgress) {
     }
 
     const opts = {
-      socketPath: socketPath(),
+      ...dialOptions(),
       path: `/api/binaries/${encodeURIComponent(kind)}/download`,
       method: "POST",
       headers: { ...authHeaders(), "Accept": "text/event-stream" },
@@ -579,7 +602,7 @@ function transcribe(audioBuffer, options = {}) {
     const body = Buffer.concat(parts);
 
     const reqOpts = {
-      socketPath: socketPath(),
+      ...dialOptions(),
       path: "/v1/audio/transcriptions",
       method: "POST",
       headers: {
