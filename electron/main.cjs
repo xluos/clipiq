@@ -123,7 +123,9 @@ const {
   createAnalysisProxyDescriptor,
 } = require("./editing/analysis-proxy");
 const { exportEditPlanPackage } = require("./editing/exporters/package-exporter");
+const { exportJianyingDraft } = require("./editing/exporters/jianying-exporter");
 const { analyzeAudioBeatSource } = require("./editing/audio-beat-runtime");
+const { inspectCubeLut } = require("./editing/color-lut");
 const { synthesizeSystemVoiceover } = require("./editing/voiceover-runtime");
 const {
   buildAnalysisEvidenceQualityReport,
@@ -9496,6 +9498,65 @@ app.whenReady().then(async () => {
     };
   });
 
+  ipcMain.handle("editPlans:exportJianyingDraft", async (_event, payload = {}) => {
+    const planId = String(payload.planId || "").trim();
+    if (!planId) throw new Error("导出剪映草稿需要 planId");
+    const plan = getEditPlanRepository().get(planId);
+    if (!plan) throw new Error(`EditPlan 不存在: ${planId}`);
+    if (!plan.validation?.valid) {
+      throw new Error("EditPlan 未通过校验，不能导出剪映草稿");
+    }
+    const environment = detectEditingAppEnvironment({
+      platform: process.platform,
+      homeDir: os.homedir(),
+    });
+    const installation = environment.installations.find((item) =>
+      item.kind === "jianying"
+      && item.readable
+      && item.compatibility === "verified");
+    const draftRoot = environment.draftRoots.find((item) =>
+      item.kind === "jianying"
+      && item.exists
+      && item.isDirectory
+      && item.readable
+      && item.writable);
+    if (!installation || !draftRoot || !environment.exporterReady) {
+      throw new Error(
+        "当前剪映版本或草稿目录尚未通过导出验证，请先在设置中运行剪辑软件环境探测",
+      );
+    }
+    const now = new Date();
+    const stamp = [
+      now.getFullYear(),
+      String(now.getMonth() + 1).padStart(2, "0"),
+      String(now.getDate()).padStart(2, "0"),
+      "-",
+      String(now.getHours()).padStart(2, "0"),
+      String(now.getMinutes()).padStart(2, "0"),
+    ].join("");
+    const requestedName = String(payload.projectName || "").trim();
+    const projectName = requestedName
+      || `ClipIQ ${stamp} ${plan.id.slice(-8)}`;
+    const pythonScriptPath = app.isPackaged
+      ? path.join(process.resourcesPath, "python", "export-jianying-draft.py")
+      : path.join(__dirname, "export-jianying-draft.py");
+    const result = await exportJianyingDraft(plan, {
+      draftRoot: draftRoot.path,
+      projectName,
+      pythonScriptPath,
+    });
+    return {
+      ok: true,
+      ...result,
+      target: {
+        name: installation.name,
+        version: installation.version || null,
+        build: installation.build || null,
+        appPath: installation.appPath,
+      },
+    };
+  });
+
   ipcMain.handle("editPlans:evaluate", async (_event, payload = {}) => {
     const planId = String(payload.planId || "").trim();
     if (!planId) throw new Error("复审剪辑脚本需要 planId");
@@ -10587,6 +10648,28 @@ app.whenReady().then(async () => {
         : {}),
       taskIds: analyzedSources.flatMap((item) =>
         item.taskId ? [item.taskId] : []),
+    };
+  });
+
+  ipcMain.handle("editPlans:selectLut", async (_event, payload = {}) => {
+    const planId = String(payload.planId || "").trim();
+    const sourcePlan = getEditPlanRepository().get(planId);
+    if (!sourcePlan) throw new Error(`EditPlan 不存在: ${planId}`);
+    const result = await dialog.showOpenDialog({
+      title: "选择 3D LUT",
+      properties: ["openFile"],
+      filters: [{ name: "3D LUT", extensions: ["cube"] }],
+    });
+    if (result.canceled || !result.filePaths?.[0]) return { cancelled: true };
+    const lut = await inspectCubeLut(result.filePaths[0]);
+    const applied = await applyEditPlanAction(planId, {
+      type: "set_lut",
+      lut,
+    });
+    return {
+      cancelled: false,
+      ...applied,
+      lut,
     };
   });
 

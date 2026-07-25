@@ -94,6 +94,40 @@ describe("EditPlan 结构化反馈", () => {
     ]));
   });
 
+  it("加载和移除 LUT 都产生可恢复的新版本", () => {
+    const original = sourcePlan();
+    const withLut = applyEditPlanFeedback(original, {
+      type: "set_lut",
+      lut: {
+        kind: "cube_3d",
+        sourcePath: "/luts/log-to-rec709.cube",
+        name: "log-to-rec709.cube",
+        size: 33,
+        fileSize: 1_024,
+        mtimeMs: 1,
+        sha256: "b".repeat(64),
+      },
+    }, {
+      newPlanId: "plan-lut",
+      now: 2,
+      sourceExists: () => true,
+    });
+    expect(withLut.color?.lut?.name).toBe("log-to-rec709.cube");
+    expect(withLut.parentPlanId).toBe(original.id);
+    expect(original.color).toBeUndefined();
+
+    const removed = applyEditPlanFeedback(withLut, {
+      type: "set_lut",
+      lut: null,
+    }, {
+      newPlanId: "plan-without-lut",
+      now: 3,
+      sourceExists: () => true,
+    });
+    expect(removed.color).toBeUndefined();
+    expect(removed.parentPlanId).toBe(withLut.id);
+  });
+
   it("删除与重排产生新版本，不修改来源版本，并同步字幕时间", () => {
     const original = sourcePlan();
     const firstTrack = original.tracks[0];

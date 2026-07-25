@@ -1405,6 +1405,16 @@ export type EditScriptReviewState = {
   completedAt?: number;
 };
 
+export type ColorLutConfig = {
+  kind: "cube_3d";
+  sourcePath: string;
+  name: string;
+  size: number;
+  fileSize: number;
+  mtimeMs: number;
+  sha256: string;
+};
+
 export type EditPlan = {
   id: string;
   version: 1;
@@ -1416,6 +1426,9 @@ export type EditPlan = {
     width: number;
     height: number;
     fps: number;
+  };
+  color?: {
+    lut?: ColorLutConfig;
   };
   targetDurationUs: number;
   actualDurationUs: number;
@@ -1485,6 +1498,7 @@ export type EditFeedbackAction =
   }
   | { type: "set_voiceover"; voiceover: AudioClip }
   | { type: "remove_voiceover"; audioClipId: string }
+  | { type: "set_lut"; lut: ColorLutConfig | null }
   | {
     type: "set_transition";
     fromClipId: string;

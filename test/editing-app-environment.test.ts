@@ -256,7 +256,7 @@ describe("剪映 / CapCut 环境只读探测", () => {
       platform: "win32",
       detectedAt: 456,
       readiness: "ready_for_spike",
-      exporterReady: false,
+      exporterReady: true,
       installations: [{
         kind: "jianying",
         name: "剪映专业版",
@@ -265,7 +265,7 @@ describe("剪映 / CapCut 环境只读探测", () => {
         version: "11.1.0",
         build: "11.1.0.14287",
         readable: true,
-        compatibility: "unverified",
+        compatibility: "verified",
       }],
     });
     expect(report.draftRoots).toEqual(expect.arrayContaining([
@@ -279,9 +279,8 @@ describe("剪映 / CapCut 环境只读探测", () => {
         projectCount: 1,
       }),
     ]));
-    expect(report.issues).toEqual(expect.arrayContaining([
-      expect.objectContaining({ code: "TARGET_VERSION_UNVERIFIED" }),
-    ]));
+    expect(report.issues.some((issue) =>
+      issue.code === "TARGET_VERSION_UNVERIFIED")).toBe(false);
     expect(report.issues.some((issue) =>
       issue.code === "PLATFORM_UNSUPPORTED")).toBe(false);
   });

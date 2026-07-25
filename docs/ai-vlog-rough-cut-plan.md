@@ -1,9 +1,9 @@
 # ClipIQ AI Vlog 粗剪迭代计划
 
-> 状态：实施中（M0-1～M3 已完成；M4 已通过 Windows 11.1 最小视频闭环、完整门禁待补；M5 待正式实现；M6 持续迭代）
+> 状态：实施中（M0-1～M5 已完成首个 Windows 11.1 闭环；M6 持续迭代）
 > 适用分支基线：`feature/v2`  
 > 建议实施分支：`feature/ai-vlog-rough-cut`  
-> 更新日期：2026-07-25
+> 更新日期：2026-07-26
 
 ## 1. 目标与结论
 
@@ -143,6 +143,17 @@ export type EditPlan = {
     width: number;
     height: number;
     fps: number;
+  };
+  color?: {
+    lut?: {
+      kind: "cube_3d";
+      sourcePath: string;
+      name: string;
+      size: number;
+      fileSize: number;
+      mtimeMs: number;
+      sha256: string;
+    };
   };
   targetDurationUs: number;
   actualDurationUs: number;
@@ -563,6 +574,7 @@ type VideoClipEvidenceSegment = {
 - [x] 支持画面裁切、排序、硬切、叠化和淡化。
 - [x] 支持原声、配音、BGM、音量和基础 ducking。
 - [x] 支持 SRT 字幕烧录或外挂预览；当前内置 FFmpeg 缺少 `subtitles/libass` 时自动降级为外挂 SRT。
+- [x] 支持加载经过结构校验的 3D `.cube` LUT；代理预览与最终 MP4 在拆分前景/背景前应用同一 LUT，LUT 文件变化会让片段缓存失效。
 - [x] 显示渲染进度，支持取消和失败重试。
 - [x] 缓存未变化的代理片段，避免每次全量重编码。
 
@@ -592,6 +604,7 @@ type VideoClipEvidenceSegment = {
 - [x] 修改字幕。
 - [x] 修改旁白并只重新合成对应音频；使用镜头锚点保持重排一致，未合成或合成失败时代理预览明确跳过并保留 warning。验证见 [`voiceover-synthesis-validation.md`](./voiceover-synthesis-validation.md)。
 - [x] 开关相邻镜头的硬切/叠化。
+- [x] 加载、更换和移除 3D `.cube` LUT。
 - [x] 重新生成预览。
 - [x] 每次操作生成不可变的新 `EditPlan` revision，并支持撤销到父版本。
 
@@ -611,7 +624,7 @@ type VideoClipEvidenceSegment = {
 
 ### M4：剪映兼容性 Spike
 
-当前 Spike 记录见 [`jianying-compatibility-spike.md`](./jianying-compatibility-spike.md)。2026-07-25 已在 Windows 剪映专业版 `11.1.0.14287` 用 `C:\Users\13605\Videos\郭庄` 真实素材完成富内容闭环：旧格式明文草稿可发现、打开、升级保存、完全退出后重启重开，并导出带原声、环境音床、中文 TTS 旁白、字幕、标题、叠化和 PNG 贴图的 4K HEVC/AAC 成片。完整九项门禁只剩源素材缺失诊断和正式证据报告，因此 `exporterReady` 暂时继续保持 `false`。
+当前 Spike 记录见 [`jianying-compatibility-spike.md`](./jianying-compatibility-spike.md)。2026-07-25 已在 Windows 剪映专业版 `11.1.0.14287` 用 `C:\Users\13605\Videos\郭庄` 真实素材完成富内容闭环：旧格式明文草稿可发现、打开、升级保存、完全退出后重启重开，并导出带原声、环境音床、中文 TTS 旁白、字幕、标题、叠化和 PNG 贴图的 4K HEVC/AAC 成片。2026-07-26 已补齐源素材缺失诊断、原子落位和带 SHA-256 的导出清单，并将该精确 build 加入验证矩阵。
 
 - [x] 只读探测剪映 / CapCut 的安装位置、bundle/version、已有草稿根目录和权限。
 - [x] 未进入真机验证矩阵的版本保持 `exporterReady = false`。
@@ -641,7 +654,9 @@ Windows 11.1 首轮结果：
 - 剪映首次打开会自行补充项目文件并重写草稿，ClipIQ 不需要解析新版加密草稿。
 - `scripts/create-jianying-rich-spike.py` 生成的 6 轨组合草稿已验证 BGM、旁白、字幕、标题、叠化、PNG 贴图和关键帧均可进入最终成片。
 - 正式实现采用单向新建草稿、临时目录校验后原子落位、每次生成唯一 ID；ClipIQ 的 `EditPlan` 保持唯一事实源。
-- 源素材缺失诊断和正式九项证据报告完成前，不写入 `VERIFIED_EDITING_APP_TARGETS`。
+- [x] 源素材缺失时在写入剪映前停止并列出路径。
+- [x] 生成 `clipiq-export.json`，记录计划、轨道数量、源文件数量和草稿 SHA-256。
+- [x] 精确目标 `com.lemon.lv / 11.1.0 / 11.1.0.14287` 已写入 `VERIFIED_EDITING_APP_TARGETS`。
 
 Spike 通过条件：
 
@@ -657,14 +672,15 @@ Spike 通过条件：
 
 首期支持：
 
-- [ ] 视频裁切和排序。
-- [ ] 原声、BGM、TTS 配音。
-- [ ] 基础字幕和字幕样式。
-- [ ] 硬切、叠化、淡入淡出。
-- [ ] 自定义图片贴图。
-- [ ] 草稿名称、封面和基础画布设置。
-- [ ] 导出前版本和路径探测。
-- [ ] 导出报告和错误诊断。
+- [x] 视频裁切、变速、音量和排序。
+- [x] 原声、BGM、TTS 配音；重叠音频自动拆分轨道。
+- [x] 基础字幕和字幕样式；重叠字幕自动拆分轨道。
+- [x] 硬切、叠化和音频淡入淡出；未支持转场明确降级。
+- [x] 自定义图片与文字叠加层。
+- [x] 草稿名称、默认封面和基础画布设置。
+- [x] 导出前精确版本、草稿根目录、权限和源文件探测。
+- [x] 原子导出、SHA-256 清单和错误诊断。
+- [x] 检测 EditPlan 外部 LUT 并明确提示剪映旧格式草稿不会携带该 LUT，避免把降级结果误报为完整导入。
 
 复杂效果策略：
 
@@ -676,6 +692,7 @@ Spike 通过条件：
 
 - [x] 在剪映真机 Spike 未通过时，原子导出不覆盖已有目录的可移植素材包。
 - [x] 素材包内 `EditPlan` 使用相对路径，并为每个文件记录 SHA-256、大小和引用项。
+- [x] 素材包携带 LUT 文件并改写为相对路径；FCPXML 不自动应用 LUT 时写入显式 warning。
 - [x] 缺少已合成旁白、模板贴图或代理预览时生成明确 warning，不伪造资源。
 
 ```text

@@ -8,6 +8,7 @@ import type {
   EditPackageExportResult,
   EditPlanPreview,
   EditReplacementCandidate,
+  JianyingDraftExportResult,
 } from "../electron-api";
 import { useTaskQueueStore } from "../stores/tasks";
 import {
@@ -45,6 +46,7 @@ import {
   Trash2,
   Music2,
   Mic2,
+  Palette,
   Sparkles,
   ClipboardCheck,
 } from "lucide-react";
@@ -311,10 +313,16 @@ function StudioEditorScreen() {
   const [exportingVideo, setExportingVideo] = useState(false);
   const [videoExportPath, setVideoExportPath] = useState("");
   const [videoExportError, setVideoExportError] = useState("");
+  const [exportingJianying, setExportingJianying] = useState(false);
+  const [jianyingExportResult, setJianyingExportResult] =
+    useState<JianyingDraftExportResult | null>(null);
+  const [jianyingExportError, setJianyingExportError] = useState("");
   const [renderingPreview, setRenderingPreview] = useState(false);
   const [subtitleMode, setSubtitleMode] = useState<"burn" | "external">("burn");
   const [musicBusy, setMusicBusy] = useState(false);
   const [musicError, setMusicError] = useState("");
+  const [lutBusy, setLutBusy] = useState(false);
+  const [lutError, setLutError] = useState("");
   const [scriptReviewBusy, setScriptReviewBusy] = useState(false);
   const [scriptReviewError, setScriptReviewError] = useState("");
   const tasksById = useTaskQueueStore((state) => state.tasksById);
@@ -656,6 +664,29 @@ function StudioEditorScreen() {
     }
   };
 
+  const exportJianyingDraft = async () => {
+    const planId = currentPlan?.id || session?.currentEditPlanId;
+    if (!planId || !window.videoAnalyzer?.exportEditPlanJianyingDraft) {
+      setJianyingExportError("当前环境不能导出剪映草稿");
+      return;
+    }
+    setJianyingExportError("");
+    setJianyingExportResult(null);
+    setExportingJianying(true);
+    try {
+      const result = await window.videoAnalyzer.exportEditPlanJianyingDraft({
+        planId,
+      });
+      setJianyingExportResult(result);
+    } catch (error) {
+      setJianyingExportError(
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
+      setExportingJianying(false);
+    }
+  };
+
   const selectMusic = async () => {
     const planId = currentPlan?.id || session?.currentEditPlanId;
     if (!planId || !window.videoAnalyzer?.selectEditPlanMusic || !session) {
@@ -683,6 +714,36 @@ function StudioEditorScreen() {
       setMusicError(error instanceof Error ? error.message : String(error));
     } finally {
       setMusicBusy(false);
+    }
+  };
+
+  const selectLut = async () => {
+    const planId = currentPlan?.id || session?.currentEditPlanId;
+    if (!planId || !window.videoAnalyzer?.selectEditPlanLut || !session) {
+      setLutError("当前环境不能加载 LUT");
+      return;
+    }
+    setLutError("");
+    setLutBusy(true);
+    try {
+      const result = await window.videoAnalyzer.selectEditPlanLut({ planId });
+      if (!("plan" in result)) return;
+      const nextSteps = editPlanToStudioSteps(result.plan, assetProjects);
+      setCurrentPlan(result.plan);
+      setVariantPlans((current) => replaceVariantBranch(current, result.plan));
+      setPreview(null);
+      upsertSession({
+        ...session,
+        steps: nextSteps,
+        missingShots: collectMissingShots(nextSteps),
+        currentEditPlanId: result.plan.id,
+        output: { kind: "draft" },
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      setLutError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLutBusy(false);
     }
   };
 
@@ -818,6 +879,14 @@ function StudioEditorScreen() {
         >
           <Download className="w-3 h-3" strokeWidth={1.5} />
           {exportingPackage ? "导出中…" : "导出素材包"}
+        </button>
+        <button
+          onClick={exportJianyingDraft}
+          disabled={!currentPlan || exportingJianying}
+          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-slate-300 dark:border-slate-700 text-[12.5px] text-slate-700 dark:text-slate-300 disabled:opacity-50"
+        >
+          <Scissors className="w-3 h-3" strokeWidth={1.5} />
+          {exportingJianying ? "导出中…" : "导出剪映草稿"}
         </button>
         <button
           onClick={exportVideo}
@@ -1185,6 +1254,26 @@ function StudioEditorScreen() {
               {videoExportError}
             </div>
           )}
+          {jianyingExportResult && (
+            <div className="mb-3 rounded-md border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-2">
+              <div className="text-[12px] text-emerald-800 dark:text-emerald-200">
+                剪映草稿已导出 · {jianyingExportResult.videoClipCount} 个镜头
+              </div>
+              <div className="mt-1 break-all text-[10.5px] font-mono text-emerald-700 dark:text-emerald-300">
+                {jianyingExportResult.draftPath}
+              </div>
+              {jianyingExportResult.warnings.map((warning) => (
+                <div key={warning} className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">
+                  {warning}
+                </div>
+              ))}
+            </div>
+          )}
+          {jianyingExportError && (
+            <div className="mb-3 rounded-md border border-amber-200 dark:border-amber-900/50 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-300">
+              {jianyingExportError}
+            </div>
+          )}
           {exportResult && (
             <div className="mb-3 rounded-md border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-2">
               <div className="text-[12px] text-emerald-800 dark:text-emerald-200">
@@ -1545,6 +1634,56 @@ function StudioEditorScreen() {
                 {assetProjects.find((p) => p.id === usedAssetIds[0])?.videoName || "—"}
               </div>
               <div className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400 mt-1">已选 {usedAssetIds.length} 条素材</div>
+            </div>
+          )}
+
+          {currentPlan && (
+            <div className="rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-3 mb-3">
+              <div className="flex items-center gap-1.5 text-[10.5px] font-mono tracking-wider uppercase text-slate-500 dark:text-slate-400">
+                <Palette className="w-3 h-3" strokeWidth={1.5} />
+                色彩 LUT
+              </div>
+              {currentPlan.color?.lut ? (
+                <>
+                  <div className="mt-2 rounded-md bg-slate-50 dark:bg-slate-950/70 px-2 py-1.5">
+                    <div className="truncate text-[12px] font-mono text-slate-900 dark:text-slate-100">
+                      {currentPlan.color.lut.name}
+                    </div>
+                    <div className="mt-0.5 text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
+                      3D CUBE · {currentPlan.color.lut.size}³
+                    </div>
+                  </div>
+                  <div className="mt-2 flex items-center gap-1.5">
+                    <button
+                      onClick={selectLut}
+                      disabled={lutBusy || Boolean(editingAction)}
+                      className="h-7 px-2 rounded-md border border-slate-300 dark:border-slate-700 text-[11.5px] text-slate-600 dark:text-slate-300 disabled:opacity-50"
+                    >
+                      {lutBusy ? "加载中…" : "更换"}
+                    </button>
+                    <button
+                      onClick={() => applyFeedback({ type: "set_lut", lut: null })}
+                      disabled={lutBusy || Boolean(editingAction)}
+                      className="h-7 px-2 rounded-md text-[11.5px] text-red-600 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50"
+                    >
+                      移除
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <button
+                  onClick={selectLut}
+                  disabled={lutBusy || Boolean(editingAction)}
+                  className="mt-2 h-8 w-full rounded-md border border-slate-300 dark:border-slate-700 text-[12px] text-slate-700 dark:text-slate-300 disabled:opacity-50"
+                >
+                  {lutBusy ? "加载中…" : "加载 .cube"}
+                </button>
+              )}
+              {lutError && (
+                <div className="mt-2 text-[11px] text-amber-700 dark:text-amber-300">
+                  {lutError}
+                </div>
+              )}
             </div>
           )}
 

@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type {
   AudioClip,
   CaptionCue,
+  ColorLutConfig,
   EditPlan,
   EditTransition,
   OverlayItem,
@@ -18,7 +19,7 @@ import {
 import { getOverlayTemplate } from "./overlay-templates";
 
 const US_PER_SECOND = 1_000_000;
-const PROXY_RENDERER_VERSION = 6;
+const PROXY_RENDERER_VERSION = 7;
 
 export type ProxySubtitleMode = "external" | "burn" | "none";
 
@@ -422,6 +423,7 @@ export function buildProxySegmentArgs(
   outputPath: string,
   spec: ProxyVideoSpec,
   hasAudio: boolean,
+  lut?: ColorLutConfig,
 ): string[] {
   const durationUs = clipDurationUs(clip);
   if (durationUs <= 0) throw new Error(`片段 ${clip.id} 的时长无效`);
@@ -429,6 +431,7 @@ export function buildProxySegmentArgs(
   const preparedVideoFilters = [
     cropFilter(clip),
     "setpts=(PTS-STARTPTS)/" + clip.speed.toFixed(6),
+    lut ? `lut3d=file='${escapeSubtitleFilterPath(lut.sourcePath)}'` : null,
   ].filter(Boolean);
   const foregroundFilters = [
     `scale=trunc(iw*${fitScale}/2)*2:trunc(ih*${fitScale}/2)*2`,
@@ -843,6 +846,7 @@ export async function renderEditPlanProxy(
     [...new Set([
       ...clips.map((clip) => clip.sourcePath),
       ...audioTrack(plan).flatMap((clip) => clip.sourcePath ? [clip.sourcePath] : []),
+      ...(plan.color?.lut?.sourcePath ? [plan.color.lut.sourcePath] : []),
     ])].map(sourceFingerprint),
   );
   const renderDigest = digest({
@@ -911,9 +915,14 @@ export async function renderEditPlanProxy(
   for (const [index, clip] of clips.entries()) {
     ensureNotAborted(options.signal);
     const fingerprint = fingerprints.find((item) => item.sourcePath === clip.sourcePath);
+    const lutFingerprint = plan.color?.lut
+      ? fingerprints.find((item) => item.sourcePath === plan.color?.lut?.sourcePath)
+      : undefined;
     const segmentDigest = digest({
       clip,
       fingerprint,
+      color: plan.color,
+      lutFingerprint,
       spec,
       rendererVersion: PROXY_RENDERER_VERSION,
     });
@@ -934,7 +943,7 @@ export async function renderEditPlanProxy(
     try {
       await runProcess(
         options.ffmpegPath,
-        buildProxySegmentArgs(clip, tempPath, spec, hasAudio),
+        buildProxySegmentArgs(clip, tempPath, spec, hasAudio, plan.color?.lut),
         {
           signal: options.signal,
           expectedDurationUs: clipDurationUs(clip),

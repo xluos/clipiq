@@ -127,6 +127,34 @@ export type EditPackageExportResult = {
   warnings: EditPackageExportWarning[];
 };
 
+export type JianyingDraftExportResult = {
+  ok: true;
+  cancelled: false;
+  projectName: string;
+  draftPath: string;
+  draftContentPath: string;
+  manifestPath: string;
+  planId: string;
+  durationUs: number;
+  width: number;
+  height: number;
+  fps: number;
+  trackCount: number;
+  videoClipCount: number;
+  audioClipCount: number;
+  captionCount: number;
+  overlayCount: number;
+  sourceFileCount: number;
+  draftContentSha256: string;
+  warnings: string[];
+  target: {
+    name: string;
+    version: string | null;
+    build: string | null;
+    appPath: string;
+  };
+};
+
 export type RuntimeStatus = {
   ffmpeg: string | null;
   ffprobe: string | null;
@@ -614,6 +642,10 @@ declare global {
           };
         }
       >;
+      exportEditPlanJianyingDraft: (payload: {
+        planId: string;
+        projectName?: string;
+      }) => Promise<JianyingDraftExportResult>;
       evaluateEditPlan: (payload: {
         planId: string;
         round?: number;
@@ -669,6 +701,18 @@ declare global {
           taskIds?: string[];
           analysis: AudioBeatAnalysis;
           analyses?: AudioBeatAnalysis[];
+          plan: EditPlan;
+          event: EditFeedbackEvent;
+        }
+      >;
+      selectEditPlanLut: (payload: {
+        planId: string;
+      }) => Promise<
+        | { cancelled: true }
+        | {
+          cancelled: false;
+          ok: true;
+          lut: NonNullable<NonNullable<EditPlan["color"]>["lut"]>;
           plan: EditPlan;
           event: EditFeedbackEvent;
         }

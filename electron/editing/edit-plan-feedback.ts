@@ -534,6 +534,29 @@ export function applyEditPlanFeedback(
       }
       break;
     }
+    case "set_lut": {
+      if (action.lut == null) {
+        delete plan.color;
+        break;
+      }
+      const lut = structuredClone(action.lut);
+      if (
+        lut.kind !== "cube_3d"
+        || !lut.sourcePath
+        || !lut.name.trim()
+        || !Number.isInteger(lut.size)
+        || lut.size < 2
+        || lut.size > 256
+        || !Number.isSafeInteger(lut.fileSize)
+        || lut.fileSize <= 0
+        || !Number.isFinite(lut.mtimeMs)
+        || !/^[a-f0-9]{64}$/.test(lut.sha256)
+      ) {
+        throw new Error("3D LUT 配置无效");
+      }
+      plan.color = { lut };
+      break;
+    }
     case "set_transition": {
       const leftIndex = video.items.findIndex((clip) => clip.id === action.fromClipId);
       if (

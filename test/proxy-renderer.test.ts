@@ -171,6 +171,29 @@ describe("FFmpeg 代理规格", () => {
     expect(filters).toContain("setpts=(PTS-STARTPTS)/0.966667");
     expect(filters).toContain("atempo=0.966667");
   });
+
+  it("在拆分背景与前景前应用 3D LUT，并转义 Windows 路径", () => {
+    const spec = proxyVideoSpecForCanvas({ width: 1920, height: 1080, fps: 30 });
+    const args = buildProxySegmentArgs(
+      clip(),
+      "/cache/lut.mp4",
+      spec,
+      true,
+      {
+        kind: "cube_3d",
+        sourcePath: "C:\\LUTs\\Log to Rec709.cube",
+        name: "Log to Rec709.cube",
+        size: 33,
+        fileSize: 1024,
+        mtimeMs: 1,
+        sha256: "a".repeat(64),
+      },
+    );
+    const filters = args[args.indexOf("-filter_complex") + 1];
+    expect(filters).toContain(
+      "lut3d=file='C\\:\\\\LUTs\\\\Log to Rec709.cube',split=2[bgsrc][fgsrc]",
+    );
+  });
 });
 
 describe("代理字幕", () => {

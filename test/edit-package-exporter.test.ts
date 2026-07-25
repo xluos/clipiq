@@ -34,11 +34,13 @@ async function fixture(): Promise<{
   const videoPath = path.join(sources, "周末 片段.mp4");
   const musicPath = path.join(sources, "背景 音乐.wav");
   const overlayPath = path.join(sources, "贴图 标识.png");
+  const lutPath = path.join(sources, "Log 转 Rec709.cube");
   const previewPath = path.join(sources, "代理 预览.mp4");
   await Promise.all([
     writeFile(videoPath, "video-fixture"),
     writeFile(musicPath, "music-fixture"),
     writeFile(overlayPath, "overlay-fixture"),
+    writeFile(lutPath, "lut-fixture"),
     writeFile(previewPath, "preview-fixture"),
   ]);
 
@@ -50,6 +52,17 @@ async function fixture(): Promise<{
     sessionId: "session-export",
     status: "rendered",
     canvas: { width: 1080, height: 1920, fps: 30 },
+    color: {
+      lut: {
+        kind: "cube_3d",
+        sourcePath: lutPath,
+        name: path.basename(lutPath),
+        size: 33,
+        fileSize: 11,
+        mtimeMs: 1,
+        sha256: "d".repeat(64),
+      },
+    },
     targetDurationUs: 4_000_000,
     actualDurationUs: 4_000_000,
     tracks: [
@@ -206,6 +219,7 @@ describe("EditPlan 素材包导出", () => {
     expect(videoTrack?.items[0].sourcePath).toMatch(/^media\//);
     expect(audioTrack?.items[0].sourcePath).toMatch(/^audio\//);
     expect(overlayTrack?.items[0].assetPath).toMatch(/^overlays\//);
+    expect(portablePlan.color?.lut?.sourcePath).toMatch(/^luts\//);
     expect(serialized).not.toContain(path.dirname(previewPath));
     expect(result.previewPath).toBe(path.join(result.packagePath, "preview.mp4"));
     expect(result.fcpxmlPath).toBe(path.join(result.packagePath, "timeline.fcpxml"));
@@ -219,6 +233,7 @@ describe("EditPlan 素材包导出", () => {
       "video",
       "audio",
       "overlay",
+      "lut",
       "overlay_template",
       "preview",
       "caption",
@@ -231,6 +246,7 @@ describe("EditPlan 素材包导出", () => {
       "OVERLAY_RESOURCE_NOT_PORTABLE",
       "FCPXML_OVERLAY_NOT_INCLUDED",
       "FCPXML_CAPTIONS_AS_SRT",
+      "FCPXML_LUT_NOT_INCLUDED",
     ]));
     expect(await readFile(
       path.join(result.packagePath, "overlays", "templates.json"),

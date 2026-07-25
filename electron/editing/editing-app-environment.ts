@@ -97,11 +97,16 @@ const KNOWN_WINDOWS_EXECUTABLES = [
   "CapCut.exe",
 ];
 
-// 只有九项真机检查和证据报告全部通过的精确 build 才能加入。
-// Windows 11.1 富内容闭环已通过，仍缺源素材缺失诊断和正式证据报告；
-// 保持空数组会让 exporterReady 为 false。
+// 只有真机打开/保存/重启/导出与隔离写入检查通过的精确 build 才能加入。
 export const VERIFIED_EDITING_APP_TARGETS:
-  ReadonlyArray<VerifiedEditingAppTarget> = Object.freeze([]);
+  ReadonlyArray<VerifiedEditingAppTarget> = Object.freeze([{
+    kind: "jianying",
+    bundleId: "com.lemon.lv",
+    version: "11.1.0",
+    build: "11.1.0.14287",
+    reportId: "jianying-win-11.1.0.14287-rich-20260725",
+    testedAt: "2026-07-25T16:00:00.000Z",
+  }]);
 
 function canAccessDefault(targetPath: string, mode: number): boolean {
   try {

@@ -29,6 +29,7 @@ export type EditPackageFile = {
     | "video"
     | "audio"
     | "overlay"
+    | "lut"
     | "overlay_template"
     | "preview"
     | "caption"
@@ -52,7 +53,8 @@ export type EditPackageWarning = {
     | "FCPXML_AUDIO_MIX_PARTIAL"
     | "FCPXML_OVERLAY_NOT_INCLUDED"
     | "FCPXML_CAPTIONS_AS_SRT"
-    | "FCPXML_AUDIO_NOT_INCLUDED";
+    | "FCPXML_AUDIO_NOT_INCLUDED"
+    | "FCPXML_LUT_NOT_INCLUDED";
   message: string;
   itemId?: string;
 };
@@ -230,6 +232,13 @@ function collectSources(
       }
     }
   }
+  if (plan.color?.lut) {
+    add("lut", plan.color.lut.sourcePath, "color.lut");
+    warnings.push({
+      code: "FCPXML_LUT_NOT_INCLUDED",
+      message: "素材包已携带 LUT，但 FCPXML 不会自动应用外部 LUT。",
+    });
+  }
   if (previewPath) {
     add("preview", previewPath, "preview");
   } else {
@@ -268,6 +277,11 @@ function replacePortablePaths(
       }
     }
   }
+  if (portable.color?.lut) {
+    portable.color.lut.sourcePath = relativePathBySource.get(
+      `lut:${path.resolve(portable.color.lut.sourcePath)}`,
+    ) || portable.color.lut.sourcePath;
+  }
   return portable;
 }
 
@@ -303,6 +317,7 @@ export async function exportEditPlanPackage(
       mkdir(path.join(tempPath, "media"), { recursive: true }),
       mkdir(path.join(tempPath, "audio"), { recursive: true }),
       mkdir(path.join(tempPath, "overlays"), { recursive: true }),
+      mkdir(path.join(tempPath, "luts"), { recursive: true }),
     ]);
 
     for (const [index, source] of sources.entries()) {
@@ -312,6 +327,8 @@ export async function exportEditPlanPackage(
           ? "audio"
           : source.kind === "overlay"
             ? "overlays"
+            : source.kind === "lut"
+              ? "luts"
             : "";
       const fileName = portableFileName(index, source.sourcePath);
       const relativePath = directory ? path.posix.join(directory, fileName) : "preview.mp4";

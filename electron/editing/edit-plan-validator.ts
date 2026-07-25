@@ -446,6 +446,27 @@ export function validateEditPlan(
   if (!validIntegerTime(plan.actualDurationUs)) {
     add(target, "error", "INVALID_ACTUAL_DURATION", "实际时长必须是非负整数微秒。", "actualDurationUs");
   }
+  const lut = plan.color?.lut;
+  if (lut) {
+    if (
+      lut.kind !== "cube_3d"
+      || !lut.sourcePath
+      || !lut.name?.trim()
+      || !Number.isInteger(lut.size)
+      || lut.size < 2
+      || lut.size > 256
+      || !Number.isSafeInteger(lut.fileSize)
+      || lut.fileSize <= 0
+      || !Number.isFinite(lut.mtimeMs)
+      || !/^[a-f0-9]{64}$/.test(lut.sha256)
+    ) {
+      add(target, "error", "INVALID_COLOR_LUT", "3D LUT 配置无效。", "color.lut");
+    } else if (options.sourceExists && !options.sourceExists(lut.sourcePath)) {
+      add(target, "error", "COLOR_LUT_NOT_FOUND", "LUT 文件不存在。", "color.lut.sourcePath", {
+        sourcePath: lut.sourcePath,
+      });
+    }
+  }
   const variant = plan.provenance?.variant;
   if (variant) {
     if (

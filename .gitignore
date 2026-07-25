@@ -6,6 +6,8 @@ build/*
 dist/
 release/
 coverage/
+**/__pycache__/
+**/*.pyc
 
 # electron 侧 TS 渐进迁移:.ts 的编译产物(同名 .js/.js.map)不入库。
 # *.test.js 是真源码(vitest 跑),用否定规则排除在忽略之外。
