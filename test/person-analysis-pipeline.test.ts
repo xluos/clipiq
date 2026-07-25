@@ -29,7 +29,9 @@ function provider(
   return {
     descriptor: providerDescriptor,
     getReadiness: vi.fn(async () =>
-      ready === true ? { ready: true } : { ready: false, reason: ready }),
+      ready === true
+        ? { ready: true as const }
+        : { ready: false as const, reason: ready }),
     analyzeFrames: vi.fn(async () => analyses),
   };
 }

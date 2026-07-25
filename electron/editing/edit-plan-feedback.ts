@@ -600,6 +600,12 @@ export function applyEditPlanFeedback(
   plan.parentPlanId = sourcePlan.id;
   plan.revision = (sourcePlan.revision || 1) + 1;
   plan.status = "draft";
+  plan.provenance.scriptReview = {
+    status: "pending",
+    round: 0,
+    maxRounds: sourcePlan.provenance.scriptReview?.maxRounds || 3,
+    targetScore: sourcePlan.provenance.scriptReview?.targetScore || 85,
+  };
   reflowPlan(plan);
   refreshBeatSyncSuggestions(plan);
   const validation = validateEditPlan(plan, {

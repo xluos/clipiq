@@ -52,6 +52,7 @@ export type CompileEditPlanOptions = {
   generatedAt: number;
   plannerProvider?: string;
   plannerModel?: string;
+  storyOutline?: EditPlan["provenance"]["storyOutline"];
   variant?: EditPlan["provenance"]["variant"];
   evidenceQuality?: AnalysisEvidenceQualityReport;
   maxClipDurationUs?: number;
@@ -83,6 +84,7 @@ function stablePlannerDigest(
     methodologyIds: [...new Set(options.methodologyIds || [])].sort(),
     minimumIdentityConfidence: options.minimumIdentityConfidence,
     variant: options.variant,
+    storyOutline: options.storyOutline,
     evidenceQuality,
     selections,
     voiceovers: options.voiceovers || [],
@@ -621,6 +623,9 @@ export function compileEditPlan(
         selections,
         voiceover: options.voiceovers || [],
       },
+      ...(options.storyOutline
+        ? { storyOutline: structuredClone(options.storyOutline) }
+        : {}),
       ...(options.variant ? { variant: structuredClone(options.variant) } : {}),
       ...(options.evidenceQuality ? { evidenceQuality: options.evidenceQuality } : {}),
     },

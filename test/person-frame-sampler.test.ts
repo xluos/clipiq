@@ -6,6 +6,7 @@ function shot(id: string, startSec: number, endSec: number): Shot {
   return {
     id,
     videoId: "video-a",
+    assetProjectId: "video-a",
     shotIndex: 1,
     startSec,
     endSec,

@@ -14,8 +14,15 @@ import type {
   AppConfig,
   Collection,
   EditPlan,
+  EditScriptArtifact,
+  EditScriptReviewReport,
   EditFeedbackAction,
   EditFeedbackEvent,
+  MaterialAudit,
+  RenderedPreviewAnalysis,
+  UsefulContentInventory,
+  UsefulRetentionMetrics,
+  VlogReviewReport,
   OverlayTemplateDefinition,
   LocalFitLevel,
   MachineSpecs,
@@ -163,6 +170,10 @@ export type InspectedVideo = {
   rotation?: number;
   orientation: "landscape" | "portrait" | "square";
   hasAudio: boolean;
+  videoCodec?: string;
+  pixelFormat?: string;
+  bitsPerRawSample?: number;
+  bitRate?: number;
 };
 
 export type DownloadedVideo = InspectedVideo & {
@@ -540,6 +551,11 @@ declare global {
         videoIds?: string[];
         methodologyIds?: string[];
         maximumCandidates?: number;
+        curatorChunkSize?: number;
+        minimumUsefulContentRecall?: number;
+        preferredSourceCoverage?: number;
+        autoExtendTargetDuration?: boolean;
+        reviewFeedback?: string[];
         minimumIdentityConfidence?: number;
         personIds?: string[];
         speakerIds?: string[];
@@ -560,6 +576,12 @@ declare global {
         variantGroupId?: string;
         candidateCount: number;
         rejectedCount: number;
+        plannerCandidateCount: number;
+        storyOutline?: import("./types").EditPlanStoryOutline;
+        usefulContentInventory: UsefulContentInventory;
+        usefulRetention?: UsefulRetentionMetrics;
+        materialAudit?: MaterialAudit;
+        targetDurationAdjusted: boolean;
         evidenceQuality: AnalysisEvidenceQualityReport;
       }>;
       getEditPlanPreview: (planId: string) => Promise<EditPlanPreview | null>;
@@ -570,6 +592,67 @@ declare global {
         ok: true;
         taskId?: string;
         preview: EditPlanPreview;
+      }>;
+      exportEditPlanVideo: (payload: {
+        planId: string;
+        destinationPath?: string;
+      }) => Promise<
+        | { cancelled: true }
+        | {
+          cancelled: false;
+          ok: true;
+          outputPath: string;
+          bytes: number;
+          durationUs: number;
+          width: number;
+          height: number;
+          fps: number;
+          audioTarget: {
+            integratedLoudnessLufs: number;
+            truePeakDbtp: number;
+            loudnessRangeLu: number;
+          };
+        }
+      >;
+      evaluateEditPlan: (payload: {
+        planId: string;
+        round?: number;
+        maxRounds?: number;
+        targetScore?: number;
+        minimumUsefulContentRecall?: number;
+      }) => Promise<{
+        ok: true;
+        plan: EditPlan;
+        script: EditScriptArtifact;
+        review: EditScriptReviewReport;
+        inventory: UsefulContentInventory;
+        decision: {
+          promote: boolean;
+          passed: boolean;
+          reason: string;
+        };
+      }>;
+      iterateEditPlan: (payload: {
+        planId: string;
+        maxRounds?: number;
+        targetScore?: number;
+        minimumUsefulContentRecall?: number;
+      }) => Promise<{
+        ok: true;
+        run: {
+          id: string;
+          initialPlanId: string;
+          bestPlanId: string;
+          status: "passed" | "converged" | "limit_reached";
+          iterations: Array<{
+            round: number;
+            planId: string;
+            scriptSha256: string;
+            review: EditScriptReviewReport;
+          }>;
+        };
+        bestPlan: EditPlan;
+        bestReview: EditScriptReviewReport | null;
       }>;
       exportEditPlanPackage: (payload: {
         planId: string;
@@ -681,6 +764,17 @@ declare global {
       analyzeVideoShots: (payload: { videoId: string; filePath: string; durationSec: number }) => Promise<{
         ok: true;
         shots: Shot[];
+        analysisProxy?: {
+          proxied: boolean;
+          fromCache: boolean;
+          reasons: string[];
+          outputPath: string | null;
+          spec: {
+            longEdge: number;
+            fps: number;
+            crf: number;
+          };
+        };
       }>;
 
       // 导出

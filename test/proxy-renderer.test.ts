@@ -3,9 +3,11 @@ import type { EditPlan, VideoClip } from "../src/types";
 import {
   buildProxyAssemblyArgs,
   buildAudioMixArgs,
+  buildProxyFinalizeArgs,
   buildProxySegmentArgs,
   collectProxyCaptions,
   collectProxyWarnings,
+  finalVideoSpecForCanvas,
   proxyVideoSpecForCanvas,
   serializeAss,
   serializeSrt,
@@ -108,15 +110,53 @@ describe("FFmpeg 代理规格", () => {
       "-t", "4.000000",
       "-i", "/素材/周末 01.mp4",
       "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+      "-map_metadata", "-1",
       "-c:v", "libx264",
       "-c:a", "aac",
       "/cache/segment.mp4",
     ]));
+    expect(args.filter((item) => item === "-t")).toHaveLength(3);
+    expect(args[args.lastIndexOf("-t") + 1]).toBe("4.000000");
     const filters = args[args.indexOf("-filter_complex") + 1];
     expect(filters).toContain("crop=900:1600:20:30");
-    expect(filters).toContain("scale=720:1280");
-    expect(filters).toContain("pad=720:1280");
+    expect(filters).toContain("split=2[bgsrc][fgsrc]");
+    expect(filters).toContain(
+      "[bgsrc]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,gblur=sigma=28:steps=2",
+    );
+    expect(filters).toContain(
+      "scale=trunc(iw*min(720/iw\\,1280/ih)/2)*2:trunc(ih*min(720/iw\\,1280/ih)/2)*2",
+    );
+    expect(filters).not.toContain("force_divisible_by");
+    expect(filters).not.toContain("pad=720:1280");
+    expect(filters).toContain("overlay=(W-w)/2:(H-h)/2");
     expect(filters).toContain("[1:a:0]");
+  });
+
+  it("正式导出保留画布分辨率并限制到 4K", () => {
+    expect(finalVideoSpecForCanvas({ width: 1920, height: 1080, fps: 29.97 })).toEqual(
+      expect.objectContaining({ width: 1920, height: 1080, fps: 30 }),
+    );
+    expect(finalVideoSpecForCanvas({ width: 1080, height: 1920, fps: 30 })).toEqual(
+      expect.objectContaining({ width: 1080, height: 1920, fps: 30 }),
+    );
+    expect(finalVideoSpecForCanvas({ width: 7680, height: 4320, fps: 120 })).toEqual(
+      expect.objectContaining({ width: 3840, height: 2160, fps: 60 }),
+    );
+  });
+
+  it("最终输出统一响度且不重复编码画面", () => {
+    const args = buildProxyFinalizeArgs(
+      "/cache/input.mp4",
+      "/cache/output.mp4",
+      proxyVideoSpecForCanvas({ width: 1920, height: 1080, fps: 30 }),
+    );
+    expect(args).toEqual(expect.arrayContaining([
+      "-c:v", "copy",
+      "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
+      "-c:a", "aac",
+      "-ar", "48000",
+      "-ac", "2",
+    ]));
   });
 
   it("卡点轻微变速同时作用于画面和原声", () => {
@@ -326,6 +366,7 @@ describe("代理时间线转场", () => {
     const filters = args?.[args.indexOf("-filter_complex") + 1] || "";
     expect(filters).toContain("xfade=transition=fade:duration=0.500000:offset=3.500000");
     expect(filters).toContain("acrossfade=d=0.500000");
+    expect(args).toEqual(expect.arrayContaining(["-t", "7.500000"]));
     expect(validateEditPlan(currentPlan).valid).toBe(true);
   });
 

@@ -997,7 +997,6 @@ export function validateEditPlan(
       });
     }
   }
-
   return {
     valid: target.errors.length === 0,
     warnings: target.warnings,

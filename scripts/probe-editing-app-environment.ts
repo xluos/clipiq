@@ -8,7 +8,7 @@ function usage(): string {
   return [
     "用法：npm run vlog:probe-editing-app -- [--json]",
     "",
-    "只读探测 macOS 上的剪映专业版 / CapCut 安装、版本和已有草稿根目录。",
+    "只读探测 macOS / Windows 上的剪映专业版 / CapCut 安装、版本和已有草稿根目录。",
     "不会启动应用、创建目录或修改草稿。",
   ].join("\n");
 }

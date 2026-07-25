@@ -7,7 +7,9 @@ import type {
 } from "../src/types";
 import { buildVlogCandidates } from "../electron/editing/candidate-builder";
 import {
+  buildVlogOutlinePrompt,
   buildVlogPlannerPrompt,
+  parseVlogOutlineOutput,
   parseVlogPlannerOutput,
   VLOG_PLANNER_CONSTRAINTS,
 } from "../electron/editing/vlog-planner";
@@ -492,6 +494,90 @@ describe("Vlog Planner 契约", () => {
     qualitySignals: ["valid_time"],
   };
 
+  it("长片大纲只引用真实候选证据，不暴露源文件路径", () => {
+    const secondCandidate = {
+      ...candidate,
+      candidateId: "shot-2::4000000-8000000",
+      shotId: "shot-2",
+      startUs: 4_000_000,
+      endUs: 8_000_000,
+      description: "到达郭庄后沿河寻找合适的拍摄位置",
+    };
+    const prompt = buildVlogOutlinePrompt({
+      goal: "把郭庄素材剪成有起因、过程和结果的长篇 Vlog",
+      targetDurationUs: 180_000_000,
+      candidates: [candidate, secondCandidate],
+    });
+
+    expect(prompt.systemText).toContain("先做章节大纲");
+    expect(prompt.systemText).toContain("不要按文件名机械分章");
+    expect(prompt.userText).toContain(candidate.candidateId);
+    expect(prompt.userText).toContain(secondCandidate.candidateId);
+    expect(prompt.userText).toContain("目标时长：180.0 秒");
+    expect(prompt.userText).not.toContain("/private/path.mp4");
+  });
+
+  it("长片大纲解析会过滤越界和跨章节重复候选", () => {
+    const secondCandidate = {
+      ...candidate,
+      candidateId: "shot-2::4000000-8000000",
+      shotId: "shot-2",
+      startUs: 4_000_000,
+      endUs: 8_000_000,
+    };
+    const result = parseVlogOutlineOutput({
+      narrativeArc: "从准备出发，到现场行动，最后回看结果。",
+      chapters: [{
+        title: "准备",
+        purpose: "交代为何出发以及行前准备",
+        candidateIds: [candidate.candidateId, "missing"],
+      }, {
+        title: "抵达",
+        purpose: "进入现场并开始行动",
+        candidateIds: [candidate.candidateId, secondCandidate.candidateId],
+      }],
+    }, [candidate, secondCandidate]);
+
+    expect(result.outline).toEqual({
+      narrativeArc: "从准备出发，到现场行动，最后回看结果。",
+      chapters: [{
+        title: "准备",
+        purpose: "交代为何出发以及行前准备",
+        candidateIds: [candidate.candidateId],
+      }, {
+        title: "抵达",
+        purpose: "进入现场并开始行动",
+        candidateIds: [secondCandidate.candidateId],
+      }],
+    });
+    expect(result.errors).toEqual(expect.arrayContaining([
+      expect.stringContaining("候选集之外"),
+      expect.stringContaining("重复引用"),
+    ]));
+  });
+
+  it("长片最终规划提示要求覆盖大纲和保留因果过程", () => {
+    const prompt = buildVlogPlannerPrompt({
+      goal: "郭庄长篇 Vlog",
+      targetDurationUs: 180_000_000,
+      candidates: [candidate],
+      storyOutline: {
+        narrativeArc: "从决定出发，到现场探索，再到完成拍摄。",
+        chapters: [{
+          title: "为什么出发",
+          purpose: "交代本次行程目标",
+          candidateIds: [candidate.candidateId],
+        }],
+      },
+    });
+
+    expect(prompt.systemText).toContain("这是长篇粗剪");
+    expect(prompt.systemText).toContain("事件起因、行动过程、变化和结果");
+    expect(prompt.userText).toContain("长片叙事大纲");
+    expect(prompt.userText).toContain("为什么出发");
+    expect(prompt.userText).toContain(candidate.candidateId);
+  });
+
   it("prompt 包含结构化 Vlog 规则和证据，但不暴露或允许模型生成文件路径", () => {
     const prompt = buildVlogPlannerPrompt({
       goal: "一分钟露营 Vlog",
@@ -632,6 +718,51 @@ describe("Vlog Planner 契约", () => {
     expect(invalid.errors).toEqual(expect.arrayContaining([
       `voiceover[0] 不能锚定最后一个候选窗口: ${secondCandidate.candidateId}`,
       "voiceover[1] 引用了未选择的 candidateId: missing",
+    ]));
+  });
+
+  it("要求对全部源文件给出与实际选择一致的去留理由", () => {
+    const result = parseVlogPlannerOutput({
+      selections: [{
+        candidateId: candidate.candidateId,
+        intent: "保留当天出发动作",
+        confidence: 0.9,
+        emotion: emotion(),
+      }],
+      voiceover: [],
+      sourceDecisions: [{
+        videoId: "video-1",
+        decision: "included",
+        reason: "包含出发动作，推进一天行程。",
+      }, {
+        videoId: "video-2",
+        decision: "excluded",
+        reason: "内容与前一素材重复且没有新增事件。",
+      }],
+    }, [candidate], ["video-1", "video-2"]);
+
+    expect(result.errors).toEqual([]);
+    expect(result.sourceDecisions).toHaveLength(2);
+
+    const incomplete = parseVlogPlannerOutput({
+      selections: [{
+        candidateId: candidate.candidateId,
+        intent: "保留当天出发动作",
+        confidence: 0.9,
+        emotion: emotion(),
+      }],
+      voiceover: [],
+      sourceDecisions: [{
+        videoId: "video-1",
+        decision: "excluded",
+        reason: "错误标记为未采用。",
+      }],
+    }, [candidate], ["video-1", "video-2"]);
+
+    expect(incomplete.errors).toEqual(expect.arrayContaining([
+      expect.stringContaining("与 selections 不一致"),
+      "sourceDecisions 遗漏源文件: video-1",
+      "sourceDecisions 遗漏源文件: video-2",
     ]));
   });
 });

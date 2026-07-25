@@ -1151,6 +1151,260 @@ export type EditPlanVariant = {
   selectionSignature: string;
 };
 
+export type EditPlanStoryOutline = {
+  narrativeArc: string;
+  chapters: Array<{
+    title: string;
+    purpose: string;
+    candidateIds: string[];
+  }>;
+};
+
+export type UsefulCandidateAssessment = {
+  candidateId: string;
+  videoId: string;
+  verdict: "essential" | "useful" | "filler" | "reject";
+  confidence: number;
+  usefulRangesUs: Array<{ startUs: number; endUs: number }>;
+  duplicateOfCandidateId?: string;
+  narrativeRole: string;
+  reasonCodes: string[];
+};
+
+export type UsefulContentInventory = {
+  version: 1;
+  digest: string;
+  goal: string;
+  assessedAt: number;
+  assessments: UsefulCandidateAssessment[];
+};
+
+export type MaterialSourceDecision = {
+  videoId: string;
+  chronologyIndex: number;
+  decision: "included" | "excluded";
+  reason: string;
+  candidateCount: number;
+  usefulCandidateCount: number;
+  selectedCandidateIds: string[];
+  selectedDurationUs: number;
+};
+
+export type MaterialAudit = {
+  version: 1;
+  sourceCount: number;
+  analyzedSourceCount: number;
+  assessedSourceCount: number;
+  includedSourceCount: number;
+  excludedSourceCount: number;
+  completeness: number;
+  complete: boolean;
+  decisions: MaterialSourceDecision[];
+  createdAt: number;
+};
+
+export type UsefulRetentionMetrics = {
+  inventoryDigest: string;
+  minimumRecall: number;
+  uniqueUsefulDurationUs: number;
+  retainedUsefulDurationUs: number;
+  usefulContentRecall: number;
+  usefulUnitCount: number;
+  coveredUsefulUnitCount: number;
+  usefulCountRecall: number;
+  planVideoDurationUs: number;
+  wasteRatio: number;
+  duplicateWasteRatio: number;
+  requiredUsefulDurationUs: number;
+  feasibleAtTargetDuration: boolean;
+  passed: boolean;
+};
+
+export type RenderedPreviewArtifact = {
+  planId: string;
+  outputPath: string;
+  sha256: string;
+  durationUs: number;
+  frameCount: number;
+  audioPresent: boolean;
+  createdAt: number;
+};
+
+export type RenderedPreviewAnalysis = {
+  version: 1;
+  artifact: RenderedPreviewArtifact;
+  overview: string;
+  transcript: string;
+  timeline: Array<{
+    id: string;
+    startUs: number;
+    endUs: number;
+    visual: string;
+    audio: string;
+    dialogue: string;
+    narrativeRole: string;
+    confidence: number;
+  }>;
+  repetition: Array<{
+    startUs: number;
+    endUs: number;
+    claim: string;
+  }>;
+  captionObservations: string[];
+  endingObservation: string;
+  generatedBy: {
+    provider: string;
+    model: string;
+    promptVersion: string;
+  };
+};
+
+export type VlogReviewReport = {
+  version: 1;
+  planId: string;
+  artifactSha256: string;
+  inventoryDigest: string;
+  overallScore: number;
+  dimensions: {
+    narrativeArc: number;
+    pacing: number;
+    visualContinuity: number;
+    audioDialogue: number;
+    captionVoiceover: number;
+    authenticity: number;
+    usefulMaterialUse: number;
+    openingEnding: number;
+  };
+  verdict: "pass" | "revise" | "reject";
+  strengths: string[];
+  issues: Array<{
+    id: string;
+    dimension: string;
+    severity: "critical" | "major" | "minor";
+    claim: string;
+    startUs: number;
+    endUs: number;
+    relatedClipIds: string[];
+    relatedCandidateIds: string[];
+    confidence: number;
+  }>;
+  directives: Array<{
+    id: string;
+    kind: "remove" | "trim" | "move" | "replace" | "insert" | "caption" | "transition" | "voiceover";
+    issueIds: string[];
+    instruction: string;
+    candidateId?: string;
+    clipId?: string;
+  }>;
+  deterministicMetrics: UsefulRetentionMetrics;
+  generatedBy: {
+    provider: string;
+    model: string;
+    promptVersion: string;
+    independence: "strong" | "medium" | "weak";
+  };
+  createdAt: number;
+};
+
+export type EditScriptArtifact = {
+  version: 1;
+  planId: string;
+  sha256: string;
+  goal: string;
+  targetDurationUs: number;
+  actualDurationUs: number;
+  canvas: EditPlan["canvas"];
+  storyOutline?: EditPlanStoryOutline;
+  clips: Array<{
+    index: number;
+    clipId: string;
+    candidateId?: string;
+    videoId: string;
+    sourceInUs: number;
+    sourceOutUs: number;
+    timelineInUs: number;
+    durationUs: number;
+    selectionReason: string;
+    event: string;
+    dialogue: string;
+    captions: string[];
+    emotion?: ClipEmotion;
+  }>;
+  voiceovers: Array<{
+    id: string;
+    anchorClipId?: string;
+    timelineInUs: number;
+    text: string;
+  }>;
+  transitions: EditTransition[];
+  materialAudit?: MaterialAudit;
+  usefulCandidates: Array<{
+    candidateId: string;
+    videoId: string;
+    verdict: UsefulCandidateAssessment["verdict"];
+    narrativeRole: string;
+    reasonCodes: string[];
+    retained: boolean;
+  }>;
+  deterministicMetrics: UsefulRetentionMetrics;
+};
+
+export type EditScriptReviewReport = {
+  version: 1;
+  planId: string;
+  scriptSha256: string;
+  inventoryDigest: string;
+  overallScore: number;
+  dimensions: {
+    narrativeStructure: number;
+    chronology: number;
+    sourceCoverage: number;
+    clipSelection: number;
+    pacingPlan: number;
+    dialogueCaption: number;
+    openingEnding: number;
+    executability: number;
+  };
+  verdict: "pass" | "revise" | "reject";
+  strengths: string[];
+  issues: Array<{
+    id: string;
+    dimension: string;
+    severity: "critical" | "major" | "minor";
+    claim: string;
+    relatedClipIds: string[];
+    relatedCandidateIds: string[];
+    relatedVideoIds: string[];
+    confidence: number;
+  }>;
+  directives: Array<{
+    id: string;
+    kind: "remove" | "trim" | "move" | "replace" | "insert" | "caption" | "transition" | "voiceover";
+    issueIds: string[];
+    instruction: string;
+    candidateId?: string;
+    clipId?: string;
+    videoId?: string;
+  }>;
+  deterministicMetrics: UsefulRetentionMetrics;
+  generatedBy: {
+    provider: string;
+    model: string;
+    promptVersion: string;
+  };
+  createdAt: number;
+};
+
+export type EditScriptReviewState = {
+  status: "pending" | "passed" | "converged" | "limit_reached";
+  round: number;
+  maxRounds: number;
+  targetScore: number;
+  review?: EditScriptReviewReport;
+  runId?: string;
+  completedAt?: number;
+};
+
 export type EditPlan = {
   id: string;
   version: 1;
@@ -1186,6 +1440,16 @@ export type EditPlan = {
     plannerModel?: string;
     plannerInputDigest?: string;
     plannerOutput?: unknown;
+    storyOutline?: EditPlanStoryOutline;
+    usefulContent?: {
+      inventoryDigest: string;
+      retention: UsefulRetentionMetrics;
+      evaluationRound?: number;
+      reviewArtifactSha256?: string;
+      reviewScriptSha256?: string;
+    };
+    materialAudit?: MaterialAudit;
+    scriptReview?: EditScriptReviewState;
     evidenceQuality?: AnalysisEvidenceQualityReport;
     variant?: EditPlanVariant;
   };
@@ -1520,6 +1784,7 @@ export type StudioSession = {
   goal: string;
   targetPlatform?: string;       // "B 站知识区"
   targetDurationSec?: number;
+  canvas?: EditPlan["canvas"];
   mainShotRatio?: number;        // 0-1
   appliedMethodologies?: string[]; // Account.id[]
   usedAssetIds?: string[];        // Project.id (kind=asset)[]

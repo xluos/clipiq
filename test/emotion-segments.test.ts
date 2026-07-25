@@ -160,7 +160,9 @@ describe("情绪段落编排", () => {
     const current = planWith(clips, music);
 
     expect(validateEditPlan(current).valid).toBe(true);
-    current.tracks[1].items[1].mood = "tense";
+    const audioTrack = current.tracks[1];
+    if (audioTrack.kind !== "audio") throw new Error("fixture");
+    audioTrack.items[1].mood = "tense";
     expect(validateEditPlan(current).errors.map((issue) => issue.code))
       .toContain("MUSIC_EMOTION_TONE_MISMATCH");
   });

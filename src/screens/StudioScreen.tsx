@@ -18,7 +18,9 @@ import type {
   AppLocation,
   EditFeedbackAction,
   EditPlan,
+  EditScriptReviewReport,
   EmotionTone,
+  MaterialAudit,
   OverlayItem,
   OverlayTemplateDefinition,
   StudioSession,
@@ -44,6 +46,7 @@ import {
   Music2,
   Mic2,
   Sparkles,
+  ClipboardCheck,
 } from "lucide-react";
 
 export function StudioScreen() {
@@ -137,6 +140,7 @@ function StudioListScreen() {
     const blank: StudioSession = {
       id,
       goal: "",
+      canvas: { width: 1920, height: 1080, fps: 30 },
       appliedMethodologies: [],
       usedAssetIds: [],
       missingShots: [],
@@ -201,7 +205,7 @@ function EmptySessions({ onCreate }: { onCreate: () => void }) {
       </div>
       <h2 className="text-[16px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">还没有剪辑会话</h2>
       <p className="mt-2 text-[13.5px] text-slate-600 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
-        输入剪辑目标,结合素材库和对标账号方法论,自动推荐剪辑思路和缺失镜头。
+        输入剪辑目标，生成可复审的镜头脚本。
       </p>
       <button
         onClick={onCreate}
@@ -260,6 +264,17 @@ const DURATION_OPTIONS = [
   "10 min ± 1",
   "15 min ± 2",
 ];
+const CANVAS_OPTIONS = ["横屏 16:9", "竖屏 9:16"];
+
+function canvasForMode(mode: string): EditPlan["canvas"] {
+  return mode === "竖屏 9:16"
+    ? { width: 1080, height: 1920, fps: 30 }
+    : { width: 1920, height: 1080, fps: 30 };
+}
+
+function modeForCanvas(canvas?: EditPlan["canvas"]): string {
+  return canvas && canvas.height > canvas.width ? "竖屏 9:16" : "横屏 16:9";
+}
 
 function StudioEditorScreen() {
   const { sessions, accounts, projects, upsertSession, setLocation } = useApp();
@@ -272,6 +287,7 @@ function StudioEditorScreen() {
     formatStudioDuration(session?.targetDurationSec)
     || DURATION_OPTIONS[1],
   );
+  const [canvasMode, setCanvasMode] = useState(modeForCanvas(session?.canvas));
   const [appliedMethodologies, setAppliedMethodologies] = useState<string[]>(session?.appliedMethodologies || []);
   const [usedAssetIds, setUsedAssetIds] = useState<string[]>(session?.usedAssetIds || []);
   const [generating, setGenerating] = useState(false);
@@ -292,10 +308,15 @@ function StudioEditorScreen() {
   const [exportingPackage, setExportingPackage] = useState(false);
   const [exportResult, setExportResult] = useState<EditPackageExportResult | null>(null);
   const [exportError, setExportError] = useState("");
+  const [exportingVideo, setExportingVideo] = useState(false);
+  const [videoExportPath, setVideoExportPath] = useState("");
+  const [videoExportError, setVideoExportError] = useState("");
   const [renderingPreview, setRenderingPreview] = useState(false);
   const [subtitleMode, setSubtitleMode] = useState<"burn" | "external">("burn");
   const [musicBusy, setMusicBusy] = useState(false);
   const [musicError, setMusicError] = useState("");
+  const [scriptReviewBusy, setScriptReviewBusy] = useState(false);
+  const [scriptReviewError, setScriptReviewError] = useState("");
   const tasksById = useTaskQueueStore((state) => state.tasksById);
 
   const assetProjects = useMemo(() => projects.filter((p) => p.videoRole === "asset"), [projects]);
@@ -317,6 +338,7 @@ function StudioEditorScreen() {
       formatStudioDuration(session.targetDurationSec)
       || DURATION_OPTIONS[1],
     );
+    setCanvasMode(modeForCanvas(session.canvas));
     setAppliedMethodologies(session.appliedMethodologies || []);
     setUsedAssetIds(session.usedAssetIds || []);
   }, [session?.id]);
@@ -353,6 +375,7 @@ function StudioEditorScreen() {
       goal: goalDraft,
       targetPlatform: platform,
       targetDurationSec: parseStudioDuration(duration),
+      canvas: canvasForMode(canvasMode),
       appliedMethodologies,
       usedAssetIds,
       ...patch,
@@ -379,6 +402,7 @@ function StudioEditorScreen() {
         targetDurationSec: totalSec,
         videoIds: usedAssetIds,
         methodologyIds: appliedMethodologies,
+        canvas: canvasForMode(canvasMode),
         variantCount,
       });
       const steps = editPlanToStudioSteps(result.plan, assetProjects);
@@ -391,6 +415,7 @@ function StudioEditorScreen() {
         goal: goalDraft,
         targetPlatform: platform,
         targetDurationSec: totalSec,
+        canvas: canvasForMode(canvasMode),
         appliedMethodologies,
         usedAssetIds,
         steps,
@@ -474,6 +499,63 @@ function StudioEditorScreen() {
     await window.videoAnalyzer.cancelQueueTask(previewTask.id);
   };
 
+  const reviewScript = async (autoIterate: boolean) => {
+    const planId = currentPlan?.id || session?.currentEditPlanId;
+    if (
+      !planId
+      || !session
+      || !window.videoAnalyzer?.evaluateEditPlan
+      || !window.videoAnalyzer?.iterateEditPlan
+    ) {
+      setScriptReviewError("当前环境不能复审剪辑脚本");
+      return;
+    }
+    setScriptReviewError("");
+    setScriptReviewBusy(true);
+    try {
+      const minimumUsefulContentRecall =
+        currentPlan?.provenance.usefulContent?.retention.minimumRecall;
+      const result = autoIterate
+        ? await window.videoAnalyzer.iterateEditPlan({
+          planId,
+          maxRounds: 3,
+          targetScore: 85,
+          ...(minimumUsefulContentRecall == null
+            ? {}
+            : { minimumUsefulContentRecall }),
+        })
+        : await window.videoAnalyzer.evaluateEditPlan({
+          planId,
+          round: 1,
+          maxRounds: 1,
+          targetScore: 85,
+          ...(minimumUsefulContentRecall == null
+            ? {}
+            : { minimumUsefulContentRecall }),
+        });
+      const nextPlan = "bestPlan" in result ? result.bestPlan : result.plan;
+      const steps = editPlanToStudioSteps(nextPlan, assetProjects);
+      setCurrentPlan(nextPlan);
+      setVariantPlans((current) => replaceVariantBranch(current, nextPlan));
+      setPreview(null);
+      setPreviewError("");
+      setReplacingClipId("");
+      setReplacementCandidates({});
+      upsertSession({
+        ...session,
+        steps,
+        missingShots: collectMissingShots(steps),
+        currentEditPlanId: nextPlan.id,
+        output: { kind: "draft" },
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      setScriptReviewError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setScriptReviewBusy(false);
+    }
+  };
+
   const applyFeedback = async (action: EditFeedbackAction) => {
     const planId = currentPlan?.id || session?.currentEditPlanId;
     if (!planId || !window.videoAnalyzer?.applyEditPlanFeedback || !session) {
@@ -552,6 +634,25 @@ function StudioEditorScreen() {
       setExportError(error instanceof Error ? error.message : String(error));
     } finally {
       setExportingPackage(false);
+    }
+  };
+
+  const exportVideo = async () => {
+    const planId = currentPlan?.id || session?.currentEditPlanId;
+    if (!planId || !window.videoAnalyzer?.exportEditPlanVideo) {
+      setVideoExportError("当前环境不能导出最终成片");
+      return;
+    }
+    setVideoExportError("");
+    setVideoExportPath("");
+    setExportingVideo(true);
+    try {
+      const result = await window.videoAnalyzer.exportEditPlanVideo({ planId });
+      if ("outputPath" in result) setVideoExportPath(result.outputPath);
+    } catch (error) {
+      setVideoExportError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setExportingVideo(false);
     }
   };
 
@@ -700,7 +801,7 @@ function StudioEditorScreen() {
           className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-[12.5px] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
         >
           <RefreshCw className={`w-3 h-3 ${generating ? "animate-spin" : ""}`} strokeWidth={1.5} />
-          {generating ? "LLM 生成中…" : "重新生成"}
+          {generating ? "生成中…" : "生成脚本"}
         </button>
         <button
           onClick={() => regenerateSteps(3)}
@@ -713,10 +814,18 @@ function StudioEditorScreen() {
         <button
           onClick={exportPackage}
           disabled={!currentPlan || exportingPackage}
-          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-[12.5px] bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white"
+          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-slate-300 dark:border-slate-700 text-[12.5px] text-slate-700 dark:text-slate-300 disabled:opacity-50"
         >
           <Download className="w-3 h-3" strokeWidth={1.5} />
           {exportingPackage ? "导出中…" : "导出素材包"}
+        </button>
+        <button
+          onClick={exportVideo}
+          disabled={!currentPlan || exportingVideo}
+          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-[12.5px] bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white"
+        >
+          <Download className="w-3 h-3" strokeWidth={1.5} />
+          {exportingVideo ? "导出中…" : "导出成片"}
         </button>
       </header>
 
@@ -746,6 +855,15 @@ function StudioEditorScreen() {
             onChange={(v) => {
               setDuration(v);
               save({ targetDurationSec: parseStudioDuration(v) });
+            }}
+          />
+          <KVRow
+            label="成片画幅"
+            value={canvasMode}
+            options={CANVAS_OPTIONS}
+            onChange={(value) => {
+              setCanvasMode(value);
+              save({ canvas: canvasForMode(value) });
             }}
           />
 
@@ -822,7 +940,7 @@ function StudioEditorScreen() {
         <main className="overflow-y-auto px-7 py-6">
           <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500 mb-2">推荐输出</div>
           <h2 className="text-[18px] font-semibold tracking-tight text-slate-900 dark:text-slate-100 mb-2">
-            剪辑思路 {steps.length > 0 ? `· ${steps.length} 段叙事骨架` : "· 尚未生成"}
+            剪辑脚本 {steps.length > 0 ? `· ${steps.length} 个镜头` : "· 尚未生成"}
           </h2>
           {genError && (
             <div className="mb-3 rounded-md border border-amber-200 dark:border-amber-900/50 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-300">
@@ -888,6 +1006,22 @@ function StudioEditorScreen() {
                 })}
               </div>
             </section>
+          )}
+          {currentPlan && (
+            <ScriptReviewPanel
+              state={currentPlan.provenance.scriptReview}
+              busy={scriptReviewBusy}
+              error={scriptReviewError}
+              onReview={() => reviewScript(false)}
+              onFinalize={() => reviewScript(true)}
+            />
+          )}
+          {currentPlan?.provenance.materialAudit && (
+            <MaterialAuditPanel
+              audit={currentPlan.provenance.materialAudit}
+              assetTitle={(videoId) =>
+                assetProjects.find((asset) => asset.id === videoId)?.title || videoId}
+            />
           )}
           {session.currentEditPlanId && (
             <section className="mb-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/40 overflow-hidden">
@@ -1036,6 +1170,21 @@ function StudioEditorScreen() {
               {editError}
             </div>
           )}
+          {videoExportPath && (
+            <div className="mb-3 rounded-md border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-2">
+              <div className="text-[12px] text-emerald-800 dark:text-emerald-200">
+                最终成片已导出
+              </div>
+              <div className="mt-1 break-all text-[10.5px] font-mono text-emerald-700 dark:text-emerald-300">
+                {videoExportPath}
+              </div>
+            </div>
+          )}
+          {videoExportError && (
+            <div className="mb-3 rounded-md border border-amber-200 dark:border-amber-900/50 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-300">
+              {videoExportError}
+            </div>
+          )}
           {exportResult && (
             <div className="mb-3 rounded-md border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-2">
               <div className="text-[12px] text-emerald-800 dark:text-emerald-200">
@@ -1062,7 +1211,7 @@ function StudioEditorScreen() {
               <Wand2 className="w-5 h-5 mx-auto text-slate-400 dark:text-slate-500 mb-3" strokeWidth={1.5} />
               <p className="text-[13.5px] text-slate-700 dark:text-slate-300 font-medium">先填好剪辑目标 + 应用方法论</p>
               <p className="text-[12.5px] text-slate-500 dark:text-slate-400 mt-2 max-w-md mx-auto">
-                然后点右上角「重新生成」让系统基于素材库 × 方法论给出叙事骨架
+                选择素材后生成镜头顺序、字幕和去留理由
               </p>
               <button
                 onClick={() => regenerateSteps(1)}
@@ -1070,7 +1219,7 @@ function StudioEditorScreen() {
                 className="mt-5 inline-flex items-center gap-1.5 h-9 px-4 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 text-white text-[13px] font-medium"
               >
                 <RefreshCw className="w-3.5 h-3.5" strokeWidth={2} />
-                生成剪辑思路
+                生成剪辑脚本
               </button>
             </div>
           ) : (
@@ -1545,6 +1694,214 @@ function StudioEditorScreen() {
         </aside>
       </div>
     </div>
+  );
+}
+
+const SCRIPT_REVIEW_DIMENSIONS: Array<[
+  keyof EditScriptReviewReport["dimensions"],
+  string,
+]> = [
+  ["narrativeStructure", "叙事结构"],
+  ["chronology", "时间连贯"],
+  ["sourceCoverage", "素材覆盖"],
+  ["clipSelection", "片段选择"],
+  ["pacingPlan", "计划节奏"],
+  ["dialogueCaption", "对白字幕"],
+  ["openingEnding", "开头结尾"],
+  ["executability", "可执行性"],
+];
+
+function ScriptReviewPanel({
+  state,
+  busy,
+  error,
+  onReview,
+  onFinalize,
+}: {
+  state: EditPlan["provenance"]["scriptReview"];
+  busy: boolean;
+  error: string;
+  onReview: () => void;
+  onFinalize: () => void;
+}) {
+  const review = state?.review;
+  const status = state?.status || "pending";
+  const statusView = {
+    pending: {
+      label: review ? "待修订" : "未复审",
+      cls: "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300",
+    },
+    passed: {
+      label: "已定稿",
+      cls: "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300",
+    },
+    converged: {
+      label: "已收敛",
+      cls: "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300",
+    },
+    limit_reached: {
+      label: "已完成轮次",
+      cls: "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300",
+    },
+  }[status];
+  return (
+    <section className="mb-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-4">
+      <div className="flex items-start gap-3">
+        <div className="h-8 w-8 shrink-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 flex items-center justify-center">
+          <ClipboardCheck className="h-4 w-4 text-slate-600 dark:text-slate-300" strokeWidth={1.5} />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <h3 className="text-[14px] font-semibold text-slate-900 dark:text-slate-100">
+              剪辑脚本复审
+            </h3>
+            <span className={`rounded-sm px-1.5 py-0.5 text-[10px] font-mono ${statusView.cls}`}>
+              {statusView.label}
+            </span>
+          </div>
+          <div className="mt-1 text-[12px] text-slate-500 dark:text-slate-400">
+            {review
+              ? `${state?.round || 1}/${state?.maxRounds || 1} 轮 · ${review.generatedBy.model}`
+              : "结构、顺序、字幕与素材去留"}
+          </div>
+        </div>
+        {review && (
+          <div className="text-right">
+            <div className="text-[22px] leading-none font-mono font-medium text-slate-900 dark:text-slate-100">
+              {review.overallScore.toFixed(1)}
+            </div>
+            <div className="mt-1 text-[10px] font-mono text-slate-500">
+              目标 {state?.targetScore || 85}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {review && (
+        <>
+          <div className="mt-3 grid grid-cols-4 gap-2">
+            {SCRIPT_REVIEW_DIMENSIONS.map(([key, label]) => (
+              <div
+                key={key}
+                className="rounded-md bg-slate-50 dark:bg-slate-800/60 px-2 py-1.5"
+              >
+                <div className="text-[10px] text-slate-500">{label}</div>
+                <div className="mt-0.5 text-[11.5px] font-mono text-slate-800 dark:text-slate-200">
+                  {review.dimensions[key].toFixed(0)}
+                </div>
+              </div>
+            ))}
+          </div>
+          {review.strengths.length > 0 && (
+            <div className="mt-3 text-[12px] leading-relaxed text-slate-600 dark:text-slate-300">
+              {review.strengths.slice(0, 2).join("；")}
+            </div>
+          )}
+          {review.issues.length > 0 && (
+            <div className="mt-2 space-y-1">
+              {review.issues.slice(0, 4).map((issue) => (
+                <div
+                  key={issue.id}
+                  className="rounded-md bg-amber-50 dark:bg-amber-950/30 px-2 py-1.5 text-[11.5px] text-amber-800 dark:text-amber-200"
+                >
+                  {issue.claim}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+
+      {error && (
+        <div className="mt-3 rounded-md bg-red-50 dark:bg-red-950/30 px-2 py-1.5 text-[11.5px] text-red-700 dark:text-red-300">
+          {error}
+        </div>
+      )}
+      <div className="mt-3 flex items-center gap-2">
+        <button
+          onClick={onReview}
+          disabled={busy}
+          className="h-8 px-3 rounded-md border border-slate-300 dark:border-slate-700 text-[12px] text-slate-700 dark:text-slate-300 disabled:opacity-50"
+        >
+          {busy ? "复审中…" : "评分一次"}
+        </button>
+        <button
+          onClick={onFinalize}
+          disabled={busy}
+          className="h-8 px-3 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[12px] text-slate-800 dark:text-slate-200 disabled:opacity-50"
+        >
+          {busy ? "复审中…" : "自动复审并定稿"}
+        </button>
+        <span className="text-[10.5px] font-mono text-slate-500">
+          最多 3 轮
+        </span>
+      </div>
+    </section>
+  );
+}
+
+function MaterialAuditPanel({
+  audit,
+  assetTitle,
+}: {
+  audit: MaterialAudit;
+  assetTitle: (videoId: string) => string;
+}) {
+  return (
+    <details className="mb-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60">
+      <summary className="cursor-pointer list-none px-4 py-3">
+        <div className="flex items-center gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="text-[13px] font-semibold text-slate-900 dark:text-slate-100">
+              全部素材去留审计
+            </div>
+            <div className="mt-1 text-[10.5px] font-mono text-slate-500">
+              已分析 {audit.analyzedSourceCount}/{audit.sourceCount} ·
+              采用 {audit.includedSourceCount} · 排除 {audit.excludedSourceCount}
+            </div>
+          </div>
+          <span className={`rounded-sm px-1.5 py-0.5 text-[10px] font-mono ${
+            audit.complete
+              ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300"
+              : "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300"
+          }`}>
+            {audit.complete ? "完整" : "待补全"}
+          </span>
+        </div>
+      </summary>
+      <div className="border-t border-slate-200 dark:border-slate-800 px-4 py-2">
+        {audit.decisions
+          .slice()
+          .sort((left, right) => left.chronologyIndex - right.chronologyIndex)
+          .map((decision) => (
+            <div
+              key={decision.videoId}
+              className="grid grid-cols-[88px_1fr] gap-3 border-b border-slate-100 dark:border-slate-800 py-2.5 last:border-b-0"
+            >
+              <div>
+                <span className={`rounded-sm px-1.5 py-0.5 text-[10px] font-mono ${
+                  decision.decision === "included"
+                    ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300"
+                    : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                }`}>
+                  {decision.decision === "included" ? "采用" : "排除"}
+                </span>
+                <div className="mt-1 text-[10px] font-mono text-slate-500">
+                  {(decision.selectedDurationUs / 1_000_000).toFixed(1)}s
+                </div>
+              </div>
+              <div className="min-w-0">
+                <div className="truncate text-[11px] font-mono text-slate-700 dark:text-slate-300">
+                  {assetTitle(decision.videoId)}
+                </div>
+                <div className="mt-1 text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-400">
+                  {decision.reason}
+                </div>
+              </div>
+            </div>
+          ))}
+      </div>
+    </details>
   );
 }
 

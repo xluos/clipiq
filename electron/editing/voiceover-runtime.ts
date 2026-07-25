@@ -12,6 +12,7 @@ export type SystemVoice = {
 
 export type VoiceoverSynthesisOptions = {
   sayPath: string;
+  engine?: "macos-say" | "windows-sapi";
   ffprobePath: string;
   text: string;
   outputPath: string | ((identity: {
@@ -89,6 +90,47 @@ export function buildSaySynthesisArgs(input: {
     "--file-format=WAVE",
     "--data-format=LEI16@48000",
     input.text,
+  ];
+}
+
+function utf8Base64(value: string): string {
+  return Buffer.from(value, "utf8").toString("base64");
+}
+
+export function buildPowerShellSynthesisArgs(input: {
+  text: string;
+  outputPath: string;
+  voice?: string;
+  rateWpm: number;
+}): string[] {
+  const sapiRate = Math.max(
+    -10,
+    Math.min(10, Math.round((input.rateWpm - 180) / 18)),
+  );
+  const textBase64 = utf8Base64(input.text);
+  const outputBase64 = utf8Base64(input.outputPath);
+  const voiceBase64 = utf8Base64(input.voice || "");
+  const script = [
+    "Add-Type -AssemblyName System.Speech",
+    `$text=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${textBase64}'))`,
+    `$outputPath=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${outputBase64}'))`,
+    `$voice=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${voiceBase64}'))`,
+    "$synth=New-Object System.Speech.Synthesis.SpeechSynthesizer",
+    "try {",
+    "if ($voice) { $synth.SelectVoice($voice) } else {",
+    "try { $synth.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::NotSet,[System.Speech.Synthesis.VoiceAge]::NotSet,0,[Globalization.CultureInfo]::GetCultureInfo('zh-CN')) } catch {}",
+    "}",
+    `$synth.Rate=${sapiRate}`,
+    "$synth.SetOutputToWaveFile($outputPath)",
+    "$synth.Speak($text)",
+    "} finally { $synth.Dispose() }",
+  ].join(";");
+  return [
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy", "Bypass",
+    "-EncodedCommand",
+    Buffer.from(script, "utf16le").toString("base64"),
   ];
 }
 
@@ -214,8 +256,9 @@ export async function synthesizeSystemVoiceover(
     throw new Error("旁白可用时长不足 0.3 秒");
   }
   const rateWpm = Math.max(80, Math.min(360, Math.round(options.rateWpm || 190)));
+  const engine = options.engine || "macos-say";
   let voice = options.voice?.trim() || undefined;
-  if (!voice) {
+  if (!voice && engine === "macos-say") {
     const listed = await runProcess(options.sayPath, ["-v", "?"], options);
     voice = selectChineseSystemVoice(parseSystemVoices(listed.stdout));
   }
@@ -256,12 +299,19 @@ export async function synthesizeSystemVoiceover(
   try {
     await runProcess(
       options.sayPath,
-      buildSaySynthesisArgs({
-        text,
-        outputPath: temporaryPath,
-        voice,
-        rateWpm,
-      }),
+      engine === "windows-sapi"
+        ? buildPowerShellSynthesisArgs({
+          text,
+          outputPath: temporaryPath,
+          voice,
+          rateWpm,
+        })
+        : buildSaySynthesisArgs({
+          text,
+          outputPath: temporaryPath,
+          voice,
+          rateWpm,
+        }),
       options,
     );
     ensureNotAborted(options.signal);

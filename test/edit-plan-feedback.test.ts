@@ -31,6 +31,7 @@ function shot(id: string, startSec: number, endSec: number, text: string): Shot 
     startSec,
     endSec,
     description: `${id} 事件`,
+    usageTags: [],
     subtitleSegments: [{
       startSec: startSec + 0.2,
       endSec: Math.min(endSec, startSec + 1.2),

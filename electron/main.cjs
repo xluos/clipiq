@@ -79,9 +79,36 @@ const { buildShotsFromAnalysis } = require("./editing/analysis-shot-sync");
 const { buildVlogCandidates } = require("./editing/candidate-builder");
 const {
   buildVlogPlannerPrompt,
+  buildVlogOutlinePrompt,
+  parseVlogOutlineOutput,
   parseVlogPlannerOutput,
+  VLOG_OUTLINE_OUTPUT_SCHEMA,
   VLOG_PLANNER_OUTPUT_SCHEMA,
 } = require("./editing/vlog-planner");
+const {
+  buildUsefulContentCuratorPrompt,
+  calculateUsefulRetention,
+  parseUsefulContentInventory,
+  summarizeUsefulInventoryBySource,
+  usefulCandidatesFromInventory,
+  USEFUL_CONTENT_INVENTORY_SCHEMA,
+} = require("./editing/useful-content-retention");
+const {
+  buildRenderedPreviewAnalysisPrompt,
+  buildVlogReviewPrompt,
+  parseRenderedPreviewAnalysis,
+  parseVlogReview,
+  shouldPromoteReview,
+  RENDERED_PREVIEW_ANALYSIS_SCHEMA,
+  VLOG_REVIEW_SCHEMA,
+} = require("./editing/rendered-preview-evaluator");
+const {
+  buildEditScriptArtifact,
+  buildEditScriptReviewPrompt,
+  parseEditScriptReview,
+  shouldPromoteScriptReview,
+  EDIT_SCRIPT_REVIEW_SCHEMA,
+} = require("./editing/edit-script-reviewer");
 const { compileEditPlan } = require("./editing/edit-plan-compiler");
 const {
   generateDistinctVlogVariants,
@@ -90,6 +117,11 @@ const {
 const { listOverlayTemplates } = require("./editing/overlay-templates");
 const { applyEditPlanFeedback } = require("./editing/edit-plan-feedback");
 const { renderEditPlanProxy } = require("./editing/proxy-renderer");
+const {
+  analysisProxyManifestMatches,
+  buildAnalysisProxyArgs,
+  createAnalysisProxyDescriptor,
+} = require("./editing/analysis-proxy");
 const { exportEditPlanPackage } = require("./editing/exporters/package-exporter");
 const { analyzeAudioBeatSource } = require("./editing/audio-beat-runtime");
 const { synthesizeSystemVoiceover } = require("./editing/voiceover-runtime");
@@ -120,6 +152,23 @@ const {
 const ElectronStore = require("electron-store");
 
 let _cfgStore = null;
+
+async function callJsonCompletionWithRetry(provider, options, maximumAttempts = 2) {
+  let lastError;
+  for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
+    try {
+      return await openaiClient.callJsonCompletion(provider, options);
+    } catch (error) {
+      lastError = error;
+      const message = String(error?.message || error || "");
+      const transient = /terminated|UND_ERR_SOCKET|ECONNRESET|ETIMEDOUT|fetch failed/i
+        .test(message);
+      if (!transient || attempt >= maximumAttempts) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 800 * attempt));
+    }
+  }
+  throw lastError;
+}
 function cfgStore() {
   if (!_cfgStore) _cfgStore = new ElectronStore({ name: "config" });
   return _cfgStore;
@@ -3116,6 +3165,9 @@ async function inspectVideo(filePath, handle = null) {
   const height = rotation === 90 ? rawWidth : rawHeight;
   const durationSec = Number(payload.format?.duration) || Number(videoStream?.duration) || 0;
   const orientation = width > height ? "landscape" : width < height ? "portrait" : "square";
+  const bitsPerRawSample = Number(videoStream?.bits_per_raw_sample)
+    || Number(videoStream?.bits_per_sample)
+    || undefined;
 
   return {
     ...fallback,
@@ -3126,6 +3178,84 @@ async function inspectVideo(filePath, handle = null) {
     rotation,
     orientation,
     hasAudio,
+    videoCodec: String(videoStream?.codec_name || "").trim() || undefined,
+    pixelFormat: String(videoStream?.pix_fmt || "").trim() || undefined,
+    bitsPerRawSample,
+    bitRate: Number(videoStream?.bit_rate) || Number(payload.format?.bit_rate) || undefined,
+  };
+}
+
+async function ensureAnalysisProxyForSource({
+  ffmpeg,
+  sourcePath,
+  sourceInfo,
+  cacheRoot,
+  handle = null,
+}) {
+  const sourceStat = await fs.stat(sourcePath);
+  const descriptor = createAnalysisProxyDescriptor({
+    sourcePath,
+    source: sourceInfo,
+    fingerprint: {
+      size: sourceStat.size,
+      mtimeMs: sourceStat.mtimeMs,
+    },
+    cacheRoot,
+  });
+  if (!descriptor.required) {
+    return {
+      inputPath: sourcePath,
+      fromCache: false,
+      proxied: false,
+      reasons: [],
+      descriptor,
+    };
+  }
+
+  const manifest = await readJson(descriptor.manifestPath, null).catch(() => null);
+  const cachedOutputReady = analysisProxyManifestMatches(manifest, descriptor)
+    && await fs.stat(descriptor.outputPath)
+      .then((stat) => stat.isFile() && stat.size > 0)
+      .catch(() => false);
+  if (cachedOutputReady) {
+    return {
+      inputPath: descriptor.outputPath,
+      fromCache: true,
+      proxied: true,
+      reasons: descriptor.reasons,
+      descriptor,
+    };
+  }
+
+  await fs.mkdir(cacheRoot, { recursive: true });
+  const tempPath = `${descriptor.outputPath}.tmp-${process.pid}-${Date.now()}.mp4`;
+  try {
+    await run(
+      ffmpeg,
+      buildAnalysisProxyArgs(descriptor, tempPath),
+      { maxBuffer: 32 * 1024 * 1024 },
+      handle,
+    );
+    await fs.rename(tempPath, descriptor.outputPath);
+    await writeJson(descriptor.manifestPath, {
+      version: descriptor.version,
+      cacheKey: descriptor.cacheKey,
+      sourcePath: descriptor.sourcePath,
+      sourceFingerprint: descriptor.sourceFingerprint,
+      outputPath: descriptor.outputPath,
+      spec: descriptor.spec,
+      createdAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    await fs.rm(tempPath, { force: true }).catch(() => {});
+    throw error;
+  }
+  return {
+    inputPath: descriptor.outputPath,
+    fromCache: false,
+    proxied: true,
+    reasons: descriptor.reasons,
+    descriptor,
   };
 }
 
@@ -3328,27 +3458,55 @@ function hammingDistance(a, b) {
 
 async function buildFrames(ffmpeg, inputPath, plan, artifactDir, handle, onProgress, { withPrefilterFrame = false } = {}) {
   const HAMMING_MIN_DISTINCT = 5;
+  const EXTRACTION_BATCH_SIZE = 4;
   const out = [];
   let lastHash = null;
   let skipped = 0;
-  for (let i = 0; i < plan.length; i++) {
+  for (let offset = 0; offset < plan.length; offset += EXTRACTION_BATCH_SIZE) {
     if (handle?.cancelled) throw new AnalysisCancelledError();
-    const segment = plan[i];
-    const framePath = path.join(artifactDir, `keyframe-${String(i + 1).padStart(2, "0")}.jpg`);
-    onProgress?.(i, plan.length, segment.midSec);
-    const hash = await dHashOfFrame(ffmpeg, inputPath, segment.midSec, handle);
-    if (lastHash && hash && hammingDistance(hash, lastHash) < HAMMING_MIN_DISTINCT) {
-      skipped++;
-      continue;
+    const batch = plan.slice(offset, offset + EXTRACTION_BATCH_SIZE);
+    const hashed = await Promise.all(batch.map(async (segment, batchIndex) => {
+      const index = offset + batchIndex;
+      const hash = await dHashOfFrame(ffmpeg, inputPath, segment.midSec, handle);
+      onProgress?.(index, plan.length, segment.midSec);
+      return { segment, index, hash };
+    }));
+    const distinct = [];
+    for (const item of hashed) {
+      if (
+        lastHash
+        && item.hash
+        && hammingDistance(item.hash, lastHash) < HAMMING_MIN_DISTINCT
+      ) {
+        skipped++;
+        continue;
+      }
+      distinct.push(item);
+      lastHash = item.hash || lastHash;
     }
-    await extractFrame(ffmpeg, inputPath, framePath, segment.midSec, 520, handle);
-    let prefilterFramePath = null;
-    if (withPrefilterFrame) {
-      prefilterFramePath = path.join(artifactDir, `prefilter-${String(i + 1).padStart(2, "0")}.jpg`);
-      await extractFrame(ffmpeg, inputPath, prefilterFramePath, segment.midSec, 320, handle, 5);
-    }
-    out.push({ ...segment, framePath, prefilterFramePath, hash });
-    lastHash = hash || lastHash;
+    const extracted = await Promise.all(distinct.map(async ({ segment, index, hash }) => {
+      const ordinal = String(index + 1).padStart(2, "0");
+      const framePath = path.join(artifactDir, `keyframe-${ordinal}.jpg`);
+      const prefilterFramePath = withPrefilterFrame
+        ? path.join(artifactDir, `prefilter-${ordinal}.jpg`)
+        : null;
+      await Promise.all([
+        extractFrame(ffmpeg, inputPath, framePath, segment.midSec, 520, handle),
+        ...(prefilterFramePath
+          ? [extractFrame(
+            ffmpeg,
+            inputPath,
+            prefilterFramePath,
+            segment.midSec,
+            320,
+            handle,
+            5,
+          )]
+          : []),
+      ]);
+      return { ...segment, framePath, prefilterFramePath, hash };
+    }));
+    out.push(...extracted);
   }
   return { frames: out, skipped };
 }
@@ -5526,7 +5684,7 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
   // timing 系统仍用细粒度的 stage 字符串做 key (eta-samples / DiagnosticsScreen 依赖它)。
   const STAGE_INDEX_MAP = {
     "下载视频": 0, "下载完成": 0,
-    "读取视频信息": 1, "校验视频": 1,
+    "读取视频信息": 1, "校验视频": 1, "生成分析代理": 1,
     "检测镜头切换": 2,
     "挑选关键画面": 3, "抽取关键画面": 3, "画面去重": 3,
     "本地推理预检": 3, "本地初筛": 3, "本地初筛失败": 3, "精挑画面": 3,
@@ -5664,6 +5822,33 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
     const artifactDir = path.join(projectDir, "artifacts");
     await fs.mkdir(artifactDir, { recursive: true });
 
+    send(2, "读取视频信息", "正在读取源素材编码、位深和画布信息。");
+    const sourceInspected = await inspectVideo(inputPath, handle);
+    if (sourceInspected.width === 0 && sourceInspected.height === 0) {
+      throw new Error("该文件无视频流（纯音频），无法进行视频拉片分析。如需分析内容，请使用内容分析。");
+    }
+    send(3, "生成分析代理", "正在检查源素材并准备低码率分析代理。");
+    const analysisProxy = await ensureAnalysisProxyForSource({
+      ffmpeg,
+      sourcePath: inputPath,
+      sourceInfo: sourceInspected,
+      cacheRoot: path.join(projectDir, "analysis-proxy"),
+      handle,
+    });
+    const analysisInputPath = analysisProxy.inputPath;
+    if (analysisProxy.proxied) {
+      send(
+        4,
+        "生成分析代理",
+        analysisProxy.fromCache
+          ? `复用 ${analysisProxy.descriptor.spec.longEdge}p / ${analysisProxy.descriptor.spec.fps}fps 分析代理。`
+          : `已生成 ${analysisProxy.descriptor.spec.longEdge}p / ${analysisProxy.descriptor.spec.fps}fps 分析代理。`,
+        { fromCache: analysisProxy.fromCache },
+      );
+    } else {
+      send(4, "生成分析代理", "源素材可直接分析，无需生成代理。");
+    }
+
     // 本地初筛预检(始终重新评估,不从 checkpoint 恢复)
     let localPrefilterReady = false;
     let prefilterModelKey = null;
@@ -5698,7 +5883,10 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
     const manifestValid = savedManifest
       && savedManifest.pipelineVersion === PIPELINE_VERSION
       && savedManifest.scenes?.length > 0
-      && savedManifest.plan?.length > 0;
+      && savedManifest.plan?.length > 0
+      && savedManifest.sourceFingerprint?.size === analysisProxy.descriptor.sourceFingerprint.size
+      && savedManifest.sourceFingerprint?.mtimeMs === analysisProxy.descriptor.sourceFingerprint.mtimeMs
+      && savedManifest.analysisProxyCacheKey === analysisProxy.descriptor.cacheKey;
 
     let inspected, scenes, plan, finalCount, candidateCount, inputFileSize;
     if (manifestValid) {
@@ -5712,7 +5900,7 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
         hasAudio: savedManifest.hasAudio,
       };
       scenes = savedManifest.scenes;
-      inputFileSize = await fs.stat(inputPath).then((s) => s.size).catch(() => 0);
+      inputFileSize = analysisProxy.descriptor.sourceFingerprint.size;
       handle.attachStageMeta({ fileSizeBytes: inputFileSize, durationSec: inspected.durationSec, width: inspected.width, height: inspected.height, resumed: true });
       // prefilter 状态可能变了,重新算帧数和计划
       finalCount = targetFrameCount(inspected.durationSec || project.durationSec || 1, options);
@@ -5745,17 +5933,14 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
     } else {
       send(3, "读取视频信息", "正在校验视频时长、分辨率、音轨。");
       ensureNotCancelled(handle);
-      inputFileSize = await fs.stat(inputPath).then((s) => s.size).catch(() => 0);
-      inspected = await inspectVideo(inputPath, handle);
+      inputFileSize = analysisProxy.descriptor.sourceFingerprint.size;
+      inspected = sourceInspected;
       handle.attachStageMeta({ fileSizeBytes: inputFileSize, durationSec: inspected.durationSec, width: inspected.width, height: inspected.height });
 
-      if (inspected.width === 0 && inspected.height === 0) {
-        throw new Error("该文件无视频流（纯音频），无法进行视频拉片分析。如需分析内容，请使用内容分析。");
-      }
       send(5, "检测镜头切换", "扫描视频中的镜头切换点。");
       ensureNotCancelled(handle);
       const sceneThreshold = sceneThresholdFor(options);
-      scenes = await detectScenes(ffmpeg, inputPath, sceneThreshold, handle);
+      scenes = await detectScenes(ffmpeg, analysisInputPath, sceneThreshold, handle);
       handle.attachStageMeta({ scenesCount: scenes.length, durationSec: inspected.durationSec });
 
       finalCount = targetFrameCount(inspected.durationSec || project.durationSec || 1, options);
@@ -5785,6 +5970,16 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
       await writeJson(manifestPath, {
         source: project.source,
         filePath: inputPath,
+        analysisInputPath,
+        analysisProxyCacheKey: analysisProxy.descriptor.cacheKey,
+        sourceFingerprint: analysisProxy.descriptor.sourceFingerprint,
+        analysisProxy: {
+          proxied: analysisProxy.proxied,
+          reasons: analysisProxy.reasons,
+          fromCache: analysisProxy.fromCache,
+          outputPath: analysisProxy.proxied ? analysisInputPath : null,
+          spec: analysisProxy.descriptor.spec,
+        },
         durationSec: inspected.durationSec,
         width: inspected.width,
         height: inspected.height,
@@ -5815,6 +6010,7 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
     const savedFrames = await readJson(framesCheckpointPath, null).catch(() => null);
     const framesValid = savedFrames?.frames?.length > 0
       && savedFrames.pipelineVersion === PIPELINE_VERSION
+      && savedFrames.analysisProxyCacheKey === analysisProxy.descriptor.cacheKey
       && savedFrames.frames.every((f) => fsSync.existsSync(f.framePath));
     let candidateFrames, skipped;
     if (framesValid) {
@@ -5826,7 +6022,7 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
       handle.attachStageMeta({ planned: plan.length, durationSec: inspected.durationSec });
       ({ frames: candidateFrames, skipped } = await buildFrames(
         ffmpeg,
-        inputPath,
+        analysisInputPath,
         plan,
         artifactDir,
         handle,
@@ -5835,7 +6031,12 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
         },
         { withPrefilterFrame: localPrefilterReady },
       ));
-      await writeJson(framesCheckpointPath, { frames: candidateFrames, skipped, pipelineVersion: PIPELINE_VERSION });
+      await writeJson(framesCheckpointPath, {
+        frames: candidateFrames,
+        skipped,
+        pipelineVersion: PIPELINE_VERSION,
+        analysisProxyCacheKey: analysisProxy.descriptor.cacheKey,
+      });
     }
     handle.attachStageMeta({ candidateFrames: candidateFrames.length, skipped });
     if (skipped > 0) {
@@ -6409,7 +6610,7 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
                   `shot-${String(s.shotIndex + 1).padStart(3, "0")}.jpg`
                 );
                 try {
-                  await extractFrame(ffmpeg, inputPath, framePath, midSec, 360, handle, 4);
+                  await extractFrame(ffmpeg, analysisInputPath, framePath, midSec, 360, handle, 4);
                   s.frames = [{ framePath, midSec, isShotThumbBackfill: true }];
                 } catch (err) {
                   if (err instanceof AnalysisCancelledError || err?.name === "AbortError") throw err;
@@ -6919,7 +7120,7 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
           analysisId,
           shots: syncedShots,
           ffmpeg,
-          inputPath,
+          inputPath: analysisInputPath,
           artifactDir,
           handle,
           send,
@@ -8330,6 +8531,660 @@ app.whenReady().then(async () => {
     getEditPlanRepository().save({ ...plan, status: "rendered" });
     return previewManifestForRenderer(manifest);
   };
+  const readUsefulContentInventory = async (planId) => {
+    const visited = new Set();
+    let currentPlanId = planId;
+    while (currentPlanId && !visited.has(currentPlanId)) {
+      visited.add(currentPlanId);
+      const inventoryPath = path.join(
+        getEditPreviewRoot(),
+        currentPlanId,
+        "evaluations",
+        "useful-content-inventory.json",
+      );
+      const inventory = await readJson(inventoryPath, null);
+      if (inventory?.digest && Array.isArray(inventory.assessments)) {
+        return inventory;
+      }
+      currentPlanId = getEditPlanRepository().get(currentPlanId)?.parentPlanId;
+    }
+    throw new Error("该粗剪及其父版本都没有冻结的有用内容清单，请重新生成粗剪");
+  };
+  const runEditScriptEvaluation = async (planId, options = {}) => {
+    const plan = getEditPlanRepository().get(planId);
+    if (!plan) throw new Error(`EditPlan 不存在: ${planId}`);
+    const inventory = await readUsefulContentInventory(planId);
+    const minimumUsefulContentRecall = options.minimumUsefulContentRecall == null
+      ? Number(plan.provenance.usefulContent?.retention?.minimumRecall) || 0
+      : Number(options.minimumUsefulContentRecall);
+    const metrics = calculateUsefulRetention(
+      plan,
+      inventory,
+      minimumUsefulContentRecall,
+    );
+    const script = buildEditScriptArtifact(plan, inventory, metrics);
+    const reviewerProvider = await loadComplexTextProvider();
+    if (!reviewerProvider?.model) {
+      throw new Error("未配置 complex_text 任务槽位，无法复审剪辑脚本");
+    }
+    const prompt = buildEditScriptReviewPrompt({ artifact: script });
+    const completion = await callJsonCompletionWithRetry(
+      reviewerProvider,
+      {
+        ...prompt,
+        temperature: 0.1,
+        responseFormat: {
+          type: "json_schema",
+          json_schema: {
+            name: "edit_script_review",
+            strict: false,
+            schema: EDIT_SCRIPT_REVIEW_SCHEMA,
+          },
+        },
+      },
+    );
+    const review = parseEditScriptReview(completion.parsed, {
+      artifact: script,
+      inventory,
+      metrics,
+      provider: reviewerProvider.id,
+      model: completion.model || reviewerProvider.model,
+      createdAt: Date.now(),
+    });
+    const targetScore = Math.max(
+      0,
+      Math.min(100, Number(options.targetScore) || 85),
+    );
+    const decision = shouldPromoteScriptReview(null, review, { targetScore });
+    const round = Math.max(1, Number(options.round) || 1);
+    const maxRounds = Math.max(round, Number(options.maxRounds) || round);
+    const evaluatedPlan = {
+      ...plan,
+      provenance: {
+        ...plan.provenance,
+        usefulContent: {
+          inventoryDigest: inventory.digest,
+          retention: metrics,
+          evaluationRound: round,
+          reviewScriptSha256: script.sha256,
+        },
+        scriptReview: {
+          status: decision.passed ? "passed" : "pending",
+          round,
+          maxRounds,
+          targetScore,
+          review,
+          ...(decision.passed ? { completedAt: Date.now() } : {}),
+        },
+      },
+    };
+    getEditPlanRepository().save(evaluatedPlan);
+    const evaluationRoot = path.join(
+      getEditPreviewRoot(),
+      planId,
+      "evaluations",
+      "script",
+      script.sha256,
+    );
+    await fs.mkdir(evaluationRoot, { recursive: true });
+    await Promise.all([
+      fs.writeFile(
+        path.join(evaluationRoot, "script.json"),
+        JSON.stringify(script, null, 2),
+        "utf8",
+      ),
+      fs.writeFile(
+        path.join(evaluationRoot, "review-raw.json"),
+        JSON.stringify({
+          parsed: completion.parsed,
+          raw: completion.raw,
+          reasoning: completion.reasoning,
+          model: completion.model,
+        }, null, 2),
+        "utf8",
+      ),
+      fs.writeFile(
+        path.join(evaluationRoot, "review.json"),
+        JSON.stringify(review, null, 2),
+        "utf8",
+      ),
+    ]);
+    return {
+      plan: evaluatedPlan,
+      script,
+      review,
+      inventory,
+      decision,
+    };
+  };
+  const runRenderedPlanEvaluation = async (planId, options = {}) => {
+    const plan = getEditPlanRepository().get(planId);
+    if (!plan) throw new Error(`EditPlan 不存在: ${planId}`);
+    const inventory = await readUsefulContentInventory(planId);
+    const preview = await runEditPreview(
+      { payload: { planId, subtitleMode: "burn" } },
+      {
+        signal: new AbortController().signal,
+        onProgress: options.onProgress || (() => {}),
+        registerChild: options.registerChild || (() => {}),
+      },
+    );
+    if (!preview?.outputPath || !fsSync.existsSync(preview.outputPath)) {
+      throw new Error("实际成片预览没有成功生成");
+    }
+    const [ffmpegPath, inspected] = await Promise.all([
+      commandPath("ffmpeg"),
+      inspectVideo(preview.outputPath),
+    ]);
+    if (!ffmpegPath) throw new Error("未检测到 ffmpeg，无法复析实际成片");
+    const artifactSha256 = _crypto
+      .createHash("sha256")
+      .update(await fs.readFile(preview.outputPath))
+      .digest("hex");
+    const evaluationRoot = path.join(
+      getEditPreviewRoot(),
+      planId,
+      "evaluations",
+      artifactSha256,
+    );
+    const observerRoot = path.join(evaluationRoot, "observer");
+    const framesRoot = path.join(observerRoot, "frames");
+    await fs.mkdir(framesRoot, { recursive: true });
+    const scenes = await detectScenes(ffmpegPath, preview.outputPath, 0.25);
+    const targetFrameCount = Math.max(
+      24,
+      Math.min(36, Math.ceil(inspected.durationSec / 4)),
+    );
+    const framePlan = planFramePlan(
+      scenes,
+      inspected.durationSec,
+      targetFrameCount,
+    );
+    const cachedFrameFiles = (await fs.readdir(framesRoot))
+      .filter((name) => /^keyframe-\d+\.jpg$/i.test(name))
+      .sort();
+    const cachedFrames = cachedFrameFiles.flatMap((name) => {
+      const index = Number(name.match(/(\d+)/)?.[1]) - 1;
+      const segment = framePlan[index];
+      return segment ? [{
+        ...segment,
+        framePath: path.join(framesRoot, name),
+        prefilterFramePath: null,
+        hash: null,
+      }] : [];
+    });
+    const builtFrames = cachedFrames.length >= Math.min(12, framePlan.length)
+      ? { frames: cachedFrames, skipped: framePlan.length - cachedFrames.length }
+      : await buildFrames(
+        ffmpegPath,
+        preview.outputPath,
+        framePlan,
+        framesRoot,
+        null,
+      );
+    let transcript = null;
+    if (inspected.hasAudio) {
+      const wavPath = path.join(observerRoot, "mixed-audio.wav");
+      await extractAudioWav(ffmpegPath, preview.outputPath, wavPath);
+      const cfg = migrateConfigV1ToV2(readConfig());
+      const audioProvider = resolveAudioProvider(cfg);
+      if (audioProvider) {
+        try {
+          transcript = await transcribeAudio(audioProvider, wavPath, null);
+        } catch (error) {
+          log.warn(
+            "editPlans:evaluate",
+            "成片混音音轨转写失败，继续使用纯视觉观察",
+            error?.message || error,
+          );
+        }
+      }
+    }
+    const transcriptText = transcript?.text
+      || transcript?.segments?.map((segment) => segment.text).join(" ")
+      || "";
+    const cfg = migrateConfigV1ToV2(readConfig());
+    const observerProvider = resolveSlotProvider(cfg, "complex_vision");
+    if (!observerProvider?.model) {
+      throw new Error("未配置 complex_vision 任务槽位，无法观察实际成片");
+    }
+    const observerFrames = [];
+    for (const frame of builtFrames.frames) {
+      const buffer = await fs.readFile(frame.framePath);
+      observerFrames.push({
+        timeUs: Math.round(frame.midSec * 1_000_000),
+        imageDataUrl: `data:image/jpeg;base64,${buffer.toString("base64")}`,
+      });
+    }
+    const artifact = {
+      planId,
+      outputPath: preview.outputPath,
+      sha256: artifactSha256,
+      durationUs: Math.round(inspected.durationSec * 1_000_000),
+      frameCount: builtFrames.frames.length,
+      audioPresent: inspected.hasAudio,
+      createdAt: Date.now(),
+    };
+    const cachedAnalysis = await readJson(
+      path.join(observerRoot, "content-analysis.json"),
+      null,
+    );
+    let analysis = cachedAnalysis?.artifact?.sha256 === artifactSha256
+      ? cachedAnalysis
+      : null;
+    if (!analysis) {
+      // 部分 OpenAI-compatible 网关会在约 1 MB 请求体处直接断开。
+      // 抽帧仍保持 24-36 帧，但按最多 12 帧分批观察，最后程序合并事实时间线。
+      const observerBatchSize = 12;
+      const observedParts = [];
+      for (let offset = 0; offset < observerFrames.length; offset += observerBatchSize) {
+        const batch = observerFrames.slice(offset, offset + observerBatchSize);
+        const observerPrompt = buildRenderedPreviewAnalysisPrompt({
+          durationUs: artifact.durationUs,
+          transcript: transcriptText,
+          frameTimesUs: batch.map((frame) => frame.timeUs),
+        });
+        const observerCompletion = await callJsonCompletionWithRetry(
+          observerProvider,
+          {
+            ...observerPrompt,
+            imageDataUrls: batch.map((frame) => frame.imageDataUrl),
+            temperature: 0.1,
+            responseFormat: {
+              type: "json_schema",
+              json_schema: {
+                name: "rendered_preview_analysis",
+                strict: false,
+                schema: RENDERED_PREVIEW_ANALYSIS_SCHEMA,
+              },
+            },
+          },
+        );
+        observedParts.push(parseRenderedPreviewAnalysis(observerCompletion.parsed, {
+          artifact,
+          transcript: transcriptText,
+          provider: observerProvider.id,
+          model: observerCompletion.model || observerProvider.model,
+        }));
+      }
+      analysis = {
+        ...observedParts[0],
+        overview: observedParts.map((part) => part.overview).filter(Boolean).join("\n"),
+        timeline: observedParts
+          .flatMap((part) => part.timeline)
+          .sort((left, right) => left.startUs - right.startUs)
+          .map((segment, index) => ({ ...segment, id: `segment-${index + 1}` })),
+        repetition: observedParts.flatMap((part) => part.repetition),
+        captionObservations: [...new Set(
+          observedParts.flatMap((part) => part.captionObservations),
+        )],
+        endingObservation: observedParts
+          .map((part) => part.endingObservation)
+          .filter(Boolean)
+          .at(-1) || "",
+      };
+      await fs.writeFile(
+        path.join(observerRoot, "content-analysis.json"),
+        JSON.stringify(analysis, null, 2),
+        "utf8",
+      );
+    }
+
+    const metrics = calculateUsefulRetention(
+      plan,
+      inventory,
+      options.minimumUsefulContentRecall == null
+        ? Number(plan.provenance.usefulContent?.retention?.minimumRecall) || 0
+        : Number(options.minimumUsefulContentRecall),
+    );
+    const reviewerProvider = await loadComplexTextProvider();
+    if (!reviewerProvider?.model) {
+      throw new Error("未配置 complex_text 任务槽位，无法评价实际成片");
+    }
+    const reviewPrompt = buildVlogReviewPrompt({
+      goal: plan.provenance.goal,
+      plan,
+      analysis,
+      inventory,
+      metrics,
+    });
+    const reviewCompletion = await callJsonCompletionWithRetry(
+      reviewerProvider,
+      {
+        ...reviewPrompt,
+        temperature: 0.1,
+        responseFormat: {
+          type: "json_schema",
+          json_schema: {
+            name: "vlog_render_review",
+            strict: false,
+            schema: VLOG_REVIEW_SCHEMA,
+          },
+        },
+      },
+    );
+    await fs.writeFile(
+      path.join(evaluationRoot, "review-raw.json"),
+      JSON.stringify({
+        parsed: reviewCompletion.parsed,
+        raw: reviewCompletion.raw,
+        reasoning: reviewCompletion.reasoning,
+        model: reviewCompletion.model,
+      }, null, 2),
+      "utf8",
+    );
+    const sameModel = reviewerProvider.id === observerProvider.id
+      && (reviewCompletion.model || reviewerProvider.model)
+        === analysis.generatedBy.model;
+    const review = parseVlogReview(reviewCompletion.parsed, {
+      plan,
+      artifactSha256,
+      inventory,
+      metrics,
+      provider: reviewerProvider.id,
+      model: reviewCompletion.model || reviewerProvider.model,
+      independence: sameModel ? "weak" : "strong",
+      createdAt: Date.now(),
+    });
+    await fs.writeFile(
+      path.join(evaluationRoot, "review.json"),
+      JSON.stringify(review, null, 2),
+      "utf8",
+    );
+    const evaluatedPlan = {
+      ...plan,
+      provenance: {
+        ...plan.provenance,
+        usefulContent: {
+          inventoryDigest: inventory.digest,
+          retention: metrics,
+          evaluationRound: Number(options.round) || 1,
+          reviewArtifactSha256: artifactSha256,
+        },
+      },
+    };
+    getEditPlanRepository().save(evaluatedPlan);
+    return { plan: evaluatedPlan, preview, analysis, review, inventory };
+  };
+  const generateRecutFromReview = async (basePlan, review, inventory) => {
+    const studio = getStudioSessionRepository().get(basePlan.sessionId);
+    if (!studio) throw new Error(`Studio 会话不存在: ${basePlan.sessionId}`);
+    const videoTrack = basePlan.tracks.find((track) => track.kind === "video");
+    const videoIds = [...new Set([
+      ...(studio.usedAssetIds || []),
+      ...(videoTrack?.kind === "video"
+        ? videoTrack.items.map((clip) => clip.videoId)
+        : []),
+    ])];
+    const videos = getVideoRepository().list({})
+      .filter((video) => videoIds.includes(video.id))
+      .sort((left, right) =>
+        String(left.localPath || left.title || left.id)
+          .localeCompare(String(right.localPath || right.title || right.id)));
+    const chronologicalVideoIds = basePlan.provenance.materialAudit?.decisions
+      ?.slice()
+      .sort((left, right) => left.chronologyIndex - right.chronologyIndex)
+      .map((item) => item.videoId)
+      || videos.map((video) => video.id);
+    const shots = getShotRepository().list()
+      .filter((shot) => videoIds.includes(shot.videoId || shot.assetProjectId));
+    const appearances = getIdentityRepository().listAppearances()
+      .filter((appearance) => videoIds.includes(appearance.videoId));
+    const speakerTracks = getIdentityRepository().listSpeakerTracks()
+      .filter((track) => videoIds.includes(track.videoId));
+    const allCandidates = buildVlogCandidates(
+      shots,
+      videos,
+      appearances,
+      speakerTracks,
+      {
+        videoIds,
+        maximumCandidates: 2_000,
+        minimumIdentityConfidence: 0.8,
+      },
+    ).candidates;
+    const rankedUsefulCandidates = usefulCandidatesFromInventory(allCandidates, inventory)
+      .sort((left, right) =>
+        right.qualityScore - left.qualityScore
+        || left.startUs - right.startUs);
+    const reservedCandidateIds = new Set();
+    const reservedBySource = chronologicalVideoIds.flatMap((videoId) => {
+      const candidate = rankedUsefulCandidates.find((item) => item.videoId === videoId);
+      if (!candidate) return [];
+      reservedCandidateIds.add(candidate.candidateId);
+      return [candidate];
+    });
+    const usefulCandidates = [
+      ...reservedBySource,
+      ...rankedUsefulCandidates.filter((candidate) =>
+        !reservedCandidateIds.has(candidate.candidateId)),
+    ].slice(0, 400);
+    if (usefulCandidates.length === 0) {
+      throw new Error("重剪时无法从冻结清单恢复有用候选");
+    }
+    const provider = await loadComplexTextProvider();
+    if (!provider?.model) throw new Error("未配置 complex_text 任务槽位");
+    const feedback = [
+      ...review.issues.map((issue) => {
+        const references = [
+          ...(issue.relatedClipIds || []).map((id) => `clip=${id}`),
+          ...(issue.relatedCandidateIds || []).map((id) => `candidate=${id}`),
+          ...(issue.relatedVideoIds || []).map((id) => `video=${id}`),
+        ].join(",");
+        const timeRange = Number.isSafeInteger(issue.startUs)
+          && Number.isSafeInteger(issue.endUs)
+          ? `${issue.startUs}-${issue.endUs}`
+          : "";
+        return [
+          issue.severity,
+          references || timeRange,
+          issue.claim,
+        ].filter(Boolean).join(" ");
+      }),
+      ...review.directives.map((directive) =>
+        `${directive.kind}: ${directive.instruction}`),
+    ].slice(0, 30);
+    const prompt = buildVlogPlannerPrompt({
+      goal: basePlan.provenance.goal,
+      targetDurationUs: basePlan.targetDurationUs,
+      candidates: usefulCandidates,
+      sourceVideoIds: chronologicalVideoIds,
+      sourceAssessmentSummaries: summarizeUsefulInventoryBySource(
+        inventory,
+        chronologicalVideoIds,
+      ),
+      preferredSourceCoverage: basePlan.provenance.materialAudit?.sourceCount
+        ? basePlan.provenance.materialAudit.includedSourceCount
+          / basePlan.provenance.materialAudit.sourceCount
+        : 0.8,
+      minimumUsefulContentRecall: review.deterministicMetrics.minimumRecall,
+      uniqueUsefulDurationUs: review.deterministicMetrics.uniqueUsefulDurationUs,
+      reviewFeedback: feedback,
+      ...(basePlan.provenance.storyOutline
+        ? { storyOutline: basePlan.provenance.storyOutline }
+        : {}),
+    });
+    const completion = await callJsonCompletionWithRetry(provider, {
+      ...prompt,
+      temperature: 0.2,
+      responseFormat: {
+        type: "json_schema",
+        json_schema: {
+          name: "vlog_recut_plan",
+          strict: false,
+          schema: VLOG_PLANNER_OUTPUT_SCHEMA,
+        },
+      },
+    });
+    const plannerResult = parseVlogPlannerOutput(
+      completion.parsed,
+      usefulCandidates,
+      chronologicalVideoIds,
+    );
+    if (plannerResult.errors.length > 0 || plannerResult.selections.length === 0) {
+      throw new Error(
+        `重剪 Agent 输出无效: ${plannerResult.errors.slice(0, 8).join("；")}`,
+      );
+    }
+    const shotById = new Map(shots.map((shot) => [shot.id, shot]));
+    const videoById = new Map(videos.map((video) => [video.id, video]));
+    const candidateById = new Map(
+      usefulCandidates.map((candidate) => [candidate.candidateId, candidate]),
+    );
+    const sources = plannerResult.selections.flatMap((selection) => {
+      const candidate = candidateById.get(selection.candidateId);
+      const shot = candidate ? shotById.get(candidate.shotId) : null;
+      const video = candidate ? videoById.get(candidate.videoId) : null;
+      return candidate && shot ? [{
+        candidateId: candidate.candidateId,
+        shot,
+        videoId: candidate.videoId,
+        sourcePath: candidate.sourcePath,
+        sourceInUs: candidate.startUs,
+        sourceOutUs: candidate.endUs,
+        sourceWidth: video?.width,
+        sourceHeight: video?.height,
+        appearances,
+        speakerTracks,
+      }] : [];
+    });
+    const planId = `edit-${_crypto.randomUUID()}`;
+    let nextPlan = compileEditPlan(plannerResult.selections, sources, {
+      planId,
+      sessionId: basePlan.sessionId,
+      targetDurationUs: basePlan.targetDurationUs,
+      canvas: basePlan.canvas,
+      goal: basePlan.provenance.goal,
+      methodologyIds: basePlan.provenance.methodologyIds,
+      generatedAt: Date.now(),
+      plannerProvider: provider.id,
+      plannerModel: completion.model || provider.model,
+      ...(basePlan.provenance.storyOutline
+        ? { storyOutline: basePlan.provenance.storyOutline }
+        : {}),
+      evidenceQuality: basePlan.provenance.evidenceQuality,
+      voiceovers: plannerResult.voiceovers,
+      sourceExists: (sourcePath) => fsSync.existsSync(sourcePath),
+    });
+    if (!nextPlan.validation.valid) {
+      throw new Error(
+        `重剪计划校验失败: ${nextPlan.validation.errors.map((issue) => issue.message).join("；")}`,
+      );
+    }
+    const retention = calculateUsefulRetention(
+      nextPlan,
+      inventory,
+      review.deterministicMetrics.minimumRecall,
+    );
+    const selectedVideoTrack = nextPlan.tracks.find((track) => track.kind === "video");
+    const selectedClips = selectedVideoTrack?.kind === "video"
+      ? selectedVideoTrack.items
+      : [];
+    const materialDecisions = chronologicalVideoIds.map((videoId, chronologyIndex) => {
+      const decision = plannerResult.sourceDecisions.find((item) =>
+        item.videoId === videoId);
+      const clips = selectedClips.filter((clip) => clip.videoId === videoId);
+      const assessments = inventory.assessments.filter((item) =>
+        item.videoId === videoId);
+      return {
+        videoId,
+        chronologyIndex,
+        decision: decision?.decision || "excluded",
+        reason: decision?.reason || "重剪 Planner 未提供去留理由",
+        candidateCount: assessments.length,
+        usefulCandidateCount: assessments.filter((item) =>
+          item.usefulRangesUs.length > 0).length,
+        selectedCandidateIds: clips.map((clip) => clip.candidateId),
+        selectedDurationUs: clips.reduce((total, clip) =>
+          total + Math.round((clip.sourceOutUs - clip.sourceInUs) / clip.speed), 0),
+      };
+    });
+    const materialAudit = {
+      version: 1,
+      sourceCount: chronologicalVideoIds.length,
+      analyzedSourceCount: chronologicalVideoIds.length,
+      assessedSourceCount: materialDecisions.length,
+      includedSourceCount: materialDecisions.filter((item) =>
+        item.decision === "included").length,
+      excludedSourceCount: materialDecisions.filter((item) =>
+        item.decision === "excluded").length,
+      completeness: chronologicalVideoIds.length > 0
+        ? materialDecisions.length / chronologicalVideoIds.length
+        : 1,
+      complete: materialDecisions.length === chronologicalVideoIds.length
+        && materialDecisions.every((item) =>
+          item.reason && !item.reason.includes("未提供去留理由")),
+      decisions: materialDecisions,
+      createdAt: Date.now(),
+    };
+    if (!materialAudit.complete) {
+      throw new Error("MATERIAL_AUDIT_INCOMPLETE: 重剪 Planner 没有解释全部源文件的去留");
+    }
+    nextPlan = {
+      ...nextPlan,
+      parentPlanId: basePlan.id,
+      revision: (basePlan.revision || 1) + 1,
+      provenance: {
+        ...nextPlan.provenance,
+        usefulContent: {
+          inventoryDigest: inventory.digest,
+          retention,
+          evaluationRound: (basePlan.provenance.usefulContent?.evaluationRound || 1) + 1,
+          ...(review.scriptSha256
+            ? { reviewScriptSha256: review.scriptSha256 }
+            : { reviewArtifactSha256: review.artifactSha256 }),
+        },
+        materialAudit,
+        scriptReview: {
+          status: "pending",
+          round: (basePlan.provenance.scriptReview?.round || 1) + 1,
+          maxRounds: basePlan.provenance.scriptReview?.maxRounds || 3,
+          targetScore: basePlan.provenance.scriptReview?.targetScore || 85,
+        },
+      },
+    };
+    const db = getDb();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      getEditPlanRepository().save(nextPlan);
+      getStudioSessionRepository().upsert({
+        ...studio,
+        currentEditPlanId: nextPlan.id,
+        updatedAt: new Date().toISOString(),
+      });
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    const nextEvaluationRoot = path.join(
+      getEditPreviewRoot(),
+      nextPlan.id,
+      "evaluations",
+    );
+    await fs.mkdir(nextEvaluationRoot, { recursive: true });
+    await fs.writeFile(
+      path.join(nextEvaluationRoot, "useful-content-inventory.json"),
+      JSON.stringify(inventory, null, 2),
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(
+        nextEvaluationRoot,
+        review.scriptSha256
+          ? "recut-input-script-review.json"
+          : "recut-input-render-review.json",
+      ),
+      JSON.stringify(review, null, 2),
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(nextEvaluationRoot, "material-audit.json"),
+      JSON.stringify(materialAudit, null, 2),
+      "utf8",
+    );
+    return nextPlan;
+  };
   const runAudioBeatAnalysis = async (task, ctx) => {
     const planId = String(task.payload.planId || "").trim();
     const sourcePath = String(task.payload.sourcePath || "").trim();
@@ -8357,8 +9212,8 @@ app.whenReady().then(async () => {
     });
   };
   const runVoiceoverSynthesis = async (task, ctx) => {
-    if (process.platform !== "darwin") {
-      throw new Error("当前版本的本地旁白合成仅支持 macOS");
+    if (process.platform !== "darwin" && process.platform !== "win32") {
+      throw new Error("当前版本的本地旁白合成仅支持 macOS 和 Windows");
     }
     const planId = String(task.payload.planId || "").trim();
     const text = String(task.payload.text || "").trim();
@@ -8385,11 +9240,23 @@ app.whenReady().then(async () => {
       (anchor.sourceOutUs - anchor.sourceInUs) / anchor.speed,
     );
     const [sayPath, ffprobePath] = await Promise.all([
-      commandPath("say"),
+      process.platform === "win32"
+        ? Promise.resolve(path.join(
+          process.env.SystemRoot || "C:\\Windows",
+          "System32",
+          "WindowsPowerShell",
+          "v1.0",
+          "powershell.exe",
+        ))
+        : commandPath("say"),
       commandPath("ffprobe"),
     ]);
-    if (!sayPath || !ffprobePath) {
-      throw new Error("未检测到 macOS say 或 ffprobe，无法合成旁白");
+    if (!sayPath || !fsSync.existsSync(sayPath) || !ffprobePath) {
+      throw new Error(
+        process.platform === "win32"
+          ? "未检测到 Windows PowerShell 或 ffprobe，无法合成旁白"
+          : "未检测到 macOS say 或 ffprobe，无法合成旁白",
+      );
     }
     const voice = String(task.payload.voice || "").trim() || undefined;
     const rateWpm = Math.max(
@@ -8407,6 +9274,7 @@ app.whenReady().then(async () => {
       .slice(0, 16);
     const synthesis = await synthesizeSystemVoiceover({
       sayPath,
+      engine: process.platform === "win32" ? "windows-sapi" : "macos-say",
       ffprobePath,
       text,
       outputPath: ({ textDigest }) => path.join(
@@ -8437,7 +9305,7 @@ app.whenReady().then(async () => {
         fadeInUs: Math.min(80_000, Math.floor(durationUs / 4)),
         fadeOutUs: Math.min(120_000, Math.floor(durationUs / 4)),
         synthesis: {
-          engine: "macos-say",
+          engine: process.platform === "win32" ? "windows-sapi" : "macos-say",
           ...(synthesis.voice ? { voice: synthesis.voice } : {}),
           rateWpm: synthesis.rateWpm,
           textDigest: synthesis.textDigest,
@@ -8543,6 +9411,206 @@ app.whenReady().then(async () => {
     return { ok: true, taskId: task.id, preview };
   });
 
+  ipcMain.handle("editPlans:exportVideo", async (_event, payload = {}) => {
+    const planId = String(payload.planId || "").trim();
+    if (!planId) throw new Error("导出最终成片需要 planId");
+    const plan = getEditPlanRepository().get(planId);
+    if (!plan) throw new Error(`EditPlan 不存在: ${planId}`);
+    if (plan.provenance.scriptReview?.status === "pending") {
+      throw new Error("剪辑脚本尚未完成评分复审");
+    }
+    const [ffmpegPath, ffprobePath] = await Promise.all([
+      commandPath("ffmpeg"),
+      commandPath("ffprobe"),
+    ]);
+    if (!ffmpegPath || !ffprobePath) {
+      throw new Error("未检测到 ffmpeg/ffprobe，无法导出最终成片");
+    }
+    const rendered = await renderEditPlanProxy(plan, {
+      ffmpegPath,
+      ffprobePath,
+      outputRoot: getEditPreviewRoot(),
+      cacheRoot: path.join(app.getPath("userData"), "cache", "editing", "final-segments"),
+      quality: "final",
+      subtitleMode: "burn",
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      registerChild: () => {},
+    });
+    if (!rendered?.outputPath || !fsSync.existsSync(rendered.outputPath)) {
+      throw new Error("最终成片没有成功生成");
+    }
+    let destinationPath = String(payload.destinationPath || "").trim();
+    let selectedByDialog = false;
+    if (!destinationPath) {
+      const safeGoal = String(plan.provenance.goal || "ClipIQ")
+        .replace(/[<>:"/\\|?*\u0000-\u001F]/g, "-")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 80) || "ClipIQ";
+      const result = await dialog.showSaveDialog({
+        title: "导出最终成片",
+        defaultPath: path.join(
+          app.getPath("videos"),
+          `${safeGoal}-${plan.id.slice(-8)}.mp4`,
+        ),
+        filters: [{ name: "MP4 视频", extensions: ["mp4"] }],
+      });
+      if (result.canceled || !result.filePath) return { cancelled: true };
+      destinationPath = result.filePath;
+      selectedByDialog = true;
+    }
+    destinationPath = path.resolve(destinationPath);
+    if (path.extname(destinationPath).toLowerCase() !== ".mp4") {
+      destinationPath += ".mp4";
+    }
+    if (!selectedByDialog && fsSync.existsSync(destinationPath)) {
+      throw new Error("导出目标文件已存在");
+    }
+    await fs.mkdir(path.dirname(destinationPath), { recursive: true });
+    const tempPath = `${destinationPath}.clipiq-${process.pid}-${Date.now()}.tmp`;
+    try {
+      await fs.copyFile(rendered.outputPath, tempPath);
+      if (selectedByDialog) await fs.rm(destinationPath, { force: true });
+      await fs.rename(tempPath, destinationPath);
+    } catch (error) {
+      await fs.rm(tempPath, { force: true });
+      throw error;
+    }
+    const info = await fs.stat(destinationPath);
+    getEditPlanRepository().save({ ...plan, status: "exported" });
+    return {
+      cancelled: false,
+      ok: true,
+      outputPath: destinationPath,
+      bytes: info.size,
+      durationUs: rendered.durationUs,
+      width: rendered.width,
+      height: rendered.height,
+      fps: rendered.fps,
+      audioTarget: {
+        integratedLoudnessLufs: -16,
+        truePeakDbtp: -1.5,
+        loudnessRangeLu: 11,
+      },
+    };
+  });
+
+  ipcMain.handle("editPlans:evaluate", async (_event, payload = {}) => {
+    const planId = String(payload.planId || "").trim();
+    if (!planId) throw new Error("复审剪辑脚本需要 planId");
+    const result = await runEditScriptEvaluation(planId, {
+      minimumUsefulContentRecall: payload.minimumUsefulContentRecall,
+      round: payload.round,
+      maxRounds: payload.maxRounds,
+      targetScore: payload.targetScore,
+    });
+    return { ok: true, ...result };
+  });
+
+  ipcMain.handle("editPlans:iterate", async (_event, payload = {}) => {
+    const initialPlanId = String(payload.planId || "").trim();
+    if (!initialPlanId) throw new Error("迭代粗剪需要 planId");
+    const maxRounds = Math.max(1, Math.min(4, Number(payload.maxRounds) || 3));
+    const targetScore = Math.max(0, Math.min(100, Number(payload.targetScore) || 85));
+    const minimumUsefulContentRecall = payload.minimumUsefulContentRecall == null
+      ? 0
+      : Number(payload.minimumUsefulContentRecall);
+    let currentPlan = getEditPlanRepository().get(initialPlanId);
+    if (!currentPlan) throw new Error(`EditPlan 不存在: ${initialPlanId}`);
+    let bestPlan = currentPlan;
+    let bestReview = null;
+    const iterations = [];
+    let status = "limit_reached";
+    for (let round = 1; round <= maxRounds; round += 1) {
+      const evaluated = await runEditScriptEvaluation(currentPlan.id, {
+        minimumUsefulContentRecall,
+        round,
+        maxRounds,
+        targetScore,
+      });
+      const decision = shouldPromoteScriptReview(bestReview, evaluated.review, {
+        targetScore,
+      });
+      iterations.push({
+        round,
+        planId: currentPlan.id,
+        scriptSha256: evaluated.review.scriptSha256,
+        review: evaluated.review,
+        decision,
+      });
+      if (decision.promote) {
+        bestPlan = evaluated.plan;
+        bestReview = evaluated.review;
+      } else {
+        status = "converged";
+        break;
+      }
+      if (decision.passed) {
+        status = "passed";
+        break;
+      }
+      if (round === maxRounds) {
+        status = "limit_reached";
+        break;
+      }
+      currentPlan = await generateRecutFromReview(
+        bestPlan,
+        bestReview,
+        evaluated.inventory,
+      );
+    }
+    const runId = `edit-iteration-${_crypto.randomUUID()}`;
+    bestPlan = {
+      ...bestPlan,
+      provenance: {
+        ...bestPlan.provenance,
+        scriptReview: {
+          status,
+          round: iterations.length,
+          maxRounds,
+          targetScore,
+          ...(bestReview ? { review: bestReview } : {}),
+          runId,
+          completedAt: Date.now(),
+        },
+      },
+    };
+    getEditPlanRepository().save(bestPlan);
+    const studio = getStudioSessionRepository().get(bestPlan.sessionId);
+    if (studio && studio.currentEditPlanId !== bestPlan.id) {
+      getStudioSessionRepository().upsert({
+        ...studio,
+        currentEditPlanId: bestPlan.id,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    const run = {
+      id: runId,
+      initialPlanId,
+      bestPlanId: bestPlan.id,
+      status,
+      maxRounds,
+      targetScore,
+      minimumUsefulContentRecall,
+      iterations,
+      completedAt: Date.now(),
+    };
+    const runRoot = path.join(
+      getEditPreviewRoot(),
+      initialPlanId,
+      "evaluations",
+      "runs",
+    );
+    await fs.mkdir(runRoot, { recursive: true });
+    await fs.writeFile(
+      path.join(runRoot, `${run.id}.json`),
+      JSON.stringify(run, null, 2),
+      "utf8",
+    );
+    return { ok: true, run, bestPlan, bestReview };
+  });
+
   ipcMain.handle("editPlans:exportPackage", async (_event, payload = {}) => {
     const planId = String(payload.planId || "").trim();
     if (!planId) throw new Error("导出素材包需要 planId");
@@ -8583,7 +9651,7 @@ app.whenReady().then(async () => {
     if (!(Number.isFinite(targetDurationSec) && targetDurationSec > 0)) {
       throw new Error("生成粗剪需要有效目标时长");
     }
-    const targetDurationUs = Math.round(targetDurationSec * 1_000_000);
+    let targetDurationUs = Math.round(targetDurationSec * 1_000_000);
     const identityConfidence = payload.minimumIdentityConfidence == null
       ? undefined
       : Number(payload.minimumIdentityConfidence);
@@ -8601,15 +9669,60 @@ app.whenReady().then(async () => {
         .filter(Boolean),
     )];
     if (videoIds.length === 0) throw new Error("Studio 会话没有选择素材");
+    const minimumUsefulContentRecall = payload.minimumUsefulContentRecall == null
+      ? 0
+      : Number(payload.minimumUsefulContentRecall);
+    if (
+      !Number.isFinite(minimumUsefulContentRecall)
+      || minimumUsefulContentRecall < 0
+      || minimumUsefulContentRecall > 1
+    ) {
+      throw new Error("有用内容召回率必须在 0 到 1 之间");
+    }
 
     const allVideos = getVideoRepository().list({});
-    const videos = allVideos.filter((video) => videoIds.includes(video.id));
+    const videos = allVideos
+      .filter((video) => videoIds.includes(video.id))
+      .sort((left, right) =>
+        String(left.localPath || left.title || left.id)
+          .localeCompare(String(right.localPath || right.title || right.id)));
+    const chronologicalVideoIds = videos.map((video) => video.id);
     const shots = getShotRepository().list()
       .filter((shot) => videoIds.includes(shot.videoId || shot.assetProjectId));
     const appearances = getIdentityRepository().listAppearances()
       .filter((appearance) => videoIds.includes(appearance.videoId));
     const speakerTracks = getIdentityRepository().listSpeakerTracks()
       .filter((track) => videoIds.includes(track.videoId));
+    const shotCountByVideoId = new Map();
+    for (const shot of shots) {
+      const videoId = shot.videoId || shot.assetProjectId;
+      shotCountByVideoId.set(videoId, (shotCountByVideoId.get(videoId) || 0) + 1);
+    }
+    const missingVideos = videoIds.filter((videoId) =>
+      !videos.some((video) => video.id === videoId));
+    const incompleteVideos = videos.filter((video) =>
+      video.status !== "completed" || !(shotCountByVideoId.get(video.id) > 0));
+    if (missingVideos.length > 0 || incompleteVideos.length > 0) {
+      const details = [
+        ...missingVideos.map((videoId) => `${videoId}: 素材记录不存在`),
+        ...incompleteVideos.map((video) =>
+          `${video.id}: status=${video.status || "unknown"}, shots=${shotCountByVideoId.get(video.id) || 0}`),
+      ];
+      const error = new Error(
+        `MATERIAL_AUDIT_INCOMPLETE: 必须先完整分析全部 ${videoIds.length} 个源文件；`
+        + `当前仍有 ${details.length} 个未完成：${details.slice(0, 12).join("；")}`,
+      );
+      error.code = "MATERIAL_AUDIT_INCOMPLETE";
+      error.incompleteVideoIds = [
+        ...missingVideos,
+        ...incompleteVideos.map((video) => video.id),
+      ];
+      throw error;
+    }
+    const requestedPlannerCandidateLimit = Math.max(
+      chronologicalVideoIds.length,
+      Math.min(400, Number(payload.maximumCandidates) || 200),
+    );
     const candidateResult = buildVlogCandidates(
       shots,
       videos,
@@ -8617,7 +9730,8 @@ app.whenReady().then(async () => {
       speakerTracks,
       {
         videoIds,
-        maximumCandidates: Math.max(1, Math.min(200, Number(payload.maximumCandidates) || 80)),
+        // 内容裁判必须看到截断前的完整合法候选，Planner 才单独限流。
+        maximumCandidates: 2_000,
         minimumIdentityConfidence: identityConfidence,
         personIds: Array.isArray(payload.personIds) ? payload.personIds : undefined,
         speakerIds: Array.isArray(payload.speakerIds) ? payload.speakerIds : undefined,
@@ -8644,7 +9758,6 @@ app.whenReady().then(async () => {
       const reasons = [...new Set(candidateResult.rejected.map((item) => item.message))];
       throw new Error(`没有可执行的真实 Shot 候选${reasons.length ? `: ${reasons.join("；")}` : ""}`);
     }
-
     const requestedMethodologyIds = [...new Set(
       (Array.isArray(payload.methodologyIds) && payload.methodologyIds.length
         ? payload.methodologyIds
@@ -8679,9 +9792,125 @@ app.whenReady().then(async () => {
       }
     }
 
+    const provider = await loadComplexTextProvider();
+    const isLocalProvider = provider?.source === "local_llama";
+    if (
+      !provider?.model
+      || (!isLocalProvider && (!provider.apiKeyRef || !provider.baseUrl))
+    ) {
+      throw new Error("未配置 complex_text 任务槽位的 LLM 供应商");
+    }
+
+    // Agent A：在 Planner 之前独立冻结“有用内容”分母。按块调用是为控制上下文，
+    // 但每块内仍要求逐项返回，任何遗漏都会使生成失败，不能静默缩小分母。
+    const curatorChunkSize = Math.max(
+      10,
+      Math.min(80, Number(payload.curatorChunkSize) || 50),
+    );
+    const inventoryAssessments = [];
+    for (let offset = 0; offset < candidateResult.candidates.length; offset += curatorChunkSize) {
+      const chunk = candidateResult.candidates.slice(offset, offset + curatorChunkSize);
+      const curatorPrompt = buildUsefulContentCuratorPrompt({ goal, candidates: chunk });
+      const completion = await callJsonCompletionWithRetry(provider, {
+        ...curatorPrompt,
+        temperature: 0.1,
+        responseFormat: {
+          type: "json_schema",
+          json_schema: {
+            name: "useful_content_inventory",
+            strict: false,
+            schema: USEFUL_CONTENT_INVENTORY_SCHEMA,
+          },
+        },
+      });
+      const parsedInventory = parseUsefulContentInventory(
+        completion.parsed,
+        chunk,
+        {
+          goal,
+          assessedAt: evidenceGeneratedAt,
+          minimumConfidence: 0.55,
+        },
+      );
+      if (!parsedInventory.inventory) {
+        throw new Error(
+          `源素材内容裁判输出无效: ${parsedInventory.errors.slice(0, 8).join("；")}`,
+        );
+      }
+      inventoryAssessments.push(...parsedInventory.inventory.assessments);
+    }
+    const inventoryCanonical = JSON.stringify({
+      version: 1,
+      goal,
+      assessments: inventoryAssessments,
+    });
+    const usefulContentInventory = {
+      version: 1,
+      digest: require("node:crypto")
+        .createHash("sha256")
+        .update(inventoryCanonical)
+        .digest("hex"),
+      goal,
+      assessedAt: evidenceGeneratedAt,
+      assessments: inventoryAssessments,
+    };
+    const usefulCandidates = usefulCandidatesFromInventory(
+      candidateResult.candidates,
+      usefulContentInventory,
+    );
+    if (usefulCandidates.length === 0) {
+      throw new Error("独立内容裁判没有识别出可用于成片的真实片段");
+    }
+    const feasibility = calculateUsefulRetention({
+      id: "feasibility",
+      version: 1,
+      sessionId,
+      status: "draft",
+      canvas: payload.canvas || { width: 1080, height: 1920, fps: 30 },
+      targetDurationUs,
+      actualDurationUs: 0,
+      tracks: [{ id: "video", kind: "video", items: [] }],
+      transitions: [],
+      provenance: {
+        goal,
+        genre: "vlog",
+        methodologyIds: [],
+        generatedAt: evidenceGeneratedAt,
+      },
+      validation: { valid: true, warnings: [], errors: [] },
+    }, usefulContentInventory, minimumUsefulContentRecall);
+    if (!feasibility.feasibleAtTargetDuration) {
+      if (payload.autoExtendTargetDuration === false) {
+        const error = new Error(
+          `USEFUL_RETENTION_INFEASIBLE: 目标时长 ${(targetDurationUs / 1_000_000).toFixed(1)} 秒`
+          + `不足以保留 ${Math.round(minimumUsefulContentRecall * 100)}% 有用内容，`
+          + `至少需要 ${(feasibility.requiredUsefulDurationUs / 1_000_000).toFixed(1)} 秒。`,
+        );
+        error.code = "USEFUL_RETENTION_INFEASIBLE";
+        throw error;
+      }
+      targetDurationUs = feasibility.requiredUsefulDurationUs;
+    }
+    const rankedUsefulCandidates = usefulCandidates
+      .sort((left, right) =>
+        right.qualityScore - left.qualityScore
+        || chronologicalVideoIds.indexOf(left.videoId) - chronologicalVideoIds.indexOf(right.videoId)
+        || left.startUs - right.startUs);
+    const reservedCandidateIds = new Set();
+    const reservedBySource = chronologicalVideoIds.flatMap((videoId) => {
+      const candidate = rankedUsefulCandidates.find((item) => item.videoId === videoId);
+      if (!candidate) return [];
+      reservedCandidateIds.add(candidate.candidateId);
+      return [candidate];
+    });
+    const plannerPool = [
+      ...reservedBySource,
+      ...rankedUsefulCandidates.filter((candidate) =>
+        !reservedCandidateIds.has(candidate.candidateId)),
+    ].slice(0, requestedPlannerCandidateLimit);
     const shotById = new Map(shots.map((shot) => [shot.id, shot]));
     const videoById = new Map(videos.map((video) => [video.id, video]));
-    const sources = candidateResult.candidates
+    const sources = plannerPool
       .map((candidate) => {
         const shot = shotById.get(candidate.shotId);
         const video = videoById.get(candidate.videoId);
@@ -8700,13 +9929,75 @@ app.whenReady().then(async () => {
       })
       .filter(Boolean);
 
-    const provider = await loadComplexTextProvider();
-    const isLocalProvider = provider?.source === "local_llama";
-    if (
-      !provider?.model
-      || (!isLocalProvider && (!provider.apiKeyRef || !provider.baseUrl))
-    ) {
-      throw new Error("未配置 complex_text 任务槽位的 LLM 供应商");
+    let storyOutline = null;
+    let plannerCandidates = plannerPool;
+    if (targetDurationUs >= 90_000_000 && plannerPool.length >= 12) {
+      const outlinePrompt = buildVlogOutlinePrompt({
+        goal,
+        targetDurationUs,
+        candidates: plannerPool,
+        evidenceQuality,
+      });
+      const outlineCompletion = await callJsonCompletionWithRetry(provider, {
+        ...outlinePrompt,
+        temperature: 0.2,
+        responseFormat: {
+          type: "json_schema",
+          json_schema: {
+            name: "vlog_story_outline",
+            strict: false,
+            schema: VLOG_OUTLINE_OUTPUT_SCHEMA,
+          },
+        },
+      });
+      const outlineResult = parseVlogOutlineOutput(
+        outlineCompletion.parsed,
+        plannerPool,
+      );
+      if (!outlineResult.outline) {
+        throw new Error(
+          `长片叙事大纲无效: ${outlineResult.errors.join("；") || "没有有效章节"}`,
+        );
+      }
+      if (outlineResult.errors.length > 0) {
+        log.warn(
+          "editPlans:generate",
+          `长片大纲已过滤无效引用: ${outlineResult.errors.join("；")}`,
+        );
+      }
+      storyOutline = outlineResult.outline;
+      const outlinedCandidateIds = new Set(
+        storyOutline.chapters.flatMap((chapter) => chapter.candidateIds),
+      );
+      const outlinedCandidates = plannerPool
+        .filter((candidate) => outlinedCandidateIds.has(candidate.candidateId));
+      const outlinedDurationUs = outlinedCandidates.reduce(
+        (total, candidate) => total + candidate.durationUs,
+        0,
+      );
+      const availableDurationUs = plannerPool.reduce(
+        (total, candidate) => total + candidate.durationUs,
+        0,
+      );
+      const minimumOutlineCoverageUs = Math.min(
+        targetDurationUs,
+        availableDurationUs,
+      ) * 0.65;
+      if (
+        outlinedCandidates.length < 3
+        || outlinedDurationUs < minimumOutlineCoverageUs
+      ) {
+        throw new Error(
+          `长片叙事大纲覆盖不足: ${outlinedCandidates.length} 个候选、`
+          + `${(outlinedDurationUs / 1_000_000).toFixed(1)} 秒，`
+          + `至少需要 ${(minimumOutlineCoverageUs / 1_000_000).toFixed(1)} 秒。`,
+        );
+      }
+      plannerCandidates = [
+        ...reservedBySource,
+        ...outlinedCandidates.filter((candidate) =>
+          !reservedCandidateIds.has(candidate.candidateId)),
+      ];
     }
     const variantCount = Number(payload.variantCount ?? 1);
     const variantSpecs = variantCount === 1
@@ -8729,9 +10020,23 @@ app.whenReady().then(async () => {
         const prompt = buildVlogPlannerPrompt({
           goal,
           targetDurationUs,
-          candidates: candidateResult.candidates,
+          candidates: plannerCandidates,
+          sourceVideoIds: chronologicalVideoIds,
+          sourceAssessmentSummaries: summarizeUsefulInventoryBySource(
+            usefulContentInventory,
+            chronologicalVideoIds,
+          ),
+          preferredSourceCoverage: payload.preferredSourceCoverage == null
+            ? 0.8
+            : Number(payload.preferredSourceCoverage),
+          minimumUsefulContentRecall,
+          uniqueUsefulDurationUs: feasibility.uniqueUsefulDurationUs,
+          reviewFeedback: Array.isArray(payload.reviewFeedback)
+            ? payload.reviewFeedback.map(String).slice(0, 24)
+            : undefined,
           methodologySummaries,
           evidenceQuality,
+          ...(storyOutline ? { storyOutline } : {}),
           ...(variantSpec ? {
             variant: {
               ...variantSpec,
@@ -8739,7 +10044,7 @@ app.whenReady().then(async () => {
             },
           } : {}),
         });
-        const completionResult = await openaiClient.callJsonCompletion(provider, {
+        const completionResult = await callJsonCompletionWithRetry(provider, {
           ...prompt,
           temperature: variantSpec ? 0.3 : 0.2,
           responseFormat: {
@@ -8753,12 +10058,16 @@ app.whenReady().then(async () => {
         });
         const plannerResult = parseVlogPlannerOutput(
           completionResult.parsed,
-          candidateResult.candidates,
+          plannerCandidates,
+          chronologicalVideoIds,
         );
         return {
           selections: plannerResult.selections,
           errors: plannerResult.errors,
-          value: { plannerResult, completionResult },
+          value: {
+            plannerResult,
+            completionResult,
+          },
         };
       },
     });
@@ -8776,7 +10085,7 @@ app.whenReady().then(async () => {
         count: variantSpecs.length,
         selectionSignature: signature,
       } : undefined;
-      const plan = compileEditPlan(plannerResult.selections, sources, {
+      let plan = compileEditPlan(plannerResult.selections, sources, {
         planId,
         sessionId,
         targetDurationUs,
@@ -8786,6 +10095,7 @@ app.whenReady().then(async () => {
         generatedAt: evidenceGeneratedAt,
         plannerProvider: provider.id,
         plannerModel: completionResult.model || provider.model,
+        ...(storyOutline ? { storyOutline } : {}),
         ...(variant ? { variant } : {}),
         evidenceQuality,
         maxClipDurationUs: Math.round(
@@ -8800,6 +10110,90 @@ app.whenReady().then(async () => {
           `EditPlan 校验失败 (${plan.id}): ${plan.validation.errors.map((issue) => issue.message).join("；")}`,
         );
       }
+      const retention = calculateUsefulRetention(
+        plan,
+        usefulContentInventory,
+        minimumUsefulContentRecall,
+      );
+      const selectedVideoTrack = plan.tracks.find((track) => track.kind === "video");
+      const selectedClips = selectedVideoTrack?.kind === "video"
+        ? selectedVideoTrack.items
+        : [];
+      const selectedByVideoId = new Map();
+      for (const clip of selectedClips) {
+        const list = selectedByVideoId.get(clip.videoId) || [];
+        list.push(clip);
+        selectedByVideoId.set(clip.videoId, list);
+      }
+      const candidateCountByVideoId = new Map();
+      for (const candidate of candidateResult.candidates) {
+        candidateCountByVideoId.set(
+          candidate.videoId,
+          (candidateCountByVideoId.get(candidate.videoId) || 0) + 1,
+        );
+      }
+      const usefulCountByVideoId = new Map();
+      for (const assessment of usefulContentInventory.assessments) {
+        if (assessment.usefulRangesUs.length === 0) continue;
+        usefulCountByVideoId.set(
+          assessment.videoId,
+          (usefulCountByVideoId.get(assessment.videoId) || 0) + 1,
+        );
+      }
+      const materialDecisions = chronologicalVideoIds.map((videoId, chronologyIndex) => {
+        const decision = plannerResult.sourceDecisions.find((item) =>
+          item.videoId === videoId);
+        const clips = selectedByVideoId.get(videoId) || [];
+        return {
+          videoId,
+          chronologyIndex,
+          decision: decision?.decision || "excluded",
+          reason: decision?.reason || "Planner 未提供去留理由",
+          candidateCount: candidateCountByVideoId.get(videoId) || 0,
+          usefulCandidateCount: usefulCountByVideoId.get(videoId) || 0,
+          selectedCandidateIds: clips.map((clip) => clip.candidateId),
+          selectedDurationUs: clips.reduce((total, clip) =>
+            total + Math.round((clip.sourceOutUs - clip.sourceInUs) / clip.speed), 0),
+        };
+      });
+      const materialAudit = {
+        version: 1,
+        sourceCount: chronologicalVideoIds.length,
+        analyzedSourceCount: chronologicalVideoIds.length,
+        assessedSourceCount: materialDecisions.length,
+        includedSourceCount: materialDecisions.filter((item) =>
+          item.decision === "included").length,
+        excludedSourceCount: materialDecisions.filter((item) =>
+          item.decision === "excluded").length,
+        completeness: chronologicalVideoIds.length > 0
+          ? materialDecisions.length / chronologicalVideoIds.length
+          : 1,
+        complete: materialDecisions.length === chronologicalVideoIds.length
+          && materialDecisions.every((item) =>
+            item.reason && !item.reason.includes("未提供去留理由")),
+        decisions: materialDecisions,
+        createdAt: Date.now(),
+      };
+      if (!materialAudit.complete) {
+        throw new Error("MATERIAL_AUDIT_INCOMPLETE: Planner 没有为全部源文件提供可审计的去留理由");
+      }
+      plan = {
+        ...plan,
+        provenance: {
+          ...plan.provenance,
+          usefulContent: {
+            inventoryDigest: usefulContentInventory.digest,
+              retention,
+            },
+          materialAudit,
+          scriptReview: {
+            status: "pending",
+            round: 0,
+            maxRounds: 3,
+            targetScore: 85,
+          },
+        },
+      };
       plans.push(plan);
     }
 
@@ -8812,6 +10206,20 @@ app.whenReady().then(async () => {
       db.exec("ROLLBACK");
       throw error;
     }
+    for (const plan of plans) {
+      const evaluationRoot = path.join(getEditPreviewRoot(), plan.id, "evaluations");
+      await fs.mkdir(evaluationRoot, { recursive: true });
+      await fs.writeFile(
+        path.join(evaluationRoot, "useful-content-inventory.json"),
+        JSON.stringify(usefulContentInventory, null, 2),
+        "utf8",
+      );
+      await fs.writeFile(
+        path.join(evaluationRoot, "material-audit.json"),
+        JSON.stringify(plan.provenance.materialAudit, null, 2),
+        "utf8",
+      );
+    }
     return {
       ok: true,
       plan: plans[0],
@@ -8819,6 +10227,12 @@ app.whenReady().then(async () => {
       ...(variantGroupId ? { variantGroupId } : {}),
       candidateCount: candidateResult.candidates.length,
       rejectedCount: candidateResult.rejected.length,
+      plannerCandidateCount: plannerCandidates.length,
+      ...(storyOutline ? { storyOutline } : {}),
+      usefulContentInventory,
+      usefulRetention: plans[0]?.provenance?.usefulContent?.retention,
+      materialAudit: plans[0]?.provenance?.materialAudit,
+      targetDurationAdjusted: targetDurationUs !== Math.round(targetDurationSec * 1_000_000),
       evidenceQuality,
     };
   });
@@ -9899,6 +11313,26 @@ app.whenReady().then(async () => {
 
       // 纯音频文件(无视频流)跳过镜头检测和抽帧,直接靠字幕做文本分析
       const hasVideoStream = inspected.width > 0 && inspected.height > 0;
+      let contentAnalysisInputPath = videoPath;
+      if (hasVideoStream && ffmpegPath) {
+        const contentAnalysisProxy = await ensureAnalysisProxyForSource({
+          ffmpeg: ffmpegPath,
+          sourcePath: videoPath,
+          sourceInfo: inspected,
+          cacheRoot: path.join(artifactDir, "analysis-proxy"),
+          handle,
+        });
+        contentAnalysisInputPath = contentAnalysisProxy.inputPath;
+        if (contentAnalysisProxy.proxied) {
+          send(
+            31,
+            "内容分析",
+            contentAnalysisProxy.fromCache
+              ? "复用低分辨率分析代理"
+              : "已生成低分辨率分析代理",
+          );
+        }
+      }
       let scenes = [];
       let frames = [];
       let framesDir = path.join(artifactDir, "frames");
@@ -9911,7 +11345,7 @@ app.whenReady().then(async () => {
         log.info("summary", `[3/6] 检测镜头切换, threshold=0.3`);
         send(32, "内容分析", "检测镜头");
         if (ffmpegPath) {
-          scenes = await detectScenes(ffmpegPath, videoPath, 0.3, handle);
+          scenes = await detectScenes(ffmpegPath, contentAnalysisInputPath, 0.3, handle);
           log.info("summary", `镜头切换检测完成: ${scenes.length} 个切点`);
         } else {
           log.warn("summary", "ffmpeg 不可用, 跳过镜头检测");
@@ -9924,7 +11358,7 @@ app.whenReady().then(async () => {
         send(38, "内容分析", "抽取关键画面");
         const plan = planFramePlan(scenes, inspected.durationSec, targetCount);
         await fs.mkdir(framesDir, { recursive: true });
-        const built = await buildFrames(ffmpegPath, videoPath, plan, framesDir, handle,
+        const built = await buildFrames(ffmpegPath, contentAnalysisInputPath, plan, framesDir, handle,
           (i, total) => send(38 + Math.round((i / total) * 12), "抽帧", `抽帧 ${i + 1}/${total}`),
         );
         frames = built.frames;
@@ -10296,7 +11730,8 @@ app.whenReady().then(async () => {
     return taskScheduler.whenSettled(task.id);
   });
 
-  // v2: 素材自动分镜 (复用 ffprobe + ffmpeg scenedetect,不需要 LLM)
+  // v2: 素材自动分镜。4K / 10-bit 素材先生成可复用分析代理，
+  // 后续场景检测、关键帧和人物采样共用同一时间轴，避免反复解码原片。
   // 输入: { assetProjectId, filePath, durationSec }
   // 输出: Shot[] 写入 shots 表
   ipcMain.handle("shots:analyze", async (_event, { videoId, assetProjectId, filePath, durationSec } = {}) => {
@@ -10304,25 +11739,26 @@ app.whenReady().then(async () => {
     if (!vid || !filePath) throw new Error("shots:analyze 需要 videoId + filePath");
     const ffmpeg = await commandPath("ffmpeg");
     if (!ffmpeg) throw new Error("未找到 ffmpeg");
+    const inspected = await inspectVideo(filePath);
+    if (inspected.width === 0 && inspected.height === 0) {
+      throw new Error("素材没有可分析的视频流");
+    }
+    const analysisProxy = await ensureAnalysisProxyForSource({
+      ffmpeg,
+      sourcePath: filePath,
+      sourceInfo: inspected,
+      cacheRoot: path.join(getVideoDir(vid), "analysis-proxy"),
+    });
     // 用 ffmpeg scenedetect filter 输出场景切换帧时间戳
-    const total = Math.max(1, Number(durationSec) || 0);
+    const total = Math.max(1, inspected.durationSec || Number(durationSec) || 0);
     let boundaries = [];
     try {
-      const { stderr } = await new Promise((resolve) => {
-        execFile(ffmpeg, [
-          "-i", filePath,
-          "-filter:v", "select='gt(scene,0.3)',showinfo",
-          "-f", "null", "-",
-        ], { windowsHide: true, maxBuffer: 32 * 1024 * 1024 }, (err, stdout, stderr) => {
-          resolve({ stderr: stderr?.toString() || "" });
-        });
-      });
-      const re = /pts_time:([\d.]+)/g;
-      let m;
-      while ((m = re.exec(stderr)) !== null) {
-        const t = Number(m[1]);
-        if (Number.isFinite(t) && t > 0.5) boundaries.push(t);
-      }
+      const sceneStarts = await detectScenes(
+        ffmpeg,
+        analysisProxy.inputPath,
+        0.3,
+      );
+      boundaries = sceneStarts.filter((timeSec) => timeSec > 0.5);
     } catch {
       boundaries = [];
     }
@@ -10354,7 +11790,17 @@ app.whenReady().then(async () => {
     }
     // 落库 (v3 schema)
     getShotRepository().replaceForVideo(vid, shots);
-    return { ok: true, shots };
+    return {
+      ok: true,
+      shots,
+      analysisProxy: {
+        proxied: analysisProxy.proxied,
+        fromCache: analysisProxy.fromCache,
+        reasons: analysisProxy.reasons,
+        outputPath: analysisProxy.proxied ? analysisProxy.inputPath : null,
+        spec: analysisProxy.descriptor.spec,
+      },
+    };
   });
 
   function formatTime(sec) {

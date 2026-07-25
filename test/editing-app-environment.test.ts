@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -211,7 +212,81 @@ describe("剪映 / CapCut 环境只读探测", () => {
     ]));
   });
 
-  it("非 macOS 不猜测兼容路径", () => {
+  it("在 Windows 读取版本化剪映安装和默认草稿根目录", () => {
+    const root = tempDir();
+    const appsRoot = path.join(
+      root,
+      "AppData",
+      "Local",
+      "JianyingPro",
+      "Apps",
+    );
+    const appPath = path.join(
+      appsRoot,
+      "11.1.0.14287",
+      "JianyingPro.exe",
+    );
+    const draftRoot = path.join(
+      root,
+      "AppData",
+      "Local",
+      "JianyingPro",
+      "User Data",
+      "Projects",
+      "com.lveditor.draft",
+    );
+    mkdirSync(path.dirname(appPath), { recursive: true });
+    writeFileSync(appPath, "");
+    writeFileSync(path.join(appsRoot, "JianyingProPacket.xml"), [
+      "<packet>",
+      "  <appver value=\"11.1.0\" />",
+      "  <full_appver value=\"11.1.0.14287\" />",
+      "</packet>",
+    ].join("\n"));
+    mkdirSync(path.join(draftRoot, "Windows 测试草稿"), { recursive: true });
+
+    const report = detectEditingAppEnvironment({
+      platform: "win32",
+      homeDir: root,
+      applicationRoots: [appsRoot],
+      detectedAt: 456,
+    });
+
+    expect(report).toMatchObject({
+      platform: "win32",
+      detectedAt: 456,
+      readiness: "ready_for_spike",
+      exporterReady: false,
+      installations: [{
+        kind: "jianying",
+        name: "剪映专业版",
+        appPath,
+        bundleId: "com.lemon.lv",
+        version: "11.1.0",
+        build: "11.1.0.14287",
+        readable: true,
+        compatibility: "unverified",
+      }],
+    });
+    expect(report.draftRoots).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        kind: "jianying",
+        path: draftRoot,
+        source: "known_default",
+        exists: true,
+        readable: true,
+        writable: true,
+        projectCount: 1,
+      }),
+    ]));
+    expect(report.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "TARGET_VERSION_UNVERIFIED" }),
+    ]));
+    expect(report.issues.some((issue) =>
+      issue.code === "PLATFORM_UNSUPPORTED")).toBe(false);
+  });
+
+  it("不支持的平台不猜测兼容路径", () => {
     const report = detectEditingAppEnvironment({
       platform: "linux",
       detectedAt: 2,

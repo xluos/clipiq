@@ -2,6 +2,7 @@ import {
   constants,
   accessSync,
   existsSync,
+  readFileSync,
   readdirSync,
   statSync,
 } from "node:fs";
@@ -85,14 +86,20 @@ export type EditingAppEnvironmentOptions = {
   detectedAt?: number;
 };
 
-const KNOWN_APP_NAMES = [
+const KNOWN_MAC_APP_NAMES = [
   "剪映专业版.app",
   "JianyingPro.app",
   "CapCut.app",
 ];
 
+const KNOWN_WINDOWS_EXECUTABLES = [
+  "JianyingPro.exe",
+  "CapCut.exe",
+];
+
 // 只有九项真机检查和证据报告全部通过的精确 build 才能加入。
-// 当前真机 Spike 尚未执行，保持空数组会让 exporterReady 永远为 false。
+// Windows 11.1 富内容闭环已通过，仍缺源素材缺失诊断和正式证据报告；
+// 保持空数组会让 exporterReady 为 false。
 export const VERIFIED_EDITING_APP_TARGETS:
   ReadonlyArray<VerifiedEditingAppTarget> = Object.freeze([]);
 
@@ -105,7 +112,7 @@ function canAccessDefault(targetPath: string, mode: number): boolean {
   }
 }
 
-function readAppMetadataDefault(appPath: string): EditingAppMetadata {
+function readMacAppMetadata(appPath: string): EditingAppMetadata {
   const plistPath = path.join(appPath, "Contents", "Info.plist");
   if (!existsSync(plistPath)) return {};
   const result = spawnSync("/usr/bin/plutil", [
@@ -137,6 +144,56 @@ function readAppMetadataDefault(appPath: string): EditingAppMetadata {
   }
 }
 
+function readWindowsPacketMetadata(appPath: string): EditingAppMetadata {
+  const kind = inferKind(appPath);
+  const appName = kind === "capcut" ? "CapCut" : "剪映专业版";
+  const bundleId = kind === "capcut"
+    ? "com.lemon.lvoverseas"
+    : "com.lemon.lv";
+  const versionDirectory = path.basename(path.dirname(appPath));
+  const appsDirectory = /^\d+(?:\.\d+){2,}$/.test(versionDirectory)
+    ? path.dirname(path.dirname(appPath))
+    : path.dirname(appPath);
+  const packetNames = kind === "capcut"
+    ? ["CapCutPacket.xml", "JianyingProPacket.xml"]
+    : ["JianyingProPacket.xml"];
+  for (const packetName of packetNames) {
+    const packetPath = path.join(appsDirectory, packetName);
+    if (!existsSync(packetPath)) continue;
+    try {
+      const packet = readFileSync(packetPath, "utf8");
+      const version = packet.match(/<appver\s+value="([^"]+)"/i)?.[1]?.trim();
+      const build = packet.match(/<full_appver\s+value="([^"]+)"/i)?.[1]?.trim();
+      return {
+        name: appName,
+        bundleId,
+        ...(version ? { version } : {}),
+        ...(build ? { build } : {}),
+      };
+    } catch {
+      // 安装清单不可读时继续从版本目录推断。
+    }
+  }
+  if (/^\d+(?:\.\d+){2,}$/.test(versionDirectory)) {
+    const versionParts = versionDirectory.split(".");
+    return {
+      name: appName,
+      bundleId,
+      version: versionParts.slice(0, 3).join("."),
+      build: versionDirectory,
+    };
+  }
+  return { name: appName, bundleId };
+}
+
+function readAppMetadataDefault(
+  appPath: string,
+  platform: string,
+): EditingAppMetadata {
+  if (platform === "win32") return readWindowsPacketMetadata(appPath);
+  return readMacAppMetadata(appPath);
+}
+
 function inferKind(value: string): EditingAppKind | undefined {
   const normalized = value.toLocaleLowerCase();
   if (
@@ -155,12 +212,39 @@ function inferKind(value: string): EditingAppKind | undefined {
   return undefined;
 }
 
-function editingAppPathCandidates(applicationRoots: string[]): string[] {
+function editingAppPathCandidates(
+  applicationRoots: string[],
+  platform: string,
+): string[] {
   const values = new Set<string>();
   for (const root of applicationRoots) {
-    for (const name of KNOWN_APP_NAMES) {
-      values.add(path.join(root, name));
+    if (platform === "win32") {
+      const versionedKinds = new Set<EditingAppKind>();
+      try {
+        for (const entry of readdirSync(root, { withFileTypes: true })) {
+          if (!entry.isDirectory() || !/^\d+(?:\.\d+){2,}$/.test(entry.name)) {
+            continue;
+          }
+          for (const executable of KNOWN_WINDOWS_EXECUTABLES) {
+            const executablePath = path.join(root, entry.name, executable);
+            if (!existsSync(executablePath)) continue;
+            values.add(executablePath);
+            const kind = inferKind(executable);
+            if (kind) versionedKinds.add(kind);
+          }
+        }
+      } catch {
+        // 应用目录不存在或不可读时继续检查其他候选根目录。
+      }
+      for (const executable of KNOWN_WINDOWS_EXECUTABLES) {
+        const kind = inferKind(executable);
+        if (kind && !versionedKinds.has(kind)) {
+          values.add(path.join(root, executable));
+        }
+      }
+      continue;
     }
+    for (const name of KNOWN_MAC_APP_NAMES) values.add(path.join(root, name));
     try {
       for (const entry of readdirSync(root, { withFileTypes: true })) {
         if (
@@ -180,7 +264,36 @@ function editingAppPathCandidates(applicationRoots: string[]): string[] {
 
 function defaultDraftRootCandidates(
   homeDir: string,
+  platform: string,
 ): NonNullable<EditingAppEnvironmentOptions["draftRootCandidates"]> {
+  if (platform === "win32") {
+    return [
+      {
+        kind: "jianying",
+        path: path.join(
+          homeDir,
+          "AppData",
+          "Local",
+          "JianyingPro",
+          "User Data",
+          "Projects",
+          "com.lveditor.draft",
+        ),
+      },
+      {
+        kind: "capcut",
+        path: path.join(
+          homeDir,
+          "AppData",
+          "Local",
+          "CapCut",
+          "User Data",
+          "Projects",
+          "com.lveditor.draft",
+        ),
+      },
+    ];
+  }
   return [
     {
       kind: "jianying",
@@ -233,15 +346,19 @@ function defaultDraftRootCandidates(
 
 function discoveredDraftRootCandidates(
   homeDir: string,
+  platform: string,
 ): Array<{
   kind: EditingAppKind;
   path: string;
 }> {
   const values: Array<{ kind: EditingAppKind; path: string }> = [];
-  for (const base of [
-    path.join(homeDir, "Movies"),
-    path.join(homeDir, "Library", "Application Support"),
-  ]) {
+  const bases = platform === "win32"
+    ? [path.join(homeDir, "AppData", "Local")]
+    : [
+      path.join(homeDir, "Movies"),
+      path.join(homeDir, "Library", "Application Support"),
+    ];
+  for (const base of bases) {
     try {
       for (const entry of readdirSync(base, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
@@ -304,6 +421,32 @@ function inspectDraftRoot(
   };
 }
 
+function defaultApplicationRoots(
+  homeDir: string,
+  platform: string,
+): string[] {
+  if (platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA
+      || path.join(homeDir, "AppData", "Local");
+    const programFiles = [
+      process.env.ProgramFiles,
+      process.env["ProgramFiles(x86)"],
+    ].filter((value): value is string => Boolean(value));
+    return [...new Set([
+      path.join(localAppData, "JianyingPro", "Apps"),
+      path.join(localAppData, "CapCut", "Apps"),
+      ...programFiles.flatMap((root) => [
+        path.join(root, "JianyingPro"),
+        path.join(root, "CapCut"),
+      ]),
+    ])];
+  }
+  return [
+    "/Applications",
+    path.join(homeDir, "Applications"),
+  ];
+}
+
 export function detectEditingAppEnvironment(
   options: EditingAppEnvironmentOptions = {},
 ): EditingAppEnvironmentReport {
@@ -311,7 +454,7 @@ export function detectEditingAppEnvironment(
   const homeDir = options.homeDir || os.homedir();
   const detectedAt = options.detectedAt ?? Date.now();
   const issues: EditingAppEnvironmentIssue[] = [];
-  if (platform !== "darwin") {
+  if (platform !== "darwin" && platform !== "win32") {
     return {
       platform,
       detectedAt,
@@ -322,29 +465,31 @@ export function detectEditingAppEnvironment(
       issues: [{
         code: "PLATFORM_UNSUPPORTED",
         severity: "error",
-        message: "当前只实现 macOS 剪映/CapCut 环境探测。",
+        message: "当前只支持 macOS 和 Windows 剪映/CapCut 环境探测。",
       }],
     };
   }
 
-  const applicationRoots = options.applicationRoots || [
-    "/Applications",
-    path.join(homeDir, "Applications"),
-  ];
-  const readAppMetadata = options.readAppMetadata || readAppMetadataDefault;
+  const applicationRoots = options.applicationRoots
+    || defaultApplicationRoots(homeDir, platform);
+  const readAppMetadata = options.readAppMetadata
+    || ((appPath: string) => readAppMetadataDefault(appPath, platform));
   const canAccess = options.canAccess || canAccessDefault;
   const verifiedTargets = options.verifiedTargets || VERIFIED_EDITING_APP_TARGETS;
   const installations: EditingAppInstallation[] = [];
 
-  for (const appPath of editingAppPathCandidates(applicationRoots)) {
+  for (const appPath of editingAppPathCandidates(applicationRoots, platform)) {
     if (!existsSync(appPath)) continue;
-    let isDirectory = false;
+    let isValidInstallation = false;
     try {
-      isDirectory = statSync(appPath).isDirectory();
+      const stat = statSync(appPath);
+      isValidInstallation = platform === "win32"
+        ? stat.isFile()
+        : stat.isDirectory();
     } catch {
       // 后续按未安装处理。
     }
-    if (!isDirectory) continue;
+    if (!isValidInstallation) continue;
     const metadata = readAppMetadata(appPath);
     const kind = inferKind([
       path.basename(appPath),
@@ -366,7 +511,7 @@ export function detectEditingAppEnvironment(
       : "unverified";
     installations.push({
       kind,
-      name: metadata.name || path.basename(appPath, ".app"),
+      name: metadata.name || path.basename(appPath, path.extname(appPath)),
       appPath,
       ...(metadata.bundleId ? { bundleId: metadata.bundleId } : {}),
       ...(metadata.version ? { version: metadata.version } : {}),
@@ -385,11 +530,11 @@ export function detectEditingAppEnvironment(
       source: "override" as const,
     }))
     : [
-      ...defaultDraftRootCandidates(homeDir).map((candidate) => ({
+      ...defaultDraftRootCandidates(homeDir, platform).map((candidate) => ({
         ...candidate,
         source: "known_default" as const,
       })),
-      ...discoveredDraftRootCandidates(homeDir).map((candidate) => ({
+      ...discoveredDraftRootCandidates(homeDir, platform).map((candidate) => ({
         ...candidate,
         source: "discovered" as const,
       })),
@@ -426,7 +571,7 @@ export function detectEditingAppEnvironment(
       issues.push({
         code: "TARGET_VERSION_UNVERIFIED",
         severity: "info",
-        message: `${installation.name} ${installation.version} 尚未通过固定用例真机验证。`,
+        message: `${installation.name} ${installation.version} 尚未通过完整固定用例真机验证。`,
         kind: installation.kind,
         path: installation.appPath,
       });

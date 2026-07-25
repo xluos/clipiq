@@ -120,6 +120,7 @@ async function streamSSE(response, onEvent) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let receivedDone = false;
   // eslint-disable-next-line no-constant-condition
   while (true) {
     const { done, value } = await reader.read();
@@ -131,12 +132,23 @@ async function streamSSE(response, onEvent) {
       const trimmed = line.trim();
       if (!trimmed.startsWith("data:")) continue;
       const payload = trimmed.slice(5).trim();
-      if (!payload || payload === "[DONE]") continue;
+      if (!payload) continue;
+      if (payload === "[DONE]") {
+        receivedDone = true;
+        break;
+      }
       try {
         onEvent(JSON.parse(payload));
       } catch {
         // skip malformed chunk
       }
+    }
+    if (receivedDone) {
+      // OpenAI-compatible gateways are allowed to keep the HTTP connection
+      // alive after the terminal SSE marker. Waiting for EOF would leave the
+      // IPC call hanging forever even though the completion is finished.
+      await reader.cancel().catch(() => {});
+      break;
     }
   }
 }

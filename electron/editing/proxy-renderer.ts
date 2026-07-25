@@ -18,7 +18,7 @@ import {
 import { getOverlayTemplate } from "./overlay-templates";
 
 const US_PER_SECOND = 1_000_000;
-const PROXY_RENDERER_VERSION = 3;
+const PROXY_RENDERER_VERSION = 6;
 
 export type ProxySubtitleMode = "external" | "burn" | "none";
 
@@ -60,6 +60,7 @@ export type ProxyRendererOptions = {
   ffprobePath?: string | null;
   outputRoot: string;
   cacheRoot: string;
+  quality?: "proxy" | "final";
   subtitleMode?: ProxySubtitleMode;
   signal?: AbortSignal;
   onProgress?: (progress: ProxyProgress) => void;
@@ -99,6 +100,20 @@ export function proxyVideoSpecForCanvas(canvas: EditPlan["canvas"]): ProxyVideoS
   const maxWidth = landscape ? 1280 : 720;
   const maxHeight = landscape ? 720 : 1280;
   const scale = Math.min(maxWidth / canvasWidth, maxHeight / canvasHeight);
+  return {
+    width: even(canvasWidth * scale),
+    height: even(canvasHeight * scale),
+    fps: Math.max(1, Math.min(60, Math.round(Number(canvas.fps) || 30))),
+    videoCodec: "libx264",
+    audioCodec: "aac",
+    audioSampleRate: 48_000,
+  };
+}
+
+export function finalVideoSpecForCanvas(canvas: EditPlan["canvas"]): ProxyVideoSpec {
+  const canvasWidth = Math.max(2, Number(canvas.width) || 1920);
+  const canvasHeight = Math.max(2, Number(canvas.height) || 1080);
+  const scale = Math.min(1, 3840 / canvasWidth, 3840 / canvasHeight);
   return {
     width: even(canvasWidth * scale),
     height: even(canvasHeight * scale),
@@ -410,15 +425,22 @@ export function buildProxySegmentArgs(
 ): string[] {
   const durationUs = clipDurationUs(clip);
   if (durationUs <= 0) throw new Error(`片段 ${clip.id} 的时长无效`);
-  const videoFilters = [
+  const fitScale = `min(${spec.width}/iw\\,${spec.height}/ih)`;
+  const preparedVideoFilters = [
     cropFilter(clip),
     "setpts=(PTS-STARTPTS)/" + clip.speed.toFixed(6),
-    `scale=${spec.width}:${spec.height}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
-    `pad=${spec.width}:${spec.height}:(ow-iw)/2:(oh-ih)/2:color=black`,
-    `fps=${spec.fps}`,
+  ].filter(Boolean);
+  const foregroundFilters = [
+    `scale=trunc(iw*${fitScale}/2)*2:trunc(ih*${fitScale}/2)*2`,
     "setsar=1",
     "format=yuv420p",
-  ].filter(Boolean);
+  ];
+  const videoFilter = [
+    `[0:v:0]${preparedVideoFilters.join(",")},split=2[bgsrc][fgsrc]`,
+    `[bgsrc]scale=${spec.width}:${spec.height}:force_original_aspect_ratio=increase,crop=${spec.width}:${spec.height},gblur=sigma=28:steps=2,format=yuv420p[bg]`,
+    `[fgsrc]${foregroundFilters.join(",")}[fg]`,
+    `[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,fps=${spec.fps},setsar=1,format=yuv420p[v]`,
+  ].join(";");
   const audioFilters = hasAudio
     ? [
       `atrim=duration=${secondsFromUs(clip.sourceOutUs - clip.sourceInUs)}`,
@@ -444,9 +466,10 @@ export function buildProxySegmentArgs(
       "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
     ]),
     "-filter_complex",
-    `[0:v:0]${videoFilters.join(",")}[v];[${audioInputIndex}:a:0]${audioFilters.join(",")}[a]`,
+    `${videoFilter};[${audioInputIndex}:a:0]${audioFilters.join(",")}[a]`,
     "-map", "[v]",
     "-map", "[a]",
+    "-map_metadata", "-1",
     "-c:v", spec.videoCodec,
     "-preset", "veryfast",
     "-crf", "28",
@@ -456,6 +479,30 @@ export function buildProxySegmentArgs(
     "-ac", "2",
     "-movflags", "+faststart",
     "-shortest",
+    "-t", secondsFromUs(durationUs),
+    "-progress", "pipe:2",
+    "-nostats",
+    outputPath,
+  ];
+}
+
+export function buildProxyFinalizeArgs(
+  inputPath: string,
+  outputPath: string,
+  spec: ProxyVideoSpec,
+): string[] {
+  return [
+    "-y",
+    "-i", inputPath,
+    "-map", "0:v:0",
+    "-map", "0:a:0",
+    "-c:v", "copy",
+    "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
+    "-c:a", spec.audioCodec,
+    "-b:a", "160k",
+    "-ar", String(spec.audioSampleRate),
+    "-ac", "2",
+    "-movflags", "+faststart",
     "-progress", "pipe:2",
     "-nostats",
     outputPath,
@@ -553,6 +600,7 @@ export function buildProxyAssemblyArgs(
     "-filter_complex", filters.join(";"),
     "-map", `[${videoLabel}]`,
     "-map", `[${audioLabel}]`,
+    "-t", secondsFromUs(accumulatedUs),
     "-c:v", spec.videoCodec,
     "-preset", "veryfast",
     "-crf", "28",
@@ -786,7 +834,10 @@ export async function renderEditPlanProxy(
   const subtitleMode = options.subtitleMode || "external";
   let effectiveSubtitleMode = subtitleMode;
   const warnings = collectProxyWarnings(plan);
-  const spec = proxyVideoSpecForCanvas(plan.canvas);
+  const quality = options.quality || "proxy";
+  const spec = quality === "final"
+    ? finalVideoSpecForCanvas(plan.canvas)
+    : proxyVideoSpecForCanvas(plan.canvas);
   const now = options.now || Date.now;
   const fingerprints = await Promise.all(
     [...new Set([
@@ -799,6 +850,7 @@ export async function renderEditPlanProxy(
     plan: { ...plan, status: "validated" },
     fingerprints,
     subtitleMode,
+    quality,
     spec,
     rendererVersion: PROXY_RENDERER_VERSION,
   });
@@ -921,11 +973,13 @@ export async function renderEditPlanProxy(
   const assembledPath = `${workPrefix}-assembled.mp4`;
   const mixedPath = `${workPrefix}-mixed.mp4`;
   const burnedPath = `${workPrefix}-subtitled.mp4`;
+  const finalizedPath = `${workPrefix}-finalized.mp4`;
   const concatPath = `${workPrefix}.ffconcat`;
   const temporaryPaths = [
     assembledPath,
     mixedPath,
     burnedPath,
+    finalizedPath,
     concatPath,
     burnCaptionsPath,
   ];
@@ -964,6 +1018,7 @@ export async function renderEditPlanProxy(
           "-f", "concat",
           "-safe", "0",
           "-i", concatPath,
+          "-t", secondsFromUs(plan.actualDurationUs),
           "-c", "copy",
           "-movflags", "+faststart",
           "-progress", "pipe:2",
@@ -1043,6 +1098,22 @@ export async function renderEditPlanProxy(
         }
       }
     }
+
+    await runProcess(
+      options.ffmpegPath,
+      buildProxyFinalizeArgs(currentPath, finalizedPath, spec),
+      {
+        signal: options.signal,
+        expectedDurationUs: plan.actualDurationUs,
+        registerChild: options.registerChild,
+        onProgress: (ratio) => options.onProgress?.({
+          progress: 99 + Math.round(ratio),
+          stage: "统一响度",
+        }),
+      },
+    );
+    await fs.rm(currentPath, { force: true });
+    currentPath = finalizedPath;
 
     ensureNotAborted(options.signal);
     await replaceFile(currentPath, outputPath);
