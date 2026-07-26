@@ -1,4 +1,5 @@
 import type {
+  VideoClipEventEvidence,
   VideoClipEvidenceSegment,
   VideoClipSubtitleEvidence,
 } from "../../src/types";
@@ -6,6 +7,10 @@ import {
   classifySpeechBoundary,
   speechSafeCutBoundaries,
 } from "./speech-boundaries";
+import {
+  preservePostSpeechVisualTail,
+  type PreservePostSpeechVisualTailOptions,
+} from "./visual-continuity";
 
 export const DEFAULT_CANDIDATE_WINDOW_MAX_DURATION_US = 6_000_000;
 export const DEFAULT_CANDIDATE_WINDOW_MIN_DURATION_US = 800_000;
@@ -14,13 +19,14 @@ export type CandidateWindow = {
   candidateId: string;
   startUs: number;
   endUs: number;
-  boundaryReason: "shot" | "evidence" | "speech" | "duration";
+  boundaryReason: "shot" | "evidence" | "speech" | "continuity" | "duration";
 };
 
-export type BuildCandidateWindowsOptions = {
+export type BuildCandidateWindowsOptions = PreservePostSpeechVisualTailOptions & {
   maximumDurationUs?: number;
   minimumDurationUs?: number;
   subtitleSegments?: VideoClipSubtitleEvidence[];
+  eventSegments?: VideoClipEventEvidence[];
 };
 
 function validIntegerTime(value: number): boolean {
@@ -131,11 +137,27 @@ export function buildCandidateWindows(
       }
     }
 
+    const continuityEndUs = preservePostSpeechVisualTail(
+      endUs,
+      shotEndUs,
+      subtitleSegments,
+      options.eventSegments,
+      options,
+    );
+    if (continuityEndUs > endUs) {
+      endUs = continuityEndUs;
+      boundaryReason = "continuity";
+    }
+
     if (shotEndUs - endUs < minimumDurationUs) {
-      endUs = shotEndUs - minimumDurationUs;
-      boundaryReason = classifySpeechBoundary(subtitleSegments, shotEndUs).status === "safe"
-        ? "speech"
-        : "duration";
+      if (boundaryReason === "continuity") {
+        endUs = shotEndUs;
+      } else {
+        endUs = shotEndUs - minimumDurationUs;
+        boundaryReason = classifySpeechBoundary(subtitleSegments, shotEndUs).status === "safe"
+          ? "speech"
+          : "duration";
+      }
     }
     if (endUs <= startUs) {
       throw new Error("候选窗口无法取得有效进展");

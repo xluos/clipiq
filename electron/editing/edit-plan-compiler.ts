@@ -25,6 +25,7 @@ import {
   snapSpeechBoundaryForward,
   speechBoundaryEvidence,
 } from "./speech-boundaries";
+import { preservePostSpeechVisualTail } from "./visual-continuity";
 
 export type PlannerCandidateSelection = {
   candidateId: string;
@@ -522,10 +523,30 @@ export function compileEditPlan(
     const desiredDurationUs = Math.min(maxClipDurationUs, remainingUs);
     const fullSubtitles = shotSubtitleEvidence(source.shot);
     const desiredSourceOutUs = source.sourceInUs + desiredDurationUs;
-    const sourceOutUs = snapSpeechBoundaryForward(
+    const speechSafeSourceOutUs = snapSpeechBoundaryForward(
       fullSubtitles,
       desiredSourceOutUs,
       source.sourceOutUs,
+    );
+    const fullEvents = (source.shot.eventSegments || []).flatMap((segment) => {
+      const startUs = secondsToUs(segment.startSec);
+      const endUs = secondsToUs(segment.endSec);
+      if (startUs == null || endUs == null || endUs <= startUs) return [];
+      return [{
+        startUs,
+        endUs,
+        summary: segment.summary,
+        granularity: segment.granularity,
+        source: segment.source,
+        ...(segment.sourceNodeId ? { sourceNodeId: segment.sourceNodeId } : {}),
+        ...(segment.confidence == null ? {} : { confidence: segment.confidence }),
+      }];
+    });
+    const sourceOutUs = preservePostSpeechVisualTail(
+      speechSafeSourceOutUs,
+      source.sourceOutUs,
+      fullSubtitles,
+      fullEvents,
     );
     const durationUs = sourceOutUs - source.sourceInUs;
     if (durationUs <= 0) continue;

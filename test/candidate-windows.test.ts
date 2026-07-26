@@ -118,4 +118,42 @@ describe("确定性子镜头候选窗口", () => {
       endUs: 10_000_000,
     });
   });
+
+  it("对白结束后保留仍在延续的无声画面，并落在视觉事件边界", () => {
+    const windows = buildCandidateWindows(
+      "shot-visual-tail",
+      0,
+      10_000_000,
+      [
+        segment(0, 5_000_000),
+        segment(5_000_000, 7_400_000),
+        segment(7_400_000, 10_000_000),
+      ],
+      {
+        maximumDurationUs: 6_000_000,
+        minimumDurationUs: 800_000,
+        subtitleSegments: [{
+          startUs: 1_000_000,
+          endUs: 5_200_000,
+          text: "说完以后动作还在继续",
+          words: [
+            { text: "说完", startUs: 4_200_000, endUs: 5_000_000 },
+          ],
+        }],
+        eventSegments: [{
+          startUs: 3_500_000,
+          endUs: 7_400_000,
+          summary: "人物说完后继续走向院门",
+          granularity: "segment",
+          source: "analysis_node",
+        }],
+      },
+    );
+
+    expect(windows[0]).toMatchObject({
+      startUs: 0,
+      endUs: 7_400_000,
+      boundaryReason: "continuity",
+    });
+  });
 });

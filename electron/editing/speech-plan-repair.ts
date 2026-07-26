@@ -14,6 +14,7 @@ import {
 import {
   classifySpeechBoundary,
 } from "./speech-boundaries";
+import { preservePostSpeechVisualTail } from "./visual-continuity";
 import { validateEditPlan } from "./edit-plan-validator";
 
 const US_PER_SECOND = 1_000_000;
@@ -70,19 +71,20 @@ function captionRequiredRange(
     const needle = normalizedSpeechText(cue.text);
     if (!needle) continue;
     const startOffset = combined.indexOf(needle);
-    if (startOffset < 0) continue;
-    const endOffset = startOffset + needle.length;
-    let cursor = 0;
-    for (const [index, piece] of pieces.entries()) {
-      const pieceStart = cursor;
-      const pieceEnd = cursor + piece.length;
-      cursor = pieceEnd;
-      if (pieceEnd <= startOffset || pieceStart >= endOffset) continue;
-      requiredStartUs = Math.min(requiredStartUs, words[index].startUs);
-      requiredEndUs = Math.max(requiredEndUs, words[index].endUs);
-      matched = true;
+    if (startOffset >= 0) {
+      const endOffset = startOffset + needle.length;
+      let cursor = 0;
+      for (const [index, piece] of pieces.entries()) {
+        const pieceStart = cursor;
+        const pieceEnd = cursor + piece.length;
+        cursor = pieceEnd;
+        if (pieceEnd <= startOffset || pieceStart >= endOffset) continue;
+        requiredStartUs = Math.min(requiredStartUs, words[index].startUs);
+        requiredEndUs = Math.max(requiredEndUs, words[index].endUs);
+        matched = true;
+      }
+      continue;
     }
-    if (startOffset >= 0) continue;
     for (const segment of segments) {
       if (normalizedSpeechText(segment.text) !== needle) continue;
       requiredStartUs = Math.min(requiredStartUs, segment.startUs);
@@ -106,27 +108,56 @@ function repairRange(
 } {
   const { startUs: shotStartUs, endUs: shotEndUs } = shotRangeUs(shot);
   const subtitles = shotSubtitleEvidence(shot);
+  const eventSegments = (shot.eventSegments || []).map((segment) => ({
+    startUs: Math.max(shotStartUs, Math.round(segment.startSec * US_PER_SECOND)),
+    endUs: Math.min(shotEndUs, Math.round(segment.endSec * US_PER_SECOND)),
+    summary: segment.summary,
+    granularity: segment.granularity,
+    source: segment.source,
+    ...(segment.sourceNodeId ? { sourceNodeId: segment.sourceNodeId } : {}),
+    ...(segment.confidence == null ? {} : { confidence: segment.confidence }),
+  })).filter((segment) => segment.endUs > segment.startUs);
   const reasons: string[] = [];
   let desiredStartUs = clip.sourceInUs;
   let desiredEndUs = clip.sourceOutUs;
   if (cues.length > 0) {
     const captionRange = captionRequiredRange(cues, subtitles);
     if (captionRange) {
-      desiredStartUs = Math.max(shotStartUs, captionRange.startUs - 120_000);
-      desiredEndUs = Math.min(shotEndUs, captionRange.endUs + 220_000);
+      desiredStartUs = Math.min(
+        clip.sourceInUs,
+        Math.max(shotStartUs, captionRange.startUs - 120_000),
+      );
+      desiredEndUs = Math.max(
+        clip.sourceOutUs,
+        Math.min(shotEndUs, captionRange.endUs + 220_000),
+      );
       reasons.push("align_exact_caption");
     } else {
-    const containedWords = wordsIn(subtitles).filter((word) =>
-      word.startUs >= clip.sourceInUs && word.endUs <= clip.sourceOutUs);
+      const containedWords = wordsIn(subtitles).filter((word) =>
+        word.startUs >= clip.sourceInUs && word.endUs <= clip.sourceOutUs);
       if (containedWords.length > 0) {
-        desiredStartUs = Math.max(shotStartUs, containedWords[0].startUs - 120_000);
-        desiredEndUs = Math.min(
-          shotEndUs,
-          containedWords.at(-1)!.endUs + 220_000,
+        desiredStartUs = Math.min(
+          clip.sourceInUs,
+          Math.max(shotStartUs, containedWords[0].startUs - 120_000),
+        );
+        desiredEndUs = Math.max(
+          clip.sourceOutUs,
+          Math.min(shotEndUs, containedWords.at(-1)!.endUs + 220_000),
         );
         reasons.push("rewrite_caption_to_contained_words");
       }
     }
+  }
+
+  const continuityEndUs = preservePostSpeechVisualTail(
+    desiredEndUs,
+    shotEndUs,
+    subtitles,
+    eventSegments,
+  );
+  if (continuityEndUs > desiredEndUs) {
+    desiredEndUs = continuityEndUs;
+    reasons.push("preserve_post_speech_visual_tail");
   }
 
   for (let attempt = 0; attempt < 8; attempt += 1) {

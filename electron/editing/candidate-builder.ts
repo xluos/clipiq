@@ -34,7 +34,7 @@ export type VlogCandidate = {
   personAppearances: VideoClipPersonEvidence[];
   speakerTracks: VideoClipSpeakerEvidence[];
   alignedSegments: VideoClipEvidenceSegment[];
-  boundaryReason: "shot" | "evidence" | "speech" | "duration";
+  boundaryReason: "shot" | "evidence" | "speech" | "continuity" | "duration";
   personIds: string[];
   speakerIds: string[];
   usageTags: string[];
@@ -476,6 +476,7 @@ export function buildVlogCandidates(
         maximumDurationUs: options.maximumWindowDurationUs,
         minimumDurationUs: options.minimumWindowDurationUs,
         subtitleSegments: subtitles,
+        eventSegments: events,
       },
     );
     for (const window of windows) {
