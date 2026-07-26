@@ -6,6 +6,7 @@ import type {
   VideoClipSpeakerEvidence,
   VideoClipSubtitleEvidence,
 } from "../../src/types";
+import { speechBoundaryEvidence } from "./speech-boundaries";
 
 export type BuildAlignedEvidenceSegmentsInput = {
   startUs: number;
@@ -141,6 +142,10 @@ export function buildAlignedEvidenceSegments(
     ...subtitles.flatMap((segment) => [
       Math.max(input.startUs, segment.startUs),
       Math.min(input.endUs, segment.endUs),
+      ...(segment.words || []).flatMap((word) => [
+        Math.max(input.startUs, word.startUs),
+        Math.min(input.endUs, word.endUs),
+      ]),
     ]),
     ...appearances.flatMap((appearance) => [
       Math.max(input.startUs, appearance.startUs),
@@ -229,10 +234,17 @@ export function clipVideoEvidenceToRange(
       validRange(word.startUs, word.endUs)
       && word.startUs >= clippedStartUs
       && word.endUs <= clippedEndUs);
+    const fullyContained = clippedStartUs === segment.startUs
+      && clippedEndUs === segment.endUs;
+    if ((segment.words?.length && words.length === 0) || (!segment.words?.length && !fullyContained)) {
+      return [];
+    }
+    const resolvedStartUs = words.length ? words[0].startUs : clippedStartUs;
+    const resolvedEndUs = words.length ? words.at(-1)!.endUs : clippedEndUs;
     return [{
       ...segment,
-      startUs: clippedStartUs,
-      endUs: clippedEndUs,
+      startUs: resolvedStartUs,
+      endUs: resolvedEndUs,
       text: words.length
         ? words.map((word) => word.text).join("").trim()
         : segment.text,
@@ -273,6 +285,19 @@ export function clipVideoEvidenceToRange(
       .map((segment) => segment.summary.trim())
       .filter(Boolean),
   )].join(" → ") || evidence.eventSummary;
+  const boundaries = speechBoundaryEvidence(
+    evidence.subtitleSegments || [],
+    startUs,
+    endUs,
+  );
+  const originalStartUs = evidence.alignedSegments?.at(0)?.startUs;
+  const originalEndUs = evidence.alignedSegments?.at(-1)?.endUs;
+  if (startUs === originalStartUs && evidence.speechBoundary?.start) {
+    boundaries.start = evidence.speechBoundary.start;
+  }
+  if (endUs === originalEndUs && evidence.speechBoundary?.end) {
+    boundaries.end = evidence.speechBoundary.end;
+  }
   return {
     ...(eventSummary ? { eventSummary } : {}),
     ...(eventSegments.length ? { eventSegments } : {}),
@@ -282,6 +307,7 @@ export function clipVideoEvidenceToRange(
     ...(speakerTracks.length ? { speakerTracks } : {}),
     ...(personIds.length ? { personIds } : {}),
     ...(speakerIds.length ? { speakerIds } : {}),
+    speechBoundary: boundaries,
     alignedSegments: buildAlignedEvidenceSegments({
       startUs,
       endUs,

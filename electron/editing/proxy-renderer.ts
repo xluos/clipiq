@@ -19,7 +19,7 @@ import {
 import { getOverlayTemplate } from "./overlay-templates";
 
 const US_PER_SECOND = 1_000_000;
-const PROXY_RENDERER_VERSION = 7;
+const PROXY_RENDERER_VERSION = 8;
 
 export type ProxySubtitleMode = "external" | "burn" | "none";
 
@@ -431,7 +431,6 @@ export function buildProxySegmentArgs(
   const preparedVideoFilters = [
     cropFilter(clip),
     "setpts=(PTS-STARTPTS)/" + clip.speed.toFixed(6),
-    lut ? `lut3d=file='${escapeSubtitleFilterPath(lut.sourcePath)}'` : null,
   ].filter(Boolean);
   const foregroundFilters = [
     `scale=trunc(iw*${fitScale}/2)*2:trunc(ih*${fitScale}/2)*2`,
@@ -442,7 +441,9 @@ export function buildProxySegmentArgs(
     `[0:v:0]${preparedVideoFilters.join(",")},split=2[bgsrc][fgsrc]`,
     `[bgsrc]scale=${spec.width}:${spec.height}:force_original_aspect_ratio=increase,crop=${spec.width}:${spec.height},gblur=sigma=28:steps=2,format=yuv420p[bg]`,
     `[fgsrc]${foregroundFilters.join(",")}[fg]`,
-    `[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,fps=${spec.fps},setsar=1,format=yuv420p[v]`,
+    `[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1`
+      + `${lut ? `,lut3d=file='${escapeSubtitleFilterPath(lut.sourcePath)}'` : ""}`
+      + `,fps=${spec.fps},setsar=1,format=yuv420p[v]`,
   ].join(";");
   const audioFilters = hasAudio
     ? [

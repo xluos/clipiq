@@ -7,6 +7,8 @@ import type {
   VideoClip,
 } from "../../src/types";
 import { getOverlayTemplate } from "./overlay-templates";
+import type { VideoClipSubtitleEvidence } from "../../src/types";
+import { classifySpeechBoundary } from "./speech-boundaries";
 
 const EMOTION_TONES = new Set([
   "neutral",
@@ -23,6 +25,7 @@ export type ShotValidationSource = {
   sourcePath: string;
   startUs: number;
   endUs: number;
+  subtitleSegments?: VideoClipSubtitleEvidence[];
 };
 
 export type EditPlanValidationOptions = {
@@ -54,6 +57,13 @@ function add(
 
 function validIntegerTime(value: unknown): value is number {
   return Number.isSafeInteger(value) && Number(value) >= 0;
+}
+
+function normalizedSpeechText(value: string): string {
+  return value
+    .normalize("NFKC")
+    .replace(/[\s\p{P}\p{S}]+/gu, "")
+    .toLocaleLowerCase("zh-CN");
 }
 
 function validateTimeRange(
@@ -155,6 +165,39 @@ function validateClip(
         shotEndUs: source.endUs,
       });
     }
+    if (clip.volume > 0 && source.subtitleSegments?.length) {
+      for (const [side, boundaryUs] of [
+        ["start", clip.sourceInUs],
+        ["end", clip.sourceOutUs],
+      ] as const) {
+        if (
+          (side === "start" && boundaryUs === source.startUs)
+          || (side === "end" && boundaryUs === source.endUs)
+        ) continue;
+        const boundary = classifySpeechBoundary(source.subtitleSegments, boundaryUs);
+        if (boundary.status === "inside_word") {
+          add(
+            target,
+            "warning",
+            side === "start" ? "CLIP_START_INSIDE_WORD" : "CLIP_END_INSIDE_WORD",
+            `视频片段${side === "start" ? "开头" : "结尾"}切在“${boundary.word || ""}”词内。`,
+            `${path}.source${side === "start" ? "InUs" : "OutUs"}`,
+            { boundary },
+          );
+        } else if (boundary.status === "inside_utterance") {
+          add(
+            target,
+            "warning",
+            side === "start"
+              ? "CLIP_START_INSIDE_SPEECH"
+              : "CLIP_END_INSIDE_SPEECH",
+            `视频片段${side === "start" ? "开头" : "结尾"}没有对齐停顿或句子边界。`,
+            `${path}.source${side === "start" ? "InUs" : "OutUs"}`,
+            { boundary },
+          );
+        }
+      }
+    }
   } else if (options.shots) {
     add(target, "error", "UNKNOWN_SHOT", "片段引用了不存在的 Shot。", `${path}.shotId`, {
       shotId: clip.shotId,
@@ -188,6 +231,45 @@ function validateClip(
       && (segment.startUs < clip.sourceInUs || segment.endUs > clip.sourceOutUs)
     ) {
       add(target, "error", "SUBTITLE_OUTSIDE_CLIP", "字幕证据超出了片段来源范围。", segmentPath);
+    }
+    if (
+      segment.words?.length
+      && normalizedSpeechText(segment.text)
+        !== normalizedSpeechText(segment.words.map((word) => word.text).join(""))
+    ) {
+      add(
+        target,
+        "error",
+        "SUBTITLE_TEXT_AUDIO_MISMATCH",
+        "字幕证据文本与片段内的词级语音不一致。",
+        `${segmentPath}.text`,
+      );
+    }
+  }
+  if (clip.volume > 0 && !source?.subtitleSegments?.length) {
+    const storedBoundary = clip.evidence?.speechBoundary;
+    for (const [side, boundary] of storedBoundary
+      ? [["start", storedBoundary.start], ["end", storedBoundary.end]] as const
+      : []) {
+      if (boundary.status === "inside_word") {
+        add(
+          target,
+          "warning",
+          side === "start" ? "CLIP_START_INSIDE_WORD" : "CLIP_END_INSIDE_WORD",
+          `视频片段${side === "start" ? "开头" : "结尾"}切在“${boundary.word || ""}”词内。`,
+          `${path}.evidence.speechBoundary.${side}`,
+        );
+      } else if (boundary.status === "inside_utterance") {
+        add(
+          target,
+          "warning",
+          side === "start"
+            ? "CLIP_START_INSIDE_SPEECH"
+            : "CLIP_END_INSIDE_SPEECH",
+          `视频片段${side === "start" ? "开头" : "结尾"}没有对齐停顿或句子边界。`,
+          `${path}.evidence.speechBoundary.${side}`,
+        );
+      }
     }
   }
   const alignedSegments = clip.evidence?.alignedSegments;
@@ -310,6 +392,19 @@ function validateCaption(target: IssueTarget, cue: CaptionCue, path: string): vo
     if (rangeValid && (word.startUs < cue.startUs || word.endUs > cue.endUs)) {
       add(target, "error", "WORD_OUTSIDE_CAPTION", "词级时间超出了字幕范围。", wordPath);
     }
+  }
+  if (
+    cue.wordTimings?.length
+    && normalizedSpeechText(cue.text)
+      !== normalizedSpeechText(cue.wordTimings.map((word) => word.text).join(""))
+  ) {
+    add(
+      target,
+      "error",
+      "CAPTION_TEXT_AUDIO_MISMATCH",
+      "字幕文字与其词级语音内容不一致。",
+      `${path}.text`,
+    );
   }
   let previousHighlightEnd = 0;
   for (const [index, highlight] of (cue.highlights || []).entries()) {
@@ -951,6 +1046,24 @@ export function validateEditPlan(
         "字幕时间与来源片段时间不一致。",
         cuePath,
         { expectedStartUs, expectedEndUs },
+      );
+    }
+    const sourceWords = (clip.evidence?.subtitleSegments || [])
+      .flatMap((segment) => segment.words || [])
+      .filter((word) =>
+        word.startUs >= cue.sourceStartUs!
+        && word.endUs <= cue.sourceEndUs!);
+    if (
+      sourceWords.length > 0
+      && normalizedSpeechText(cue.text)
+        !== normalizedSpeechText(sourceWords.map((word) => word.text).join(""))
+    ) {
+      add(
+        target,
+        "error",
+        "CAPTION_AUDIO_RANGE_MISMATCH",
+        "字幕包含了来源视频时间范围之外的语音内容。",
+        `${cuePath}.text`,
       );
     }
   }

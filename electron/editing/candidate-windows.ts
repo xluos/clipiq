@@ -1,4 +1,11 @@
-import type { VideoClipEvidenceSegment } from "../../src/types";
+import type {
+  VideoClipEvidenceSegment,
+  VideoClipSubtitleEvidence,
+} from "../../src/types";
+import {
+  classifySpeechBoundary,
+  speechSafeCutBoundaries,
+} from "./speech-boundaries";
 
 export const DEFAULT_CANDIDATE_WINDOW_MAX_DURATION_US = 6_000_000;
 export const DEFAULT_CANDIDATE_WINDOW_MIN_DURATION_US = 800_000;
@@ -7,12 +14,13 @@ export type CandidateWindow = {
   candidateId: string;
   startUs: number;
   endUs: number;
-  boundaryReason: "shot" | "evidence" | "duration";
+  boundaryReason: "shot" | "evidence" | "speech" | "duration";
 };
 
 export type BuildCandidateWindowsOptions = {
   maximumDurationUs?: number;
   minimumDurationUs?: number;
+  subtitleSegments?: VideoClipSubtitleEvidence[];
 };
 
 function validIntegerTime(value: number): boolean {
@@ -66,6 +74,14 @@ export function buildCandidateWindows(
         && value > shotStartUs
         && value < shotEndUs),
   )].sort((left, right) => left - right);
+  const subtitleSegments = options.subtitleSegments || [];
+  const speechBoundaries = speechSafeCutBoundaries(
+    subtitleSegments,
+    shotStartUs,
+    shotEndUs,
+  );
+  const safeEvidenceBoundaries = evidenceBoundaries.filter((boundaryUs) =>
+    classifySpeechBoundary(subtitleSegments, boundaryUs).status === "safe");
 
   const windows: CandidateWindow[] = [];
   let startUs = shotStartUs;
@@ -82,17 +98,44 @@ export function buildCandidateWindows(
     }
 
     const hardEndUs = startUs + maximumDurationUs;
-    const usableEvidenceBoundaries = evidenceBoundaries.filter((boundaryUs) =>
+    const usableEvidenceBoundaries = safeEvidenceBoundaries.filter((boundaryUs) =>
       boundaryUs >= startUs + minimumDurationUs
       && boundaryUs <= hardEndUs
       && shotEndUs - boundaryUs >= minimumDurationUs);
-    let endUs = usableEvidenceBoundaries.at(-1) ?? hardEndUs;
+    const usableSpeechBoundaries = speechBoundaries.filter((boundaryUs) =>
+      boundaryUs >= startUs + minimumDurationUs
+      && boundaryUs <= hardEndUs
+      && shotEndUs - boundaryUs >= minimumDurationUs);
+    const safeBoundaries = [...new Set([
+      ...usableEvidenceBoundaries,
+      ...usableSpeechBoundaries,
+    ])].sort((left, right) => left - right);
+    let endUs = safeBoundaries.at(-1) ?? hardEndUs;
     let boundaryReason: CandidateWindow["boundaryReason"] =
-      usableEvidenceBoundaries.length > 0 ? "evidence" : "duration";
+      usableEvidenceBoundaries.includes(endUs)
+        ? "evidence"
+        : usableSpeechBoundaries.includes(endUs)
+          ? "speech"
+          : "duration";
+
+    if (
+      safeBoundaries.length === 0
+      && classifySpeechBoundary(subtitleSegments, hardEndUs).status !== "safe"
+    ) {
+      const nextSafeBoundary = speechBoundaries.find((boundaryUs) =>
+        boundaryUs > hardEndUs
+        && boundaryUs < shotEndUs);
+      if (nextSafeBoundary) {
+        endUs = nextSafeBoundary;
+        boundaryReason = "speech";
+      }
+    }
 
     if (shotEndUs - endUs < minimumDurationUs) {
       endUs = shotEndUs - minimumDurationUs;
-      boundaryReason = "duration";
+      boundaryReason = classifySpeechBoundary(subtitleSegments, shotEndUs).status === "safe"
+        ? "speech"
+        : "duration";
     }
     if (endUs <= startUs) {
       throw new Error("候选窗口无法取得有效进展");

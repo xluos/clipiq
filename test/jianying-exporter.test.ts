@@ -68,13 +68,33 @@ function plan(sourcePath: string): EditPlan {
 
 function fakePythonRunner(): JianyingPythonRunner {
   return async (_scriptPath, args) => {
+    const planPath = args[args.indexOf("--plan") + 1];
+    const sourcePlan = JSON.parse(await fs.readFile(planPath, "utf8")) as EditPlan;
+    const videoTrack = sourcePlan.tracks.find((track) => track.kind === "video");
+    const sourcePath = videoTrack?.kind === "video"
+      ? videoTrack.items[0]?.sourcePath
+      : undefined;
     const draftRoot = args[args.indexOf("--draft-root") + 1];
     const projectName = args[args.indexOf("--project-name") + 1];
     const projectPath = path.join(draftRoot, projectName);
     await fs.mkdir(projectPath, { recursive: true });
     await fs.writeFile(
       path.join(projectPath, "draft_content.json"),
-      JSON.stringify({ tracks: [{ id: "video-track" }] }),
+      JSON.stringify({
+        materials: {
+          effects: [],
+          videos: [{ id: "video-material-1", path: sourcePath }],
+        },
+        tracks: [{
+          id: "video-track",
+          type: "video",
+          segments: [{
+            id: "video-segment-1",
+            material_id: "video-material-1",
+            extra_material_refs: [],
+          }],
+        }],
+      }),
       "utf8",
     );
     return {
@@ -156,7 +176,7 @@ describe("剪映草稿导出器", () => {
     expect(await fs.readdir(item.draftRoot)).toEqual([]);
   });
 
-  it("外部 LUT 不会被误报为已写入剪映旧格式草稿", async () => {
+  it("把外部 LUT 作为可编辑调色材料绑定到剪映视频片段", async () => {
     const item = await fixture();
     const sourcePlan = plan(item.sourcePath);
     sourcePlan.color = {
@@ -170,14 +190,28 @@ describe("剪映草稿导出器", () => {
         sha256: "c".repeat(64),
       },
     };
+    await fs.writeFile(sourcePlan.color.lut.sourcePath, "LUT");
     const result = await exportJianyingDraft(sourcePlan, {
       draftRoot: item.draftRoot,
       projectName: "ClipIQ LUT 边界",
       pythonScriptPath: item.scriptPath,
       pythonRunner: fakePythonRunner(),
     });
-    expect(result.warnings).toContain(
-      "剪映旧格式草稿不携带外部 LUT，请在剪映中重新加载：log-to-rec709.cube",
+    expect(result.lutAppliedClipCount).toBe(1);
+    expect(result.lutAssetPath).toContain("clipiq-assets");
+    expect(await fs.stat(result.lutAssetPath!)).toEqual(
+      expect.objectContaining({ size: 3 }),
     );
+    const content = JSON.parse(await fs.readFile(result.draftContentPath, "utf8"));
+    expect(content.materials.effects).toEqual([
+      expect.objectContaining({
+        name: "log-to-rec709.cube",
+        path: result.lutAssetPath!.replaceAll("\\", "/"),
+        type: "lut",
+        value: 1,
+      }),
+    ]);
+    expect(content.tracks[0].segments[0].extra_material_refs)
+      .toContain(content.materials.effects[0].id);
   });
 });

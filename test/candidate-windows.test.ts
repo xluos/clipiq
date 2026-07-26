@@ -84,4 +84,38 @@ describe("确定性子镜头候选窗口", () => {
       expect.objectContaining({ startUs: 11_600_000, endUs: 12_400_000 }),
     ]);
   });
+
+  it("硬上限落在对白中时延长到句尾，不在词中间切断", () => {
+    const windows = buildCandidateWindows(
+      "shot-dialogue",
+      0,
+      10_000_000,
+      [segment(0, 10_000_000)],
+      {
+        maximumDurationUs: 6_000_000,
+        minimumDurationUs: 800_000,
+        subtitleSegments: [{
+          startUs: 0,
+          endUs: 10_000_000,
+          text: "今天去郭庄。继续拍照",
+          words: [
+            { text: "今天", startUs: 0, endUs: 2_000_000 },
+            { text: "去", startUs: 2_000_000, endUs: 4_000_000 },
+            { text: "郭庄。", startUs: 4_000_000, endUs: 7_000_000 },
+            { text: "继续拍照", startUs: 7_100_000, endUs: 9_000_000 },
+          ],
+        }],
+      },
+    );
+
+    expect(windows[0]).toMatchObject({
+      startUs: 0,
+      endUs: 7_050_000,
+      boundaryReason: "speech",
+    });
+    expect(windows[1]).toMatchObject({
+      startUs: 7_050_000,
+      endUs: 10_000_000,
+    });
+  });
 });

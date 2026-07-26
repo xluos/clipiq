@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { EditPlan } from "../../../src/types";
+import type { ColorLutConfig, EditPlan } from "../../../src/types";
 
 export type JianyingDraftExportResult = {
   cancelled: false;
@@ -22,6 +22,8 @@ export type JianyingDraftExportResult = {
   overlayCount: number;
   sourceFileCount: number;
   draftContentSha256: string;
+  lutAppliedClipCount: number;
+  lutAssetPath?: string;
   warnings: string[];
 };
 
@@ -63,6 +65,129 @@ function collectPortableSourcePaths(plan: EditPlan): string[] {
     }
     return [];
   }).map((item) => path.resolve(item)))];
+}
+
+function normalizedWindowsPath(value: string): string {
+  return path.resolve(value).replaceAll("\\", "/").toLocaleLowerCase();
+}
+
+function stableLegacyId(seed: string): string {
+  const hex = createHash("sha256").update(seed).digest("hex").slice(0, 32).toUpperCase();
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    `4${hex.slice(13, 16)}`,
+    `8${hex.slice(17, 20)}`,
+    hex.slice(20),
+  ].join("-");
+}
+
+function legacyLutEffect(
+  id: string,
+  lut: ColorLutConfig,
+  assetPath: string,
+): Record<string, unknown> {
+  return {
+    adjust_params: [],
+    algorithm_artifact_path: "",
+    apply_target_type: 0,
+    bloom_params: null,
+    category_id: "",
+    category_name: "",
+    color_match_info: {
+      source_feature_path: "",
+      target_feature_path: "",
+      target_image_path: "",
+    },
+    effect_id: "",
+    enable_skin_tone_correction: false,
+    exclusion_group: [],
+    face_adjust_params: [],
+    formula_id: "",
+    id,
+    intensity_key: "",
+    multi_language_current: "",
+    name: lut.name,
+    panel_id: "",
+    path: assetPath.replaceAll("\\", "/"),
+    platform: "all",
+    request_id: "",
+    resource_id: "",
+    source_platform: 0,
+    sub_type: "none",
+    time_range: null,
+    type: "lut",
+    value: 1,
+    version: "",
+  };
+}
+
+async function embedLegacyJianyingLut(
+  draftContentPath: string,
+  projectPath: string,
+  finalProjectPath: string,
+  plan: EditPlan,
+): Promise<{ appliedClipCount: number; assetRelativePath?: string }> {
+  const lut = plan.color?.lut;
+  if (!lut) return { appliedClipCount: 0 };
+  const assetDir = path.join(projectPath, "clipiq-assets");
+  const safeName = path.basename(lut.name).replace(/[<>:"/\\|?*\u0000-\u001F]/g, "-");
+  const assetFileName = `${lut.sha256.slice(0, 12)}-${safeName}`;
+  const assetPath = path.join(assetDir, assetFileName);
+  const finalAssetPath = path.join(finalProjectPath, "clipiq-assets", assetFileName);
+  await fs.mkdir(assetDir, { recursive: true });
+  await fs.copyFile(lut.sourcePath, assetPath);
+
+  const parsed = JSON.parse(await fs.readFile(draftContentPath, "utf8")) as {
+    materials?: {
+      effects?: Array<Record<string, unknown>>;
+      videos?: Array<{ id?: string; path?: string }>;
+    };
+    tracks?: Array<{
+      type?: string;
+      segments?: Array<{
+        id?: string;
+        material_id?: string;
+        enable_lut?: boolean;
+        extra_material_refs?: string[];
+      }>;
+    }>;
+  };
+  parsed.materials ||= {};
+  parsed.materials.effects ||= [];
+  const sourcePaths = new Set(plan.tracks.flatMap((track) =>
+    track.kind === "video" ? track.items.map((item) => normalizedWindowsPath(item.sourcePath)) : []));
+  const videoMaterialIds = new Set((parsed.materials.videos || [])
+    .filter((material) =>
+      material.id
+      && material.path
+      && sourcePaths.has(normalizedWindowsPath(material.path)))
+    .map((material) => material.id as string));
+  let appliedClipCount = 0;
+  for (const track of parsed.tracks || []) {
+    if (track.type !== "video") continue;
+    for (const segment of track.segments || []) {
+      if (!segment.id || !segment.material_id || !videoMaterialIds.has(segment.material_id)) {
+        continue;
+      }
+      const effectId = stableLegacyId(`${segment.id}:${lut.sha256}`);
+      parsed.materials.effects.push(legacyLutEffect(effectId, lut, finalAssetPath));
+      segment.enable_lut = true;
+      segment.extra_material_refs ||= [];
+      if (!segment.extra_material_refs.includes(effectId)) {
+        segment.extra_material_refs.push(effectId);
+      }
+      appliedClipCount += 1;
+    }
+  }
+  if (appliedClipCount === 0) {
+    throw new Error("剪映草稿没有找到可绑定 LUT 的视频片段");
+  }
+  await fs.writeFile(draftContentPath, JSON.stringify(parsed), "utf8");
+  return {
+    appliedClipCount,
+    assetRelativePath: path.join("clipiq-assets", assetFileName),
+  };
 }
 
 export function sanitizeJianyingProjectName(value: string): string {
@@ -181,6 +306,12 @@ export async function exportJianyingDraft(
       );
     }
     const stagingDraftContentPath = path.join(stagingProjectPath, "draft_content.json");
+    const lutResult = await embedLegacyJianyingLut(
+      stagingDraftContentPath,
+      stagingProjectPath,
+      targetPath,
+      plan,
+    );
     const draftContent = await fs.readFile(stagingDraftContentPath);
     const parsed = JSON.parse(draftContent.toString("utf8")) as {
       tracks?: unknown[];
@@ -210,11 +341,12 @@ export async function exportJianyingDraft(
       overlayCount: generated.overlayCount,
       sourceFileCount: sourcePaths.length,
       draftContentSha256: sha256(draftContent),
+      lutAppliedClipCount: lutResult.appliedClipCount,
+      ...(lutResult.assetRelativePath ? {
+        lutAssetPath: path.join(targetPath, lutResult.assetRelativePath),
+      } : {}),
       warnings: [
         ...(generated.warnings || []),
-        ...(plan.color?.lut ? [
-          `剪映旧格式草稿不携带外部 LUT，请在剪映中重新加载：${plan.color.lut.name}`,
-        ] : []),
       ],
     };
     await fs.writeFile(manifestPath, `${JSON.stringify({

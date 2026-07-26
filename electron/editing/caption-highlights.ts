@@ -125,7 +125,14 @@ export function captionCueFromEvidenceSegment(
     styleId?: string;
   } = {},
 ): CaptionCue | null {
-  const text = segment.text.trim();
+  const containedWords = (segment.words || []).filter((word) =>
+    word.startUs >= clip.sourceInUs
+    && word.endUs <= clip.sourceOutUs
+    && word.endUs > word.startUs
+    && Boolean(word.text.trim()));
+  const text = containedWords.length
+    ? containedWords.map((word) => word.text).join("").trim()
+    : segment.text.trim();
   const sourceStartUs = Math.max(clip.sourceInUs, segment.startUs);
   const sourceEndUs = Math.min(clip.sourceOutUs, segment.endUs);
   if (!text || sourceEndUs <= sourceStartUs) return null;
@@ -134,7 +141,7 @@ export function captionCueFromEvidenceSegment(
   const endUs = clip.timelineInUs
     + Math.round((sourceEndUs - clip.sourceInUs) / clip.speed);
   if (endUs <= startUs) return null;
-  const wordTimings = (segment.words || []).flatMap((word) => {
+  const wordTimings = containedWords.flatMap((word) => {
     const wordStartUs = Math.max(sourceStartUs, word.startUs);
     const wordEndUs = Math.min(sourceEndUs, word.endUs);
     const wordText = word.text.trim();

@@ -169,4 +169,19 @@ describe("素材时间片证据", () => {
         trackId: "track-unknown",
       }]);
   });
+
+  it("句级字幕被部分截取且没有词级时间时不保留整句文本", () => {
+    const clipped = clipVideoEvidenceToRange({
+      transcriptGranularity: "segment",
+      subtitleSegments: [{
+        startUs: 1_000_000,
+        endUs: 5_000_000,
+        text: "这句话还没有说完",
+      }],
+    }, 1_000_000, 3_000_000);
+
+    expect(clipped.subtitleSegments).toBeUndefined();
+    expect(clipped.transcriptGranularity).toBeUndefined();
+    expect(clipped.speechBoundary?.end.status).toBe("inside_utterance");
+  });
 });

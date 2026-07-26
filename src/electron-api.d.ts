@@ -146,6 +146,8 @@ export type JianyingDraftExportResult = {
   overlayCount: number;
   sourceFileCount: number;
   draftContentSha256: string;
+  lutAppliedClipCount: number;
+  lutAssetPath?: string;
   warnings: string[];
   target: {
     name: string;

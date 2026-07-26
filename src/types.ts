@@ -985,6 +985,22 @@ export type VideoClipEvidence = {
   personIds?: string[];
   speakerIds?: string[];
   alignedSegments?: VideoClipEvidenceSegment[];
+  speechBoundary?: SpeechBoundaryEvidence;
+};
+
+export type SpeechBoundaryPoint = {
+  status: "safe" | "inside_word" | "inside_utterance";
+  boundaryUs: number;
+  reason?: "silence" | "utterance_edge" | "punctuation" | "pause"
+    | "segment_only" | "continuous_speech";
+  word?: string;
+  wordStartUs?: number;
+  wordEndUs?: number;
+};
+
+export type SpeechBoundaryEvidence = {
+  start: SpeechBoundaryPoint;
+  end: SpeechBoundaryPoint;
 };
 
 export type EmotionTone =

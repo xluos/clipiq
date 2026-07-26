@@ -8,6 +8,7 @@ import type {
   Shot,
   SpeakerTrack,
   VideoClip,
+  VideoClipSubtitleEvidence,
 } from "../../src/types";
 import type { PlannerVoiceover } from "./vlog-planner";
 import { buildAlignedEvidenceSegments } from "./aligned-evidence";
@@ -20,6 +21,10 @@ import { hasUsableWordTimings } from "./transcript-evidence";
 import { personAwareCrop } from "./smart-reframe";
 import { captionCueFromEvidenceSegment } from "./caption-highlights";
 import { buildEmotionSegments } from "./emotion-segments";
+import {
+  snapSpeechBoundaryForward,
+  speechBoundaryEvidence,
+} from "./speech-boundaries";
 
 export type PlannerCandidateSelection = {
   candidateId: string;
@@ -183,12 +188,77 @@ function overlaps(
     && itemEndUs > startUs;
 }
 
+export function shotSubtitleEvidence(shot: Shot): VideoClipSubtitleEvidence[] {
+  return (shot.subtitleSegments || []).flatMap((segment) => {
+    const startUs = secondsToUs(segment.startSec);
+    const endUs = secondsToUs(segment.endSec);
+    const text = String(segment.text || "").trim();
+    if (startUs == null || endUs == null || endUs <= startUs || !text) return [];
+    const words = hasUsableWordTimings(segment)
+      ? (segment.words || []).flatMap((word) => {
+        const wordStartUs = secondsToUs(word.startSec);
+        const wordEndUs = secondsToUs(word.endSec);
+        const wordText = String(word.text || "").trim();
+        if (
+          wordStartUs == null
+          || wordEndUs == null
+          || wordEndUs <= wordStartUs
+          || !wordText
+        ) return [];
+        return [{
+          text: wordText,
+          startUs: wordStartUs,
+          endUs: wordEndUs,
+          ...(word.speakerId ? { speakerId: word.speakerId } : {}),
+          ...(Number.isFinite(word.confidence)
+            ? { confidence: Number(word.confidence) }
+            : {}),
+        }];
+      })
+      : [];
+    return [{
+      startUs,
+      endUs,
+      text,
+      ...(segment.speakerId ? { speakerId: segment.speakerId } : {}),
+      ...(words.length ? { words } : {}),
+    }];
+  });
+}
+
+function clipSubtitleEvidence(
+  segments: VideoClipSubtitleEvidence[],
+  sourceInUs: number,
+  sourceOutUs: number,
+): VideoClipSubtitleEvidence[] {
+  return segments.flatMap((segment) => {
+    if (segment.startUs >= sourceOutUs || segment.endUs <= sourceInUs) return [];
+    const fullyContained = segment.startUs >= sourceInUs
+      && segment.endUs <= sourceOutUs;
+    const words = (segment.words || []).filter((word) =>
+      word.startUs >= sourceInUs && word.endUs <= sourceOutUs);
+    if ((segment.words?.length && words.length === 0) || (!segment.words?.length && !fullyContained)) {
+      return [];
+    }
+    return [{
+      ...segment,
+      startUs: words.length ? words[0].startUs : segment.startUs,
+      endUs: words.length ? words.at(-1)!.endUs : segment.endUs,
+      text: words.length
+        ? words.map((word) => word.text).join("").trim()
+        : segment.text,
+      ...(words.length ? { words } : { words: undefined }),
+    }];
+  });
+}
+
 function buildEvidence(
   source: EditPlanShotSource,
   sourceInUs: number,
   sourceOutUs: number,
   minimumIdentityConfidence?: number,
 ): VideoClip["evidence"] {
+  const fullSubtitleSegments = shotSubtitleEvidence(source.shot);
   const eventSegments = (source.shot.eventSegments || []).flatMap((segment) => {
     const startUs = secondsToUs(segment.startSec);
     const endUs = secondsToUs(segment.endSec);
@@ -215,86 +285,11 @@ function buildEvidence(
         : {}),
     }];
   });
-  const subtitleSegments = (source.shot.subtitleSegments || [])
-    .map((segment) => ({
-      startUs: secondsToUs(segment.startSec),
-      endUs: secondsToUs(segment.endSec),
-      text: segment.text,
-      speakerId: segment.speakerId,
-      wordTimingUsable: hasUsableWordTimings(segment),
-      words: (segment.words || [])
-        .map((word) => ({
-          text: String(word.text || "").trim(),
-          startUs: secondsToUs(word.startSec),
-          endUs: secondsToUs(word.endSec),
-          ...(word.speakerId ? { speakerId: word.speakerId } : {}),
-          ...(Number.isFinite(word.confidence)
-            ? { confidence: Number(word.confidence) }
-            : {}),
-        }))
-        .filter((word): word is {
-          text: string;
-          startUs: number;
-          endUs: number;
-          confidence?: number;
-          speakerId?: string;
-        } =>
-          word.startUs != null
-          && word.endUs != null
-          && word.endUs > word.startUs
-          && word.startUs >= sourceInUs
-          && word.endUs <= sourceOutUs
-          && Boolean(word.text)),
-    }))
-    .filter((segment): segment is {
-      startUs: number;
-      endUs: number;
-      text: string;
-      speakerId: string | undefined;
-      wordTimingUsable: boolean;
-      words: Array<{
-        text: string;
-        startUs: number;
-        endUs: number;
-        confidence?: number;
-        speakerId?: string;
-      }>;
-    } =>
-      segment.startUs != null
-      && segment.endUs != null
-      && segment.endUs > sourceInUs
-      && segment.startUs < sourceOutUs
-      && segment.endUs > segment.startUs
-      && Boolean(segment.text.trim()))
-    .map((segment) => {
-      const clippedStartUs = Math.max(segment.startUs, sourceInUs);
-      const clippedEndUs = Math.min(segment.endUs, sourceOutUs);
-      const words = segment.wordTimingUsable
-        ? segment.words.filter((word) =>
-          word.startUs >= clippedStartUs && word.endUs <= clippedEndUs)
-        : [];
-      return {
-        startUs: clippedStartUs,
-        endUs: clippedEndUs,
-        text: words.length
-          ? words.map((word) => word.text).join("").trim()
-          : segment.text,
-        ...(segment.speakerId ? { speakerId: segment.speakerId } : {}),
-        ...(words.length
-          ? {
-            words: words.map((word) => ({
-              text: word.text,
-              startUs: word.startUs,
-              endUs: word.endUs,
-              ...(word.speakerId ? { speakerId: word.speakerId } : {}),
-              ...(Number.isFinite(word.confidence)
-                ? { confidence: Number(word.confidence) }
-                : {}),
-            })),
-          }
-          : {}),
-      };
-    });
+  const subtitleSegments = clipSubtitleEvidence(
+    fullSubtitleSegments,
+    sourceInUs,
+    sourceOutUs,
+  );
 
   const personAppearances = (source.appearances || []).flatMap((appearance) => {
     if (
@@ -377,6 +372,27 @@ function buildEvidence(
       .map((segment) => segment.summary)
       .filter(Boolean),
   )].join(" → ") || source.shot.description;
+  const shotStartUs = secondsToUs(source.shot.startSec);
+  const shotEndUs = secondsToUs(source.shot.endSec);
+  const boundaries = speechBoundaryEvidence(
+    fullSubtitleSegments,
+    sourceInUs,
+    sourceOutUs,
+  );
+  if (sourceInUs === shotStartUs) {
+    boundaries.start = {
+      status: "safe",
+      boundaryUs: sourceInUs,
+      reason: "utterance_edge",
+    };
+  }
+  if (sourceOutUs === shotEndUs) {
+    boundaries.end = {
+      status: "safe",
+      boundaryUs: sourceOutUs,
+      reason: "utterance_edge",
+    };
+  }
   const alignedSegments = buildAlignedEvidenceSegments({
     startUs: sourceInUs,
     endUs: sourceOutUs,
@@ -397,6 +413,7 @@ function buildEvidence(
     ...(timedSpeakerTracks.length ? { speakerTracks: timedSpeakerTracks } : {}),
     ...(personIds.length ? { personIds } : {}),
     ...(speakerIds.length ? { speakerIds } : {}),
+    speechBoundary: boundaries,
     alignedSegments,
   };
   return Object.keys(evidence).length ? evidence : undefined;
@@ -449,6 +466,7 @@ export function compileEditPlan(
       sourcePath: source.sourcePath,
       startUs: shotStartUs,
       endUs: shotEndUs,
+      subtitleSegments: shotSubtitleEvidence(source.shot),
     });
   }
 
@@ -501,10 +519,17 @@ export function compileEditPlan(
       ? Math.min(fullDurationUs, options.maxClipDurationUs)
       : fullDurationUs;
     const remainingUs = Math.max(0, options.targetDurationUs - timelineUs);
-    const durationUs = Math.min(maxClipDurationUs, remainingUs);
+    const desiredDurationUs = Math.min(maxClipDurationUs, remainingUs);
+    const fullSubtitles = shotSubtitleEvidence(source.shot);
+    const desiredSourceOutUs = source.sourceInUs + desiredDurationUs;
+    const sourceOutUs = snapSpeechBoundaryForward(
+      fullSubtitles,
+      desiredSourceOutUs,
+      source.sourceOutUs,
+    );
+    const durationUs = sourceOutUs - source.sourceInUs;
     if (durationUs <= 0) continue;
 
-    const sourceOutUs = source.sourceInUs + durationUs;
     const clipAppearances = (source.appearances || []).filter((appearance) => (
       appearance.videoId === source.videoId
       && overlaps(source.sourceInUs, sourceOutUs, appearance.startSec, appearance.endSec)
