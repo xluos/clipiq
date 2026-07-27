@@ -2,7 +2,7 @@
 // list: 剪辑会话卡片列表 (目标 / 应用方法论 / 引用素材 / 状态 badge)
 // editor: 三栏布局 (输入设置 / 推荐输出 / 引用面板)
 
-import { type FunctionComponent, useEffect, useMemo, useState } from "react";
+import { type FunctionComponent, type ReactNode, useEffect, useMemo, useState } from "react";
 import { useApp } from "../AppContext";
 import type {
   EditPackageExportResult,
@@ -49,6 +49,9 @@ import {
   Palette,
   Sparkles,
   ClipboardCheck,
+  FileDown,
+  PackageOpen,
+  Undo2,
 } from "lucide-react";
 
 export function StudioScreen() {
@@ -220,13 +223,15 @@ function EmptySessions({ onCreate }: { onCreate: () => void }) {
   );
 }
 
+const STUDIO_OUTPUT_KIND_META = {
+  draft: { label: "草稿", cls: "bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300" },
+  "cut-list": { label: "剪辑清单", cls: "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300" },
+  idea: { label: "构思", cls: "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300" },
+} as const;
+
 const SessionCard: FunctionComponent<{ session: StudioSession; onClick: () => void }> = ({ session, onClick }) => {
   const outputKind = session.output?.kind ?? "idea";
-  const badge = {
-    draft: { label: "DRAFT", cls: "bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300" },
-    "cut-list": { label: "CUT LIST", cls: "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300" },
-    idea: { label: "IDEA", cls: "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300" },
-  }[outputKind];
+  const badge = STUDIO_OUTPUT_KIND_META[outputKind];
 
   return (
     <button
@@ -272,6 +277,38 @@ function canvasForMode(mode: string): EditPlan["canvas"] {
   return mode === "竖屏 9:16"
     ? { width: 1080, height: 1920, fps: 30 }
     : { width: 1920, height: 1080, fps: 30 };
+}
+
+function HeaderIconButton({
+  label,
+  onClick,
+  disabled,
+  children,
+}: {
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div className="group relative shrink-0">
+      <button
+        type="button"
+        aria-label={label}
+        onClick={onClick}
+        disabled={disabled}
+        className="flex size-7 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+      >
+        {children}
+      </button>
+      <span
+        role="tooltip"
+        className="pointer-events-none absolute left-1/2 top-full z-30 mt-2 -translate-x-1/2 whitespace-nowrap rounded-md border border-slate-200 bg-white px-2 py-1 text-[12px] text-slate-700 opacity-0 shadow-sm transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+      >
+        {label}
+      </span>
+    </div>
+  );
 }
 
 function modeForCanvas(canvas?: EditPlan["canvas"]): string {
@@ -827,75 +864,77 @@ function StudioEditorScreen() {
 
   return (
     <div className="flex-1 flex flex-col bg-slate-50 dark:bg-[#0A0A0B] overflow-hidden">
-      <header className="border-b border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-900/40 px-6 py-3 shrink-0 flex items-center gap-3">
+      <header className="flex shrink-0 items-center gap-3 border-b border-slate-200 bg-white/70 px-6 py-3 dark:border-slate-800 dark:bg-slate-900/40">
         <button
           onClick={() => { save(); setLocation(backToList); }}
-          className="inline-flex items-center gap-1.5 h-8 px-2 rounded-md text-[13px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/60"
+          className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-[13px] text-slate-600 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800/60"
         >
           <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.5} />
           会话列表
         </button>
-        <div className="w-px h-4 bg-slate-200 dark:bg-slate-800" />
-        <h2 className="text-[14px] font-semibold text-slate-900 dark:text-slate-100 truncate max-w-md">
-          {goalDraft.split("\n")[0] || "未命名会话"}
-        </h2>
-        <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300">
-          {(session.output?.kind || "idea").toUpperCase()}
-        </span>
-        <div className="flex-1" />
-        {currentPlan?.parentPlanId && (
-          <button
-            onClick={() => applyFeedback({
-              type: "restore_plan",
-              targetPlanId: currentPlan.parentPlanId as string,
-            })}
-            disabled={Boolean(editingAction)}
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-[12.5px] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+        <div className="h-4 w-px shrink-0 bg-slate-200 dark:bg-slate-800" />
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          <h2
+            className="min-w-0 truncate text-[14px] font-semibold text-slate-900 dark:text-slate-100"
+            title={goalDraft.split("\n")[0] || "未命名会话"}
           >
-            <ArrowLeft className="w-3 h-3" strokeWidth={1.5} />
-            撤销上一步
+            {goalDraft.split("\n")[0] || "未命名会话"}
+          </h2>
+          <span className="shrink-0 rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10.5px] text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300">
+            {STUDIO_OUTPUT_KIND_META[session.output?.kind ?? "idea"].label}
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-0.5">
+          {currentPlan?.parentPlanId && (
+            <HeaderIconButton
+              label="撤销上一步"
+              onClick={() => applyFeedback({
+                type: "restore_plan",
+                targetPlanId: currentPlan.parentPlanId as string,
+              })}
+              disabled={Boolean(editingAction)}
+            >
+              <Undo2 className="size-3" strokeWidth={1.5} />
+            </HeaderIconButton>
+          )}
+          <HeaderIconButton
+            label={generating ? "正在生成脚本" : "生成脚本"}
+            onClick={() => regenerateSteps(1)}
+            disabled={generating}
+          >
+            <RefreshCw className={`size-3 ${generating ? "animate-spin" : ""}`} strokeWidth={1.5} />
+          </HeaderIconButton>
+          <HeaderIconButton
+            label="生成对比"
+            onClick={() => regenerateSteps(3)}
+            disabled={generating}
+          >
+            <Scissors className="size-3" strokeWidth={1.5} />
+          </HeaderIconButton>
+          <HeaderIconButton
+            label={exportingPackage ? "正在导出素材包" : "导出素材包"}
+            onClick={exportPackage}
+            disabled={!currentPlan || exportingPackage}
+          >
+            <PackageOpen className="size-3" strokeWidth={1.5} />
+          </HeaderIconButton>
+          <HeaderIconButton
+            label={exportingJianying ? "正在导出剪映草稿" : "导出剪映草稿"}
+            onClick={exportJianyingDraft}
+            disabled={!currentPlan || exportingJianying}
+          >
+            <FileDown className="size-3" strokeWidth={1.5} />
+          </HeaderIconButton>
+          <button
+            type="button"
+            onClick={exportVideo}
+            disabled={!currentPlan || exportingVideo}
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-indigo-600 px-3 text-[12.5px] text-white hover:bg-indigo-700 disabled:opacity-50"
+          >
+            <Download className="size-3" strokeWidth={1.5} />
+            {exportingVideo ? "导出中…" : "导出成片"}
           </button>
-        )}
-        <button
-          onClick={() => regenerateSteps(1)}
-          disabled={generating}
-          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-[12.5px] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
-        >
-          <RefreshCw className={`w-3 h-3 ${generating ? "animate-spin" : ""}`} strokeWidth={1.5} />
-          {generating ? "生成中…" : "生成脚本"}
-        </button>
-        <button
-          onClick={() => regenerateSteps(3)}
-          disabled={generating}
-          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-slate-300 dark:border-slate-700 text-[12.5px] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
-        >
-          <Scissors className="w-3 h-3" strokeWidth={1.5} />
-          生成对比
-        </button>
-        <button
-          onClick={exportPackage}
-          disabled={!currentPlan || exportingPackage}
-          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-slate-300 dark:border-slate-700 text-[12.5px] text-slate-700 dark:text-slate-300 disabled:opacity-50"
-        >
-          <Download className="w-3 h-3" strokeWidth={1.5} />
-          {exportingPackage ? "导出中…" : "导出素材包"}
-        </button>
-        <button
-          onClick={exportJianyingDraft}
-          disabled={!currentPlan || exportingJianying}
-          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-slate-300 dark:border-slate-700 text-[12.5px] text-slate-700 dark:text-slate-300 disabled:opacity-50"
-        >
-          <Scissors className="w-3 h-3" strokeWidth={1.5} />
-          {exportingJianying ? "导出中…" : "导出剪映草稿"}
-        </button>
-        <button
-          onClick={exportVideo}
-          disabled={!currentPlan || exportingVideo}
-          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-[12.5px] bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white"
-        >
-          <Download className="w-3 h-3" strokeWidth={1.5} />
-          {exportingVideo ? "导出中…" : "导出成片"}
-        </button>
+        </div>
       </header>
 
       <div className="flex-1 grid grid-cols-[320px_1fr_280px] min-h-0">
