@@ -35,6 +35,7 @@ const { pipeline } = require("node:stream/promises");
 const archiver = require("archiver");
 const llamaRuntime = require("./llama-runtime.cjs");
 const llamaManager = require("./llama-manager.cjs");
+const { DEFAULT_VISION_MODEL_KEY } = require("./local-models.manifest.cjs");
 // whisper 运行时由 ai-model-daemon 管理,不再本地 require
 const prefilter = require("./prefilter.cjs");
 const shotMerger = require("./shot-merger.cjs");
@@ -202,7 +203,8 @@ const DEFAULT_CACHE_MAX_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB
 const CACHE_VERSIONS = {
   transcript: "v2",
   speakerDiarization: "v1",
-  prefilter: "v1",
+  // v1 → v2: 去除具体人物/地点/动作示例,增加仅描述可见事实的反幻觉约束。
+  prefilter: "v2",
   shotMerger: "v1",
   summarizer: "v1",
   detectGenre: "v1",
@@ -2192,7 +2194,7 @@ function migrateConfigV1ToV2(raw) {
     const complexVisionSlot = videoProvider
       ? { providerId: videoProvider.id, modelId: videoProvider.models[0]?.id }
       : null;
-    const lastLlamaKey = cfg.lastLlamaModelKey || "qwen3_5_0_8b_q4km";
+    const lastLlamaKey = cfg.lastLlamaModelKey || DEFAULT_VISION_MODEL_KEY;
     const simpleVisionSlot = { providerId: "builtin-local-llama", modelId: lastLlamaKey };
 
     taskSlots.complex_vision = complexVisionSlot;

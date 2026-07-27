@@ -5,7 +5,20 @@ import {
   signatureSimilarity,
   refineByTags,
   SCENE_TYPES,
+  SYSTEM_PROMPT,
 } from "./prefilter.cjs";
+
+describe("prefilter: prompt 去耦合", () => {
+  it("不包含会锚定具体地点、人物或动作的旧示例", () => {
+    expect(SYSTEM_PROMPT).not.toMatch(/海边|山顶|日出|早餐桌|背包男生|女生背包|石板路|甜品|咖啡/);
+  });
+
+  it("明确要求只写可见事实并禁止补充不可见内容", () => {
+    expect(SYSTEM_PROMPT).toContain("只描述当前图片中能够直接确认的视觉事实");
+    expect(SYSTEM_PROMPT).toContain("禁止补充图片中无法明确看到的物体");
+    expect(SYSTEM_PROMPT).toContain("每个具体名词都必须能在图片中找到直接视觉证据");
+  });
+});
 
 describe("prefilter: extractJsonFromText", () => {
   it("直接 JSON", () => {

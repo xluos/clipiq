@@ -29,13 +29,16 @@
 //   Qwen3.6 (27B / 35B-A3B): 3.5 的增量更新, 原生 256k context, 架构沿用 qwen3_5 loader
 // 整个 Qwen3.5/3.6 系列原生多模态, 所有尺寸都带 mmproj。
 
+// 真实误判集实测的效果/速度平衡档。默认选择只在用户尚未明确选过模型时生效。
+const DEFAULT_VISION_MODEL_KEY = "qwen3_5_2b_q4km";
+
 const PRESETS = {
   qwen3_5_0_8b_q4km: {
     key: "qwen3_5_0_8b_q4km",
     family: "Qwen3.5",
     params: "0.8B",
     name: "Qwen3.5 0.8B",
-    description: "极速档,适合海量画面初筛",
+    description: "极速粗筛档,适合海量画面",
     primaryCapabilities: ["vision", "text"],
     secondaryTags: ["fast"],
     available: true,
@@ -61,7 +64,7 @@ const PRESETS = {
     family: "Qwen3.5",
     params: "2B",
     name: "Qwen3.5 2B",
-    description: "中文识别和叙事更稳,推荐档",
+    description: "效果与速度平衡档,默认推荐",
     primaryCapabilities: ["vision", "text"],
     secondaryTags: ["chinese"],
     available: true,
@@ -87,7 +90,7 @@ const PRESETS = {
     family: "Qwen3.5",
     params: "4B",
     name: "Qwen3.5 4B",
-    description: "质量更稳,16 GB 机器主力档",
+    description: "细节识别档,速度较慢",
     primaryCapabilities: ["vision", "text"],
     secondaryTags: ["chinese"],
     available: true,
@@ -240,4 +243,4 @@ const PRESETS = {
   },
 };
 
-module.exports = { PRESETS };
+module.exports = { PRESETS, DEFAULT_VISION_MODEL_KEY };
