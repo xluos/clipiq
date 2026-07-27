@@ -10,6 +10,7 @@ import {
   stat,
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
+import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
@@ -26,6 +27,17 @@ import type { FaceAnalysisFrame } from "../electron/identity/face-analysis-provi
 import { runPersonAppearanceAnalysis } from "../electron/identity/person-analysis-pipeline";
 import { SFACE_AUTO_IDENTITY_POLICY } from "../electron/identity/person-identity-assignment";
 import { YuNetFaceAnalysisProvider } from "../electron/identity/yunet-provider";
+import {
+  SFaceEmbedder,
+} from "../electron/identity/sface-embedder";
+import {
+  AuraFaceEmbedder,
+} from "../electron/identity/auraface-embedder";
+import type { FaceEmbeddingProvider } from "../electron/identity/face-embedding-provider";
+import {
+  evaluateIdentityClustering,
+  type IdentityClusteringMetrics,
+} from "../electron/identity/identity-clustering-metrics";
 import { createIdentityRepository } from "../electron/repositories/identity-repository";
 
 type IdentityEvaluationReport = {
@@ -36,7 +48,16 @@ type IdentityEvaluationReport = {
   policy: typeof SFACE_AUTO_IDENTITY_POLICY;
   models: {
     yunet: { file: string; sha256: string };
-    sface: { file: string; sha256: string };
+    embedding: {
+      id: string;
+      file: string;
+      sha256: string;
+      bytes: number;
+      licenseName?: string;
+      sourceUrl?: string;
+      input: string;
+      output: string;
+    };
   };
   stats: {
     materialCount: number;
@@ -49,9 +70,51 @@ type IdentityEvaluationReport = {
     predictedPersonCount: number;
   };
   identity: VlogQualityEvaluationReport["identity"];
+  clustering: IdentityClusteringMetrics;
+  performance: {
+    embeddingInferenceCount: number;
+    meanEmbeddingInferenceMs: number | null;
+    p95EmbeddingInferenceMs: number | null;
+    totalEmbeddingInferenceMs: number;
+    totalDatasetMs: number;
+    meanMaterialMs: number | null;
+    peakRssBytes: number;
+    materialDurationsMs: Array<{ materialKey: string; durationMs: number }>;
+  };
   unmappedMaterialKeys: string[];
   unmatchedLabelIds: string[];
 };
+
+type EmbeddingProviderKey = "sface" | "auraface";
+
+class MeasuredEmbeddingProvider implements FaceEmbeddingProvider {
+  readonly descriptor;
+  readonly durationsMs: number[] = [];
+  peakRssBytes = process.memoryUsage().rss;
+
+  constructor(private readonly delegate: FaceEmbeddingProvider) {
+    this.descriptor = delegate.descriptor;
+  }
+
+  getReadiness() {
+    return this.delegate.getReadiness();
+  }
+
+  async embed(
+    rgba: Uint8Array,
+    imageWidth: number,
+    imageHeight: number,
+    landmarks: Array<{ x: number; y: number }>,
+  ): Promise<number[]> {
+    const startedAt = performance.now();
+    try {
+      return await this.delegate.embed(rgba, imageWidth, imageHeight, landmarks);
+    } finally {
+      this.durationsMs.push(performance.now() - startedAt);
+      this.peakRssBytes = Math.max(this.peakRssBytes, process.memoryUsage().rss);
+    }
+  }
+}
 
 const require = createRequire(import.meta.url);
 const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg") as {
@@ -64,11 +127,13 @@ function usage(): string {
     "",
     "选项：",
     "  --yunet-model <path>  YuNet ONNX 路径",
-    "  --sface-model <path>  SFace ONNX 路径",
+    "  --provider <name>      sface（默认）或 auraface",
+    "  --embedding-model <path>  当前 provider 的 ONNX 路径",
+    "  --sface-model <path>   兼容旧命令，等价于 --provider sface --embedding-model",
     "  --threshold <number>  临时覆盖自动复用阈值",
     "  --json                输出机器可读 JSON",
     "",
-    "每个人物真值时间窗只抽中间一帧，走生产 YuNet → SFace →",
+    "每个人物真值时间窗只抽中间一帧，走生产 YuNet → Embedding →",
     "Tracker → Assignment → 临时 SQLite。不会修改 ClipIQ 业务数据库，",
     "临时帧和身份向量在结束后删除。",
   ].join("\n");
@@ -84,10 +149,12 @@ function optionValue(args: string[], name: string): string | undefined {
   return value;
 }
 
-function defaultModelPath(model: "yunet" | "sface"): string {
+function defaultModelPath(model: "yunet" | EmbeddingProviderKey): string {
   const file = model === "yunet"
     ? "face_detection_yunet_2023mar.onnx"
-    : "face_recognition_sface_2021dec.onnx";
+    : model === "sface"
+      ? "face_recognition_sface_2021dec.onnx"
+      : "glintr100.onnx";
   return path.join(
     homedir(),
     "Library",
@@ -96,6 +163,25 @@ function defaultModelPath(model: "yunet" | "sface"): string {
     model,
     file,
   );
+}
+
+function embeddingProvider(
+  key: EmbeddingProviderKey,
+  modelPath: string,
+): FaceEmbeddingProvider {
+  return key === "auraface"
+    ? new AuraFaceEmbedder(modelPath)
+    : new SFaceEmbedder(modelPath);
+}
+
+function percentile(values: number[], percentileValue: number): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((left, right) => left - right);
+  const index = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.ceil(sorted.length * percentileValue) - 1),
+  );
+  return sorted[index];
 }
 
 async function requireModelFile(filePath: string, displayName: string): Promise<void> {
@@ -176,7 +262,8 @@ async function evaluate(
   manifestPath: string,
   options: {
     yunetModelPath: string;
-    sfaceModelPath: string;
+    embeddingProviderKey: EmbeddingProviderKey;
+    embeddingModelPath: string;
     threshold?: number;
   },
 ): Promise<IdentityEvaluationReport> {
@@ -197,7 +284,7 @@ async function evaluate(
   }
   await Promise.all([
     requireModelFile(options.yunetModelPath, "YuNet"),
-    requireModelFile(options.sfaceModelPath, "SFace"),
+    requireModelFile(options.embeddingModelPath, options.embeddingProviderKey),
   ]);
   const ffmpegPath = ffmpegInstaller.path;
   if (!ffmpegPath || !existsSync(ffmpegPath)) {
@@ -213,17 +300,25 @@ async function evaluate(
       ? {}
       : { autoMergeThreshold: options.threshold }),
   };
+  const measuredEmbedder = new MeasuredEmbeddingProvider(embeddingProvider(
+    options.embeddingProviderKey,
+    options.embeddingModelPath,
+  ));
   const provider = new YuNetFaceAnalysisProvider({
     modelPath: options.yunetModelPath,
-    embeddingModelPath: options.sfaceModelPath,
+    embeddingProvider: measuredEmbedder,
   });
   const videoIdByMaterialKey: Record<string, string> = {};
   let extractedFrameCount = 0;
   let matchedExistingTrackCount = 0;
+  const datasetStartedAt = performance.now();
+  const materialDurationsMs: Array<{ materialKey: string; durationMs: number }> = [];
+  let peakRssBytes = process.memoryUsage().rss;
 
   try {
     const manifestDir = path.dirname(manifestPath);
     for (const [materialIndex, material] of manifest.materials.entries()) {
+      const materialStartedAt = performance.now();
       const videoId = `evaluation:${manifest.id}:${material.key}`;
       videoIdByMaterialKey[material.key] = videoId;
       const inputPath = materialPath(manifestDir, material.file);
@@ -261,6 +356,15 @@ async function evaluate(
         throw new Error(`${material.key} 人物分析不可用：${result.reason || "未知原因"}`);
       }
       matchedExistingTrackCount += result.matchedExistingPersonCount;
+      materialDurationsMs.push({
+        materialKey: material.key,
+        durationMs: performance.now() - materialStartedAt,
+      });
+      peakRssBytes = Math.max(
+        peakRssBytes,
+        measuredEmbedder.peakRssBytes,
+        process.memoryUsage().rss,
+      );
     }
 
     const appearances = repository.listAppearanceEvidence();
@@ -270,15 +374,22 @@ async function evaluate(
       videoIdByMaterialKey,
     });
     const identity = evaluateIdentityGroundTruth(groundTruth.items);
+    const clustering = evaluateIdentityClustering(groundTruth.items);
     const valid = identity.status === "measured"
       && identity.matchedSamePairCount > 0
       && identity.falseMergePairCount === 0
       && groundTruth.unmappedMaterialKeys.length === 0
       && groundTruth.unmatchedLabelIds.length === 0;
-    const [yunetSha256, sfaceSha256] = await Promise.all([
+    const [yunetSha256, embeddingSha256, embeddingMetadata] = await Promise.all([
       sha256File(options.yunetModelPath),
-      sha256File(options.sfaceModelPath),
+      sha256File(options.embeddingModelPath),
+      stat(options.embeddingModelPath),
     ]);
+    const embeddingDurations = measuredEmbedder.durationsMs;
+    const totalEmbeddingInferenceMs = embeddingDurations.reduce(
+      (sum, duration) => sum + duration,
+      0,
+    );
     return {
       valid,
       generatedAt: new Date().toISOString(),
@@ -290,9 +401,19 @@ async function evaluate(
           file: path.basename(options.yunetModelPath),
           sha256: yunetSha256,
         },
-        sface: {
-          file: path.basename(options.sfaceModelPath),
-          sha256: sfaceSha256,
+        embedding: {
+          id: measuredEmbedder.descriptor.id,
+          file: path.basename(options.embeddingModelPath),
+          sha256: embeddingSha256,
+          bytes: embeddingMetadata.size,
+          licenseName: measuredEmbedder.descriptor.licenseName,
+          sourceUrl: measuredEmbedder.descriptor.sourceUrl,
+          input: options.embeddingProviderKey === "auraface"
+            ? "ArcFace 112×112 RGB NCHW, (pixel-127.5)/127.5"
+            : "SFace 112×112 RGB NCHW, 0..255",
+          output: options.embeddingProviderKey === "auraface"
+            ? "512 维 L2-normalized"
+            : "128 维 L2-normalized",
         },
       },
       stats: {
@@ -314,6 +435,22 @@ async function evaluate(
         predictedPersonCount: repository.listPeople().length,
       },
       identity,
+      clustering,
+      performance: {
+        embeddingInferenceCount: embeddingDurations.length,
+        meanEmbeddingInferenceMs: embeddingDurations.length > 0
+          ? totalEmbeddingInferenceMs / embeddingDurations.length
+          : null,
+        p95EmbeddingInferenceMs: percentile(embeddingDurations, 0.95),
+        totalEmbeddingInferenceMs,
+        totalDatasetMs: performance.now() - datasetStartedAt,
+        meanMaterialMs: materialDurationsMs.length > 0
+          ? materialDurationsMs.reduce((sum, item) => sum + item.durationMs, 0)
+            / materialDurationsMs.length
+          : null,
+        peakRssBytes,
+        materialDurationsMs,
+      },
       unmappedMaterialKeys: groundTruth.unmappedMaterialKeys,
       unmatchedLabelIds: groundTruth.unmatchedLabelIds,
     };
@@ -332,7 +469,13 @@ async function main(): Promise<void> {
   try {
     const manifestArg = args.find((arg, index) =>
       !arg.startsWith("-")
-      && !["--yunet-model", "--sface-model", "--threshold"].includes(args[index - 1] || ""));
+      && ![
+        "--yunet-model",
+        "--provider",
+        "--embedding-model",
+        "--sface-model",
+        "--threshold",
+      ].includes(args[index - 1] || ""));
     if (!manifestArg) {
       console.error(usage());
       process.exitCode = 2;
@@ -343,12 +486,24 @@ async function main(): Promise<void> {
     if (threshold != null && (!Number.isFinite(threshold) || threshold < -1 || threshold > 1)) {
       throw new Error("--threshold 必须是 -1～1 的有限数值");
     }
+    const providerText = optionValue(args, "--provider") || "sface";
+    if (providerText !== "sface" && providerText !== "auraface") {
+      throw new Error("--provider 必须是 sface 或 auraface");
+    }
+    const embeddingProviderKey = providerText as EmbeddingProviderKey;
+    const legacySfacePath = optionValue(args, "--sface-model");
+    if (legacySfacePath && embeddingProviderKey !== "sface") {
+      throw new Error("--sface-model 不能与 --provider auraface 同时使用");
+    }
     const report = await evaluate(path.resolve(manifestArg), {
       yunetModelPath: path.resolve(
         optionValue(args, "--yunet-model") || defaultModelPath("yunet"),
       ),
-      sfaceModelPath: path.resolve(
-        optionValue(args, "--sface-model") || defaultModelPath("sface"),
+      embeddingProviderKey,
+      embeddingModelPath: path.resolve(
+        optionValue(args, "--embedding-model")
+        || legacySfacePath
+        || defaultModelPath(embeddingProviderKey),
       ),
       threshold,
     });
@@ -361,7 +516,7 @@ async function main(): Promise<void> {
         + `${report.stats.identityLabelCount} 个人物标注`,
       );
       console.log(
-        `SFace 阈值 ${report.policy.autoMergeThreshold} · `
+        `${report.models.embedding.id} 阈值 ${report.policy.autoMergeThreshold} · `
         + `有效向量 ${report.stats.embeddingAppearanceCount}/`
         + `${report.stats.identityLabelCount} · `
         + `预测人物 ${report.stats.predictedPersonCount} 个`,
@@ -375,6 +530,18 @@ async function main(): Promise<void> {
         `预测同人 pair ${report.identity.predictedSamePairCount} · `
         + `错误合并 ${report.identity.falseMergePairCount} · `
         + `精确率 ${formatRate(report.identity.precision)}`,
+      );
+      console.log(
+        `B-Cubed F1 ${formatRate(report.clustering.bCubedF1)} · `
+        + `碎片人物 ${report.clustering.fragmentedExpectedPersonCount}/`
+        + `${report.clustering.expectedPersonCount} · `
+        + `singleton ${report.clustering.singletonPredictedPersonCount}`,
+      );
+      console.log(
+        `每脸 ${report.performance.meanEmbeddingInferenceMs?.toFixed(1) || "n/a"} ms · `
+        + `P95 ${report.performance.p95EmbeddingInferenceMs?.toFixed(1) || "n/a"} ms · `
+        + `峰值内存 ${(report.performance.peakRssBytes / 1024 ** 2).toFixed(0)} MB · `
+        + `模型 ${(report.models.embedding.bytes / 1024 ** 2).toFixed(1)} MB`,
       );
       if (report.unmatchedLabelIds.length > 0) {
         console.log(`未命中标注：${report.unmatchedLabelIds.join("、")}`);
