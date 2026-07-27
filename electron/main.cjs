@@ -69,6 +69,9 @@ const {
   migrateIdentitySchema,
 } = require("./repositories/identity-repository");
 const {
+  optimizePersonLibrary,
+} = require("./identity/person-library-optimizer");
+const {
   createEditPlanRepository,
   migrateEditPlanSchema,
 } = require("./repositories/edit-plan-repository");
@@ -8177,6 +8180,19 @@ app.whenReady().then(async () => {
     return inspectVideo(filePath);
   });
 
+  ipcMain.handle("video:ensureThumbnail", async (_event, videoId) => {
+    if (!videoId || typeof videoId !== "string") {
+      throw new Error("缺少 videoId");
+    }
+    const video = getVideoRepository().get(videoId);
+    if (!video) throw new Error("素材不存在");
+    if (video.thumbnailUrl) return video.thumbnailUrl;
+    const thumbnailUrl = await extractFirstFrameCover(video.localPath, video.id);
+    if (!thumbnailUrl) return null;
+    getVideoRepository().upsert({ id: video.id, thumbnailUrl });
+    return thumbnailUrl;
+  });
+
   ipcMain.handle("config:load", async () => {
     const raw = readConfig();
     return migrateConfigV1ToV2(raw);
@@ -8529,6 +8545,10 @@ app.whenReady().then(async () => {
   ipcMain.handle("people:merge", async (_event, sourcePersonId, targetPersonId) => {
     getIdentityRepository().mergePeople(sourcePersonId, targetPersonId);
     return { ok: true };
+  });
+
+  ipcMain.handle("people:optimize", async (_event, apply = false) => {
+    return optimizePersonLibrary(getIdentityRepository(), apply === true);
   });
 
   ipcMain.handle("people:splitAppearance", async (_event, appearanceId, person) => {

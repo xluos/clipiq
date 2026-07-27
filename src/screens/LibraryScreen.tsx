@@ -2,7 +2,7 @@
 // list 网格 + filter chips + 标签 + 搜索
 // ShotList 双栏: 视频预览 + 镜头索引
 
-import { type FunctionComponent, type ReactNode, useMemo, useState } from "react";
+import { type FunctionComponent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
   Select,
   SelectContent,
@@ -48,6 +48,7 @@ import {
   ensureVideoAnalyzed,
   needsVideoAnalysis,
 } from "../lib/video-analysis-service";
+import { ClipIQVideoPlayer } from "../components/ClipIQVideoPlayer";
 
 export function LibraryScreen() {
   const { currentLocation } = useApp();
@@ -67,6 +68,13 @@ function setActiveAssetId(id: string | null) {
     if (id) window.sessionStorage.setItem("clipiq-active-asset-id", id);
     else window.sessionStorage.removeItem("clipiq-active-asset-id");
   } catch { /* noop */ }
+}
+
+function videoPlaybackUrl(video: Video): string | undefined {
+  if (video.localVideoPath) return video.localVideoPath;
+  if (!video.localPath) return undefined;
+  if (video.localPath.startsWith("media://")) return video.localPath;
+  return `media://external/${encodeURIComponent(video.localPath)}`;
 }
 
 async function refreshLibraryAnalysisData() {
@@ -103,6 +111,7 @@ function LibraryListScreen() {
   const [analyzingIds, setAnalyzingIds] = useState<Set<string>>(new Set());
   const [batchProgress, setBatchProgress] = useState("");
   const [actionError, setActionError] = useState("");
+  const thumbnailRequests = useRef(new Set<string>());
 
   const assets = useMemo(() => projects.filter((p) => p.videoRole === "asset"), [projects]);
   const totalDurationSec = useMemo(() => assets.reduce((sum, a) => sum + (a.durationSec || 0), 0), [assets]);
@@ -194,6 +203,38 @@ function LibraryListScreen() {
     needsVideoAnalysis(asset, shotsByAsset[asset.id] || asset.shots || [])
   );
   const selectedAssets = assets.filter((asset) => selectedIds.has(asset.id));
+
+  useEffect(() => {
+    const api = window.videoAnalyzer;
+    if (!api?.ensureVideoThumbnail) return;
+    let cancelled = false;
+    const fillMissingThumbnails = async () => {
+      for (const asset of assets) {
+        if (
+          cancelled
+          || asset.thumbnailUrl
+          || !asset.localPath
+          || thumbnailRequests.current.has(asset.id)
+        ) continue;
+        thumbnailRequests.current.add(asset.id);
+        try {
+          const thumbnailUrl = await api.ensureVideoThumbnail(asset.id);
+          if (cancelled || !thumbnailUrl) continue;
+          queryClient.setQueryData<Video[]>(["videos", {}], (current = []) =>
+            current.map((video) =>
+              video.id === asset.id ? { ...video, thumbnailUrl } : video
+            )
+          );
+        } catch {
+          thumbnailRequests.current.delete(asset.id);
+        }
+      }
+    };
+    void fillMissingThumbnails();
+    return () => {
+      cancelled = true;
+    };
+  }, [assets]);
 
   const setLocalAnalysisStatus = (videoId: string, status: Video["status"]) => {
     queryClient.setQueryData<Video[]>(["videos", {}], (current = []) =>
@@ -602,8 +643,19 @@ const AssetCard: FunctionComponent<{
     >
       <button onClick={onClick} className="w-full text-left">
         <div className="aspect-video bg-gradient-to-br from-slate-700 to-slate-900 relative">
-          {asset.thumbnailUrl && (
-            <img src={asset.thumbnailUrl} alt={asset.title} className="absolute inset-0 w-full h-full object-cover" />
+          {(asset.thumbnailUrl || shots[0]?.thumbnailUrl) && (
+            <img
+              src={asset.thumbnailUrl || shots[0]?.thumbnailUrl}
+              alt={asset.title}
+              className="absolute inset-0 w-full h-full object-cover"
+            />
+          )}
+          {videoPlaybackUrl(asset) && (
+            <span className="absolute inset-0 grid place-items-center bg-black/10 opacity-0 hover:opacity-100 transition-opacity">
+              <span className="grid h-10 w-10 place-items-center rounded-full bg-black/60 text-white">
+                <Play className="h-4 w-4" strokeWidth={1.5} fill="currentColor" />
+              </span>
+            </span>
           )}
           <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/70 text-white font-mono text-[10px]">
             {formatDuration(asset.durationSec)}
@@ -1148,23 +1200,27 @@ function ShotListScreen() {
 
       <div className="flex-1 grid grid-cols-[1fr_440px] min-h-0">
         {/* 左:视频预览 + 镜头边界 timeline */}
-        <div className="p-5 flex flex-col border-r border-slate-200 dark:border-slate-800 min-w-0">
-          <div className="flex-1 min-h-0 relative rounded-lg overflow-hidden bg-gradient-to-br from-slate-800 to-slate-950 flex items-center justify-center">
-            {asset.localPath ? (
-              <video
-                key={asset.id}
-                src={asset.localPath}
-                controls
-                className="max-w-full max-h-full"
-              />
-            ) : (
-              <div className="text-center text-slate-300">
-                <div className="text-[10.5px] font-mono tracking-wider uppercase text-slate-400 mb-2">
-                  SHOT #{String(selectedIdx + 1).padStart(2, "0")} / {shots.length}
+        <div className="min-w-0 overflow-y-auto border-r border-slate-200 p-5 dark:border-slate-800">
+          <div className="flex w-full items-start justify-center">
+            <div className="relative flex aspect-video w-full items-center justify-center overflow-hidden rounded-xl border border-slate-200/50 bg-black dark:border-slate-800/50">
+              {videoPlaybackUrl(asset) ? (
+                <ClipIQVideoPlayer
+                  key={asset.id}
+                  src={videoPlaybackUrl(asset)}
+                  preload="metadata"
+                  poster={asset.thumbnailUrl || shots[0]?.thumbnailUrl}
+                  title={displayTitle}
+                  controllerClassName="h-full w-full"
+                />
+              ) : (
+                <div className="text-center text-slate-300">
+                  <div className="mb-2 text-[10.5px] font-mono tracking-wider uppercase text-slate-400">
+                    SHOT #{String(selectedIdx + 1).padStart(2, "0")} / {shots.length}
+                  </div>
+                  <div className="text-[18px] font-medium">{sel?.description || "无镜头数据"}</div>
                 </div>
-                <div className="text-[18px] font-medium">{sel?.description || "无镜头数据"}</div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
           <div className="mt-3.5">
             <div className="text-[10.5px] font-mono tracking-wider uppercase text-slate-500 dark:text-slate-400 mb-1.5">

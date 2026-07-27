@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import {
+  mkdir,
   mkdtemp,
   readFile,
   rm,
@@ -42,6 +43,9 @@ import { createIdentityRepository } from "../electron/repositories/identity-repo
 
 type IdentityEvaluationReport = {
   valid: boolean;
+  gateEligible: boolean;
+  measurementComplete: boolean;
+  labelSource: "human_ground_truth" | "historical_predictions";
   generatedAt: string;
   datasetId: string;
   manifestPath: string;
@@ -131,6 +135,8 @@ function usage(): string {
     "  --embedding-model <path>  当前 provider 的 ONNX 路径",
     "  --sface-model <path>   兼容旧命令，等价于 --provider sface --embedding-model",
     "  --threshold <number>  临时覆盖自动复用阈值",
+    "  --historical-replay   允许回放历史人物标签；输出不具备上线门禁资格",
+    "  --frame-cache <dir>   复用历史回放抽帧，避免阈值扫描重复解码",
     "  --json                输出机器可读 JSON",
     "",
     "每个人物真值时间窗只抽中间一帧，走生产 YuNet → Embedding →",
@@ -155,14 +161,12 @@ function defaultModelPath(model: "yunet" | EmbeddingProviderKey): string {
     : model === "sface"
       ? "face_recognition_sface_2021dec.onnx"
       : "glintr100.onnx";
-  return path.join(
-    homedir(),
-    "Library",
-    "Application Support",
-    "AIModels",
-    model,
-    file,
-  );
+  const modelRoot = process.platform === "win32"
+    ? path.join(process.env.LOCALAPPDATA || homedir(), "AIModels")
+    : process.platform === "darwin"
+      ? path.join(homedir(), "Library", "Application Support", "AIModels")
+      : path.join(homedir(), ".local", "share", "AIModels");
+  return path.join(modelRoot, model, file);
 }
 
 function embeddingProvider(
@@ -265,6 +269,8 @@ async function evaluate(
     embeddingProviderKey: EmbeddingProviderKey;
     embeddingModelPath: string;
     threshold?: number;
+    historicalReplay?: boolean;
+    frameCacheDir?: string;
   },
 ): Promise<IdentityEvaluationReport> {
   const manifest = JSON.parse(
@@ -274,13 +280,31 @@ async function evaluate(
     throw new Error("人物身份评测只接受 profile=identity_bootstrap 的固定集");
   }
   const contract = validateVlogEvaluationDataset(manifest);
-  if (!contract.valid) {
+  const replayOnlyIssueCodes = new Set([
+    "MATERIAL_COUNT_OUT_OF_RANGE",
+    "SHOT_ROLE_MISSING",
+    "CHINESE_PATH_MISSING",
+    "SPACE_PATH_MISSING",
+    "IDENTITY_VARIATION_MISSING",
+  ]);
+  const blockingIssues = contract.issues.filter((issue) =>
+    issue.severity === "error"
+    && (!options.historicalReplay || !replayOnlyIssueCodes.has(issue.code)));
+  if (blockingIssues.length > 0) {
     throw new Error(
-      contract.issues
-        .filter((issue) => issue.severity === "error")
+      blockingIssues
         .map((issue) => `${issue.code}：${issue.message}`)
         .join("\n"),
     );
+  }
+  if (
+    options.historicalReplay
+    && !manifest.id.startsWith("clipiq-person-identity-historical-replay-")
+  ) {
+    throw new Error("--historical-replay 只接受明确标记的历史人物回放集");
+  }
+  if (options.frameCacheDir && !options.historicalReplay) {
+    throw new Error("--frame-cache 只允许用于 --historical-replay");
   }
   await Promise.all([
     requireModelFile(options.yunetModelPath, "YuNet"),
@@ -291,7 +315,11 @@ async function evaluate(
     throw new Error("未找到 @ffmpeg-installer/ffmpeg");
   }
 
-  const frameDir = await mkdtemp(path.join(tmpdir(), "clipiq-identity-evaluation-"));
+  const ownsFrameDir = !options.frameCacheDir;
+  const frameDir = options.frameCacheDir
+    ? path.resolve(options.frameCacheDir)
+    : await mkdtemp(path.join(tmpdir(), "clipiq-identity-evaluation-"));
+  await mkdir(frameDir, { recursive: true });
   const database = new DatabaseSync(":memory:");
   const repository = createIdentityRepository(database);
   const policy = {
@@ -331,7 +359,9 @@ async function evaluate(
             `${String(materialIndex + 1).padStart(2, "0")}-`
             + `${String(labelIndex + 1).padStart(2, "0")}.jpg`,
           );
-          extractFrame(ffmpegPath, inputPath, imagePath, timeSec);
+          if (!existsSync(imagePath)) {
+            extractFrame(ffmpegPath, inputPath, imagePath, timeSec);
+          }
           extractedFrameCount += 1;
           return {
             videoId,
@@ -375,11 +405,13 @@ async function evaluate(
     });
     const identity = evaluateIdentityGroundTruth(groundTruth.items);
     const clustering = evaluateIdentityClustering(groundTruth.items);
-    const valid = identity.status === "measured"
+    const measurementComplete = identity.status === "measured"
       && identity.matchedSamePairCount > 0
       && identity.falseMergePairCount === 0
       && groundTruth.unmappedMaterialKeys.length === 0
       && groundTruth.unmatchedLabelIds.length === 0;
+    const gateEligible = !options.historicalReplay;
+    const valid = gateEligible && measurementComplete;
     const [yunetSha256, embeddingSha256, embeddingMetadata] = await Promise.all([
       sha256File(options.yunetModelPath),
       sha256File(options.embeddingModelPath),
@@ -392,6 +424,11 @@ async function evaluate(
     );
     return {
       valid,
+      gateEligible,
+      measurementComplete,
+      labelSource: options.historicalReplay
+        ? "historical_predictions"
+        : "human_ground_truth",
       generatedAt: new Date().toISOString(),
       datasetId: manifest.id,
       manifestPath,
@@ -456,7 +493,9 @@ async function evaluate(
     };
   } finally {
     database.close();
-    await rm(frameDir, { recursive: true, force: true });
+    if (ownsFrameDir) {
+      await rm(frameDir, { recursive: true, force: true });
+    }
   }
 }
 
@@ -475,6 +514,7 @@ async function main(): Promise<void> {
         "--embedding-model",
         "--sface-model",
         "--threshold",
+        "--frame-cache",
       ].includes(args[index - 1] || ""));
     if (!manifestArg) {
       console.error(usage());
@@ -509,6 +549,8 @@ async function main(): Promise<void> {
         || defaultModelPath(embeddingProviderKey),
       ),
       threshold,
+      historicalReplay: args.includes("--historical-replay"),
+      frameCacheDir: optionValue(args, "--frame-cache"),
     });
     if (args.includes("--json")) {
       console.log(JSON.stringify(report, null, 2));

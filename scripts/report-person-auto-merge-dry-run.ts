@@ -4,9 +4,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import {
-  buildAutomaticPersonMergeDryRun,
-} from "../electron/identity/person-auto-merge-dry-run";
+import { optimizePersonLibrary } from "../electron/identity/person-library-optimizer";
 import type { PersonAppearanceEvidence } from "../electron/repositories/identity-repository";
 import type { Person } from "../src/types";
 
@@ -99,20 +97,29 @@ function main(): void {
         rightPersonId: String(row.right_person_id),
       };
     });
-    const report = buildAutomaticPersonMergeDryRun({
-      people,
-      appearances,
-      differentPersonPairs,
+    const report = optimizePersonLibrary({
+      listPeople: () => people,
+      listAppearanceEvidence: () => appearances,
+      listDifferentPersonPairs: () => differentPersonPairs,
+      materializeAutomaticPersonClusters: () => {
+        throw new Error("dry-run 不允许写入人物分组");
+      },
+      mergePeopleAutomatically: () => {
+        throw new Error("dry-run 不允许合并人物");
+      },
     });
     if (args.includes("--json")) {
       console.log(JSON.stringify({ databasePath, ...report }, null, 2));
       return;
     }
     console.log(
-      `人物自动合并预演：${report.activePersonCountBefore} → `
-      + `${report.estimatedActivePersonCountAfter}，预计 ${report.plannedMergeCount} 组`,
+      `人物库整理预演：${report.activePersonCountBefore} → `
+      + `${report.estimatedActivePersonCountAfter}；`
+      + `新建 ${report.plannedClusterCount} 组，`
+      + `合并 ${report.plannedMergeCount} 组，`
+      + `收纳 ${report.clusteredAppearanceCount} 段未归属出镜`,
     );
-    for (const merge of report.merges) {
+    for (const merge of report.mergeReport.merges) {
       console.log(
         `第 ${merge.round} 轮 · ${merge.sourcePersonId} → ${merge.targetPersonId} · `
         + `相似度 ${merge.similarity.toFixed(4)} · `

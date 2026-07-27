@@ -10,6 +10,7 @@ import {
   Link2,
   Scissors,
   Search,
+  Sparkles,
   Unlink,
   UserRound,
   UsersRound,
@@ -19,6 +20,7 @@ import {
   useIdentityEvidence,
   useLinkSpeakerTrackPerson,
   useMergePeople,
+  useOptimizePeople,
   useRenamePerson,
   useSplitPersonAppearance,
 } from "../queries/identity";
@@ -61,6 +63,7 @@ export function PeopleManager({ videos }: PeopleManagerProps) {
   const evidence = useIdentityEvidence();
   const rename = useRenamePerson();
   const merge = useMergePeople();
+  const optimize = useOptimizePeople();
   const split = useSplitPersonAppearance();
   const linkSpeaker = useLinkSpeakerTrackPerson();
   const [query, setQuery] = useState("");
@@ -155,6 +158,24 @@ export function PeopleManager({ videos }: PeopleManagerProps) {
     });
   };
 
+  const optimizeLibrary = async () => {
+    await run(async () => {
+      const preview = await optimize.mutateAsync({ apply: false });
+      if (preview.plannedClusterCount === 0 && preview.plannedMergeCount === 0) {
+        return;
+      }
+      const accepted = await confirm({
+        title: "整理人物",
+        description:
+          `将新建 ${preview.plannedClusterCount} 个人物分组，`
+          + `合并 ${preview.plannedMergeCount} 个重复人物。`,
+        confirmLabel: "开始整理",
+      });
+      if (!accepted) return;
+      await optimize.mutateAsync({ apply: true });
+    });
+  };
+
   const splitAppearance = async (appearance: PersonAppearance) => {
     const accepted = await confirm({
       title: "拆为新人物",
@@ -197,6 +218,14 @@ export function PeopleManager({ videos }: PeopleManagerProps) {
         <p className="mx-auto mt-2 max-w-md text-[13px] leading-relaxed text-slate-500 dark:text-slate-400">
           素材完成分析后，清晰人脸会出现在这里。
         </p>
+        <button
+          onClick={() => void optimizeLibrary()}
+          disabled={optimize.isPending}
+          className="mx-auto mt-4 inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-[12.5px] text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+        >
+          <Sparkles className="h-3.5 w-3.5" strokeWidth={1.5} />
+          整理人物
+        </button>
       </div>
     );
   }
@@ -204,14 +233,25 @@ export function PeopleManager({ videos }: PeopleManagerProps) {
   return (
     <div className="grid min-h-[560px] grid-cols-[300px_minmax(0,1fr)] overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/40">
       <aside className="border-r border-slate-200 p-3 dark:border-slate-800">
-        <div className="relative">
-          <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" strokeWidth={1.5} />
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索人物"
-            className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-3 text-[13px] text-slate-900 outline-none focus:border-indigo-300 focus:ring-2 focus:ring-indigo-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-indigo-700 dark:focus:ring-indigo-950"
-          />
+        <div className="flex gap-2">
+          <div className="relative min-w-0 flex-1">
+            <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" strokeWidth={1.5} />
+            <input
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="搜索人物"
+              className="h-9 w-full rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-3 text-[13px] text-slate-900 outline-none focus:border-indigo-300 focus:ring-2 focus:ring-indigo-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-indigo-700 dark:focus:ring-indigo-950"
+            />
+          </div>
+          <button
+            onClick={() => void optimizeLibrary()}
+            disabled={optimize.isPending}
+            title="整理重复人物"
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-[12.5px] text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+          >
+            <Sparkles className="h-3.5 w-3.5" strokeWidth={1.5} />
+            整理
+          </button>
         </div>
         <div className="mt-3 space-y-1">
           {filteredPeople.map((person) => {

@@ -19,6 +19,18 @@ export type IdentityEvidenceBatch = {
   people?: Person[];
 };
 
+export type AutomaticPersonClusterMaterialization = {
+  person: Person;
+  appearanceIds: string[];
+  observationCount: number;
+  minimumSimilarity: number;
+};
+
+export type AutomaticPersonClusterMaterializationResult = {
+  personCount: number;
+  appearanceCount: number;
+};
+
 function toIso(value: unknown): string {
   return new Date(Number(value) || Date.now()).toISOString();
 }
@@ -223,6 +235,13 @@ export function createIdentityRepository(db: DatabaseSync) {
     SELECT p.*,
       (SELECT COUNT(*) FROM person_appearances a WHERE a.person_id = p.id) AS appearance_count
     FROM people p
+    WHERE p.status <> 'auto'
+      OR EXISTS (
+        SELECT 1 FROM person_appearances a WHERE a.person_id = p.id
+      )
+      OR EXISTS (
+        SELECT 1 FROM speaker_tracks s WHERE s.person_id = p.id
+      )
     ORDER BY
       CASE p.status WHEN 'confirmed' THEN 0 WHEN 'auto' THEN 1 ELSE 2 END,
       p.updated_at DESC,
@@ -503,6 +522,79 @@ export function createIdentityRepository(db: DatabaseSync) {
         try { db.exec("ROLLBACK"); } catch { /* 保留原始错误。 */ }
         throw error;
       }
+    },
+
+    materializeAutomaticPersonClusters(
+      clusters: AutomaticPersonClusterMaterialization[],
+    ): AutomaticPersonClusterMaterializationResult {
+      if (clusters.length === 0) {
+        return { personCount: 0, appearanceCount: 0 };
+      }
+      const now = Date.now();
+      let personCount = 0;
+      let appearanceCount = 0;
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const cluster of clusters) {
+          if (
+            !cluster.person?.id
+            || cluster.person.status === "confirmed"
+            || cluster.appearanceIds.length === 0
+            || new Set(cluster.appearanceIds).size !== cluster.appearanceIds.length
+          ) {
+            throw new Error("自动人物候选簇无效");
+          }
+          const rows = cluster.appearanceIds.map((appearanceId) =>
+            db.prepare(`
+              SELECT id, person_id, manual_locked
+              FROM person_appearances
+              WHERE id = ?
+            `).get(appearanceId) as Row | undefined);
+          if (
+            rows.some((row) =>
+              !row || row.person_id || Boolean(row.manual_locked))
+          ) {
+            throw new Error(`自动人物候选簇已发生归属变化: ${cluster.person.id}`);
+          }
+          const existing = db.prepare(`
+            SELECT status FROM people WHERE id = ?
+          `).get(cluster.person.id) as Row | undefined;
+          if (existing && existing.status !== "auto") {
+            throw new Error(`自动人物 ID 与人工人物冲突: ${cluster.person.id}`);
+          }
+          writePerson({ ...cluster.person, status: "auto" }, now);
+          for (const appearanceId of cluster.appearanceIds) {
+            const result = db.prepare(`
+              UPDATE person_appearances
+              SET person_id = ?, identity_confidence = ?, updated_at = ?
+              WHERE id = ? AND person_id IS NULL AND manual_locked = 0
+            `).run(
+              cluster.person.id,
+              cluster.minimumSimilarity,
+              now,
+              appearanceId,
+            );
+            if (Number(result.changes) !== 1) {
+              throw new Error(`自动人物候选写入冲突: ${appearanceId}`);
+            }
+            appearanceCount += 1;
+          }
+          recordEvent("auto_cluster_create", {
+            personId: cluster.person.id,
+            payload: {
+              appearanceCount: cluster.appearanceIds.length,
+              observationCount: cluster.observationCount,
+              minimumSimilarity: cluster.minimumSimilarity,
+            },
+          });
+          personCount += 1;
+        }
+        db.exec("COMMIT");
+      } catch (error) {
+        try { db.exec("ROLLBACK"); } catch { /* 保留原始错误。 */ }
+        throw error;
+      }
+      return { personCount, appearanceCount };
     },
 
     renamePerson(personId: string, displayName?: string): Person {

@@ -57,3 +57,12 @@
 4. 记录每脸推理耗时、P95、单素材耗时、峰值 RSS 和模型体积。
 5. Windows/macOS CPU 可运行，断网后可重复推理。
 6. 存量库只能先输出 dry-run；不得由评测或读取路径写回。
+
+## 当前评测记录
+
+- 2026-07-27：已在 23 条现有素材、233 个历史人物区间上完成 SFace 与 AuraFace
+  同链路只读回放。AuraFace 未超过 SFace 的 B-Cubed F1，CPU 每脸耗时约为
+  SFace 的 2.7～3.3 倍，因此继续保持评测候选状态。详见
+  [`person-identity-auraface-replay-20260727.md`](./person-identity-auraface-replay-20260727.md)。
+- 该回放使用历史预测标签，`gateEligible=false`；人工真人固定集缺失，不能据此
+  宣称通过“错误自动合并数为 0”的上线门禁。

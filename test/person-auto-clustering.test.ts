@@ -11,6 +11,7 @@ function appearance(
   personId: string,
   trackId: string,
   embedding: number[],
+  overrides: Partial<PersonAppearanceEvidence> = {},
 ): PersonAppearanceEvidence {
   return {
     id,
@@ -24,6 +25,7 @@ function appearance(
     embeddingModel: "face-v1",
     embeddingQuality: 0.9,
     embedding,
+    ...overrides,
   };
 }
 
@@ -136,6 +138,65 @@ describe("人物库自动聚类", () => {
     })).toEqual([expect.objectContaining({
       sourcePersonId: "person-new",
       targetPersonId: "person-existing",
+    })]);
+  });
+
+  it("同一素材中同时出现的两张脸永不自动合并", () => {
+    expect(planAutomaticPersonMerges({
+      people: [
+        { id: "person-a", status: "auto" },
+        { id: "person-b", status: "auto" },
+      ],
+      appearances: [
+        appearance("a", "person-a", "track-a", [1, 0], {
+          videoId: "video-together",
+          startSec: 0,
+          endSec: 3,
+        }),
+        appearance("b", "person-b", "track-b", [1, 0], {
+          videoId: "video-together",
+          startSec: 1,
+          endSec: 2,
+        }),
+      ],
+      differentPersonPairs: [],
+      policy,
+    })).toEqual([]);
+  });
+
+  it("两个多原型自动人物不会因单个偶然命中而合并", () => {
+    expect(planAutomaticPersonMerges({
+      people: [
+        { id: "person-a", status: "auto" },
+        { id: "person-b", status: "auto" },
+      ],
+      appearances: [
+        appearance("a-1", "person-a", "track-a-1", [1, 0, 0]),
+        appearance("a-2", "person-a", "track-a-2", [0, 1, 0]),
+        appearance("b-1", "person-b", "track-b-1", [1, 0, 0]),
+        appearance("b-2", "person-b", "track-b-2", [0, 0, 1]),
+      ],
+      differentPersonPairs: [],
+      policy,
+    })).toEqual([]);
+  });
+
+  it("多原型自动人物有双向证据时仍可消除碎片", () => {
+    expect(planAutomaticPersonMerges({
+      people: [
+        { id: "person-a", status: "auto" },
+        { id: "person-b", status: "auto" },
+      ],
+      appearances: [
+        appearance("a-1", "person-a", "track-a-1", [1, 0, 0]),
+        appearance("a-2", "person-a", "track-a-2", [0, 1, 0]),
+        appearance("b-1", "person-b", "track-b-1", [0.999, 0.01, 0]),
+        appearance("b-2", "person-b", "track-b-2", [0.01, 0.999, 0]),
+      ],
+      differentPersonPairs: [],
+      policy,
+    })).toEqual([expect.objectContaining({
+      similarity: expect.any(Number),
     })]);
   });
 });

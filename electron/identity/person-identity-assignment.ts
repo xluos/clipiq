@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { Person } from "../../src/types";
 import type { PersonAppearanceEvidence } from "../repositories/identity-repository";
 import {
@@ -23,7 +22,7 @@ export type PersonIdentityAssignmentDecision = {
   runnerUpSimilarity?: number;
   reason:
     | "matched"
-    | "created"
+    | "deferred"
     | "manual"
     | "missing_embedding"
     | "low_quality";
@@ -56,14 +55,6 @@ function normalizedAverage(vectors: number[][]): number[] | undefined {
   const norm = Math.sqrt(average.reduce((sum, value) => sum + value * value, 0));
   if (!Number.isFinite(norm) || norm <= 0) return undefined;
   return average.map((value) => value / norm);
-}
-
-function automaticPersonId(videoId: string, trackId: string, modelId: string): string {
-  const digest = createHash("sha256")
-    .update(`${modelId}\0${videoId}\0${trackId}`)
-    .digest("hex")
-    .slice(0, 20);
-  return `person-auto-${digest}`;
 }
 
 function buildPrototypes(
@@ -132,7 +123,7 @@ function addPrototype(
  *
  * - 只比较同一 embedding 模型。
  * - 当前视频旧证据不进入跨视频原型，避免用自身历史结果证明自身。
- * - 达不到阈值或候选有歧义时创建新的自动人物，不污染已有身份。
+ * - 达不到阈值或候选有歧义时保留为未归属候选，不立即制造人物卡片。
  * - 无向量和低质量轨迹继续保持匿名。
  */
 export function assignPersonIdentities(
@@ -168,7 +159,6 @@ export function assignPersonIdentities(
     appearanceIndexesByTrack.set(appearance.trackId, indexes);
   });
   const appearances = input.appearances.map((appearance) => ({ ...appearance }));
-  const createdPeople = new Map<string, Person>();
   const decisions: PersonIdentityAssignmentDecision[] = [];
 
   for (const [trackId, indexes] of appearanceIndexesByTrack) {
@@ -227,27 +217,19 @@ export function assignPersonIdentities(
         : [],
     }], prototypes.filter((prototype) => prototype.embeddingModel === embeddingModel), policy);
 
-    let personId = match.personId;
-    let reason: PersonIdentityAssignmentDecision["reason"] = "matched";
-    let identityConfidence = match.similarity;
+    const personId = match.personId;
     if (!personId) {
-      personId = automaticPersonId(input.videoId, trackId, embeddingModel);
-      reason = "created";
-      identityConfidence = 1;
-      if (!activePersonIds.has(personId)) {
-        createdPeople.set(personId, {
-          id: personId,
-          representativeThumbnailUrl: trackAppearances.find(
-            (appearance) => appearance.thumbnailUrl,
-          )?.thumbnailUrl,
-          status: "auto",
-        });
-        activePersonIds.add(personId);
-      }
+      decisions.push({
+        trackId,
+        similarity: match.similarity,
+        runnerUpSimilarity: match.runnerUpSimilarity,
+        reason: "deferred",
+      });
+      continue;
     }
     for (const index of indexes) {
       appearances[index].personId = personId;
-      appearances[index].identityConfidence = identityConfidence;
+      appearances[index].identityConfidence = match.similarity;
     }
     addPrototype(prototypes, personId, embeddingModel, embedding);
     decisions.push({
@@ -255,13 +237,13 @@ export function assignPersonIdentities(
       personId,
       similarity: match.similarity,
       runnerUpSimilarity: match.runnerUpSimilarity,
-      reason,
+      reason: "matched",
     });
   }
 
   return {
     appearances,
-    people: [...createdPeople.values()],
+    people: [],
     decisions,
   };
 }

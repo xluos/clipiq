@@ -24,6 +24,7 @@ const CHANNELS = [
   { method: "openVideoDirectory", channel: "video:openDirectory", kind: "invoke" },
   { method: "inspectVideoDirectory", channel: "video:inspectDirectory", kind: "invoke" },
   { method: "inspectVideoPath", channel: "video:inspectPath", kind: "invoke" },
+  { method: "ensureVideoThumbnail", channel: "video:ensureThumbnail", kind: "invoke" },
   { method: "getPathForFile", channel: null, kind: "special" }, // webUtils,见 OVERRIDES
   { method: "downloadVideo", channel: "video:downloadUrl", kind: "invoke" },
   { method: "downloadVideoAsync", channel: "video:downloadUrlAsync", kind: "invoke" },
@@ -100,6 +101,7 @@ const CHANNELS = [
   { method: "listSpeakerTracks", channel: "people:listSpeakerTracks", kind: "invoke" },
   { method: "renamePerson", channel: "people:rename", kind: "invoke" },
   { method: "mergePeople", channel: "people:merge", kind: "invoke" },
+  { method: "optimizePeople", channel: "people:optimize", kind: "invoke" },
   { method: "splitPersonAppearance", channel: "people:splitAppearance", kind: "invoke" },
   { method: "linkSpeakerTrackPerson", channel: "people:linkSpeakerTrack", kind: "invoke" },
 

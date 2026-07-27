@@ -21,8 +21,11 @@ export type AutomaticPersonMerge = {
 
 type PersonExemplar = {
   personId: string;
+  videoId: string;
+  trackId: string;
   embeddingModel: string;
   embedding: number[];
+  intervals: Array<{ startSec: number; endSec: number }>;
 };
 
 function normalizedAverage(vectors: number[][]): number[] | undefined {
@@ -42,8 +45,11 @@ function buildExemplars(
 ): PersonExemplar[] {
   const groups = new Map<string, {
     personId: string;
+    videoId: string;
+    trackId: string;
     embeddingModel: string;
     vectors: number[][];
+    intervals: Array<{ startSec: number; endSec: number }>;
   }>();
   for (const appearance of appearances) {
     if (
@@ -63,10 +69,17 @@ function buildExemplars(
     ].join("\0");
     const group = groups.get(key) || {
       personId: appearance.personId,
+      videoId: appearance.videoId,
+      trackId: appearance.trackId,
       embeddingModel: appearance.embeddingModel,
       vectors: [],
+      intervals: [],
     };
     group.vectors.push(appearance.embedding);
+    group.intervals.push({
+      startSec: appearance.startSec,
+      endSec: appearance.endSec,
+    });
     groups.set(key, group);
   }
   return [...groups.values()].flatMap((group) => {
@@ -74,8 +87,11 @@ function buildExemplars(
     return embedding
       ? [{
         personId: group.personId,
+        videoId: group.videoId,
+        trackId: group.trackId,
         embeddingModel: group.embeddingModel,
         embedding,
+        intervals: group.intervals,
       }]
       : [];
   });
@@ -83,6 +99,67 @@ function buildExemplars(
 
 function pairKey(leftPersonId: string, rightPersonId: string): string {
   return [leftPersonId, rightPersonId].sort().join("\0");
+}
+
+function exemplarsCooccur(left: PersonExemplar, right: PersonExemplar): boolean {
+  if (left.videoId !== right.videoId || left.trackId === right.trackId) return false;
+  return left.intervals.some((leftInterval) =>
+    right.intervals.some((rightInterval) =>
+      Math.min(leftInterval.endSec, rightInterval.endSec)
+        > Math.max(leftInterval.startSec, rightInterval.startSec)));
+}
+
+function supportedPairScore(
+  left: PersonExemplar[],
+  right: PersonExemplar[],
+  allowSingleExemplarMatch: boolean,
+): number | undefined {
+  if (
+    left.some((leftExemplar) =>
+      right.some((rightExemplar) =>
+        exemplarsCooccur(leftExemplar, rightExemplar)))
+  ) {
+    return undefined;
+  }
+  const compatibleSimilarity = (source: PersonExemplar, target: PersonExemplar) => {
+    if (source.embeddingModel !== target.embeddingModel) return undefined;
+    return cosineSimilarity(source.embedding, target.embedding) ?? undefined;
+  };
+  const allScores = left.flatMap((leftExemplar) =>
+    right.flatMap((rightExemplar) => {
+      const similarity = compatibleSimilarity(leftExemplar, rightExemplar);
+      return similarity == null ? [] : [similarity];
+    }));
+  if (allScores.length === 0) return undefined;
+  if (allowSingleExemplarMatch || Math.min(left.length, right.length) === 1) {
+    return Math.max(...allScores);
+  }
+
+  // Two automatic groups need reciprocal support from more than one prototype.
+  // This prevents a single blurred or look-alike exemplar from joining otherwise
+  // unrelated groups while retaining singleton-fragment recovery.
+  const rankedPairs = left.flatMap((leftExemplar, leftIndex) =>
+    right.flatMap((rightExemplar, rightIndex) => {
+      const similarity = compatibleSimilarity(leftExemplar, rightExemplar);
+      return similarity == null
+        ? []
+        : [{ leftIndex, rightIndex, similarity }];
+    }))
+    .sort((leftPair, rightPair) =>
+      rightPair.similarity - leftPair.similarity
+      || leftPair.leftIndex - rightPair.leftIndex
+      || leftPair.rightIndex - rightPair.rightIndex);
+  const usedLeft = new Set<number>();
+  const usedRight = new Set<number>();
+  const independentScores: number[] = [];
+  for (const pair of rankedPairs) {
+    if (usedLeft.has(pair.leftIndex) || usedRight.has(pair.rightIndex)) continue;
+    usedLeft.add(pair.leftIndex);
+    usedRight.add(pair.rightIndex);
+    independentScores.push(pair.similarity);
+    if (independentScores.length === 2) break;
+  }
+  return independentScores[1];
 }
 
 /**
@@ -131,18 +208,12 @@ export function planAutomaticPersonMerges(input: {
         continue;
       }
       const rightExemplars = exemplarGroups.get(right.id) || [];
-      let best = -1;
-      for (const leftExemplar of leftExemplars) {
-        for (const rightExemplar of rightExemplars) {
-          if (leftExemplar.embeddingModel !== rightExemplar.embeddingModel) continue;
-          const similarity = cosineSimilarity(
-            leftExemplar.embedding,
-            rightExemplar.embedding,
-          );
-          if (similarity != null && similarity > best) best = similarity;
-        }
-      }
-      if (best >= 0) scores.set(pairKey(left.id, right.id), best);
+      const score = supportedPairScore(
+        leftExemplars,
+        rightExemplars,
+        left.status === "confirmed" || right.status === "confirmed",
+      );
+      if (score != null) scores.set(pairKey(left.id, right.id), score);
     }
   }
 

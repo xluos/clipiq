@@ -91,6 +91,8 @@ describe("人物分析编排", () => {
       embeddingTrackCount: 0,
       assignedTrackCount: 0,
       matchedExistingPersonCount: 0,
+      createdPersonCount: 0,
+      deferredTrackCount: 0,
       automaticallyMergedPersonCount: 0,
       linkedSpeakerTrackCount: 0,
       speakerLinkDecisions: [],
@@ -199,11 +201,13 @@ describe("人物分析编排", () => {
         personId: "person-a",
       }],
     });
-    expect(replaceEvidenceForVideo).toHaveBeenCalledWith("video-a", {
+    expect(replaceEvidenceForVideo).toHaveBeenNthCalledWith(1, "video-a", {
       appearances: [expect.objectContaining({
         personId: "person-a",
         speakingConfidence: 0.94,
       })],
+    });
+    expect(replaceEvidenceForVideo).toHaveBeenNthCalledWith(2, "video-a", {
       speakerTracks: [expect.objectContaining({
         personId: "person-a",
         linkConfidence: expect.any(Number),
@@ -273,21 +277,17 @@ describe("人物分析编排", () => {
     });
 
     expect(result.matchedExistingPersonCount).toBe(0);
-    expect(replaceEvidenceForVideo).toHaveBeenCalledWith("video-a", {
-      appearances: [expect.objectContaining({
-        personId: expect.stringMatching(/^person-auto-/),
-      })],
-      people: [expect.objectContaining({
-        id: expect.stringMatching(/^person-auto-/),
-      })],
-    });
+    const writtenAppearance = replaceEvidenceForVideo.mock.calls[0][1]
+      .appearances[0];
+    expect(writtenAppearance).not.toHaveProperty("personId");
+    expect(result.createdPersonCount).toBe(0);
+    expect(result.deferredTrackCount).toBe(1);
   });
 
   it("只自动整理本次新建人物，存量人物之间不直接写合并", async () => {
     const mergePeopleAutomatically = vi.fn()
       .mockReturnValueOnce(1)
       .mockReturnValue(0);
-    let writtenPeople: Array<{ id: string; status: "auto" }> = [];
     let writtenAppearances: Array<{
       id: string;
       personId?: string;
@@ -301,15 +301,17 @@ describe("人物分析编排", () => {
       embeddingQuality?: number;
       embedding?: number[];
     }> = [];
+    let createdPersonId: string | undefined;
     const repository = {
       replaceEvidenceForVideo: vi.fn((_videoId, batch) => {
-        writtenPeople = batch.people || [];
-        writtenAppearances = batch.appearances || [];
+        if (batch.appearances) writtenAppearances = batch.appearances;
       }),
       listPeople: () => [
         { id: "person-a", status: "auto" as const },
         { id: "person-b", status: "auto" as const },
-        ...writtenPeople,
+        ...(createdPersonId
+          ? [{ id: createdPersonId, status: "auto" as const }]
+          : []),
       ],
       listAppearanceEvidence: () => [
         {
@@ -338,18 +340,101 @@ describe("人物分析编排", () => {
           embeddingQuality: 0.9,
           embedding: [0.995, 0.1],
         },
+        {
+          id: "unassigned-old-a",
+          videoId: "video-unassigned-a",
+          trackId: "track-unassigned-a",
+          startSec: 0,
+          endSec: 1,
+          confidence: 0.9,
+          source: "face_track" as const,
+          embeddingModel: "face-v1",
+          embeddingQuality: 0.9,
+          embedding: [1, 0],
+        },
+        {
+          id: "unassigned-old-b",
+          videoId: "video-unassigned-b",
+          trackId: "track-unassigned-b",
+          startSec: 0,
+          endSec: 1,
+          confidence: 0.9,
+          source: "face_track" as const,
+          embeddingModel: "face-v1",
+          embeddingQuality: 0.9,
+          embedding: [1, 0],
+        },
         ...writtenAppearances,
       ],
+      materializeAutomaticPersonClusters: vi.fn((clusters) => {
+        const [cluster] = clusters;
+        if (!cluster) return { personCount: 0, appearanceCount: 0 };
+        createdPersonId = cluster.person.id;
+        writtenAppearances = writtenAppearances.map((appearance) =>
+          cluster.appearanceIds.includes(appearance.id)
+            ? { ...appearance, personId: cluster.person.id }
+            : appearance);
+        return {
+          personCount: 1,
+          appearanceCount: cluster.appearanceIds.length,
+        };
+      }),
       listDifferentPersonPairs: () => [],
       mergePeopleAutomatically,
     };
     const result = await runPersonAppearanceAnalysis({
       videoId: "video-a",
-      frames: [inputFrame],
+      frames: [
+        inputFrame,
+        {
+          ...inputFrame,
+          frameId: "frame-2",
+          timeSec: 2,
+          evidenceEndSec: 2.2,
+          imagePath: "/frames/2.jpg",
+        },
+        {
+          ...inputFrame,
+          frameId: "frame-3",
+          timeSec: 3,
+          evidenceEndSec: 3.2,
+          imagePath: "/frames/3.jpg",
+        },
+      ],
       provider: provider([{
         frame: inputFrame,
         detections: [{
           detectionId: "face-new",
+          bbox: { x: 0.1, y: 0.2, width: 0.2, height: 0.3 },
+          confidence: 0.95,
+          quality: 0.9,
+          embedding: { modelId: "face-v1", vector: [1, 0] },
+        }],
+      }, {
+        frame: {
+          ...inputFrame,
+          frameId: "frame-2",
+          timeSec: 2,
+          evidenceEndSec: 2.2,
+          imagePath: "/frames/2.jpg",
+        },
+        detections: [{
+          detectionId: "face-new-2",
+          bbox: { x: 0.1, y: 0.2, width: 0.2, height: 0.3 },
+          confidence: 0.95,
+          quality: 0.9,
+          embedding: { modelId: "face-v1", vector: [1, 0] },
+        }],
+      }, {
+        frame: {
+          ...inputFrame,
+          frameId: "frame-3",
+          timeSec: 3,
+          evidenceEndSec: 3.2,
+          imagePath: "/frames/3.jpg",
+        },
+        detections: [{
+          detectionId: "face-new-3",
           bbox: { x: 0.1, y: 0.2, width: 0.2, height: 0.3 },
           confidence: 0.95,
           quality: 0.9,
@@ -373,6 +458,7 @@ describe("人物分析编排", () => {
     });
 
     expect(result.automaticallyMergedPersonCount).toBe(1);
+    expect(result.createdPersonCount).toBe(1);
     expect(mergePeopleAutomatically).toHaveBeenCalledWith([
       expect.objectContaining({
         sourcePersonId: expect.stringMatching(/^person-auto-/),

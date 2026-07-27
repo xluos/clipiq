@@ -174,6 +174,122 @@ describe("人物身份 repository", () => {
     expect(repository.listDifferentPersonPairs()).toEqual([]);
   });
 
+  it("把密度聚类结果原子写成人物，冲突时不留下半个分组", () => {
+    const repository = createIdentityRepository(createDatabase());
+    repository.replaceEvidenceForVideo("video-1", {
+      appearances: [
+        {
+          id: "appearance-1",
+          videoId: "video-1",
+          trackId: "track-1",
+          startSec: 0,
+          endSec: 1,
+          confidence: 0.9,
+          source: "face_track",
+          embeddingModel: "face-v1",
+          embeddingQuality: 0.9,
+          embedding: [1, 0],
+        },
+        {
+          id: "appearance-2",
+          videoId: "video-1",
+          trackId: "track-2",
+          startSec: 2,
+          endSec: 3,
+          confidence: 0.9,
+          source: "face_track",
+          embeddingModel: "face-v1",
+          embeddingQuality: 0.9,
+          embedding: [0.99, 0.01],
+        },
+      ],
+    });
+
+    expect(repository.materializeAutomaticPersonClusters([{
+      person: { id: "person-auto-density", status: "auto" },
+      appearanceIds: ["appearance-1", "appearance-2"],
+      observationCount: 2,
+      minimumSimilarity: 0.91,
+    }])).toEqual({ personCount: 1, appearanceCount: 2 });
+    expect(repository.listAppearanceEvidence("video-1")).toEqual([
+      expect.objectContaining({
+        id: "appearance-1",
+        personId: "person-auto-density",
+        identityConfidence: 0.91,
+      }),
+      expect.objectContaining({
+        id: "appearance-2",
+        personId: "person-auto-density",
+        identityConfidence: 0.91,
+      }),
+    ]);
+
+    repository.replaceEvidenceForVideo("video-2", {
+      appearances: [
+        {
+          id: "appearance-3",
+          videoId: "video-2",
+          trackId: "track-3",
+          startSec: 0,
+          endSec: 1,
+          confidence: 0.9,
+          source: "face_track",
+        },
+        {
+          id: "appearance-4",
+          videoId: "video-2",
+          trackId: "track-4",
+          startSec: 2,
+          endSec: 3,
+          confidence: 0.9,
+          source: "face_track",
+        },
+      ],
+    });
+    repository.splitAppearance("appearance-4", {
+      id: "person-confirmed",
+      status: "confirmed",
+    });
+    expect(() => repository.materializeAutomaticPersonClusters([{
+      person: { id: "person-auto-conflict", status: "auto" },
+      appearanceIds: ["appearance-3", "appearance-4"],
+      observationCount: 2,
+      minimumSimilarity: 0.9,
+    }])).toThrow();
+    expect(repository.listAppearanceEvidence("video-2").find(
+      (appearance) => appearance.id === "appearance-3",
+    )?.personId).toBeUndefined();
+    expect(repository.listPeople().some(
+      (person) => person.id === "person-auto-conflict",
+    )).toBe(false);
+  });
+
+  it("不在人物页显示仅剩审计记录但已无出镜或说话证据的自动人物", () => {
+    const repository = createIdentityRepository(createDatabase());
+    repository.replaceEvidenceForVideo("video-1", {
+      appearances: [{
+        id: "appearance-1",
+        videoId: "video-1",
+        trackId: "track-1",
+        startSec: 0,
+        endSec: 1,
+        confidence: 0.9,
+        source: "face_track",
+      }],
+    });
+    repository.materializeAutomaticPersonClusters([{
+      person: { id: "person-auto-stale", status: "auto" },
+      appearanceIds: ["appearance-1"],
+      observationCount: 1,
+      minimumSimilarity: 1,
+    }]);
+    repository.replaceEvidenceForVideo("video-1", { appearances: [] });
+
+    expect(repository.listPeople().some(
+      (person) => person.id === "person-auto-stale",
+    )).toBe(false);
+  });
+
   it("自动合并迁移全部脸样本但不伪造人工锁，并保留拆分约束", () => {
     const repository = createIdentityRepository(createDatabase());
     repository.upsertPeople([

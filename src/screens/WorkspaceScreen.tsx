@@ -4,10 +4,11 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Textarea } from "@/components/ui/textarea";
-import { FileText, Play, Pause, ArrowLeft, Folder, Search, Star, ExternalLink, Copy, Check, RefreshCw } from "lucide-react";
+import { FileText, ArrowLeft, Folder, Search, Star, ExternalLink, Copy, Check, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { AnalysisNode, AnalysisNodeType, DanmakuEmotionAxis, Video } from "../types";
 import { formatTime } from "@/lib/utils";
+import { ClipIQVideoPlayer } from "../components/ClipIQVideoPlayer";
 
 // 弹幕情绪 → 颜色 / 中文标签 (用于时间轴情绪带 + 节点卡片小标签)
 const EMOTION_COLORS: Record<DanmakuEmotionAxis | "neutral", string> = {
@@ -50,7 +51,6 @@ export function WorkspaceScreen() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   
-  const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
@@ -82,13 +82,8 @@ export function WorkspaceScreen() {
     };
 
     video.addEventListener('timeupdate', onTimeUpdate);
-    video.addEventListener('play', () => setIsPlaying(true));
-    video.addEventListener('pause', () => setIsPlaying(false));
-
     return () => {
       video.removeEventListener('timeupdate', onTimeUpdate);
-      video.removeEventListener('play', () => setIsPlaying(true));
-      video.removeEventListener('pause', () => setIsPlaying(false));
     };
   }, [nodes, activeNodeId]);
 
@@ -176,13 +171,6 @@ export function WorkspaceScreen() {
 
   const handleProgressPointerLeave = () => {
     setHoverProgress(null);
-  };
-
-  const togglePlay = () => {
-    if (videoRef.current) {
-      if (isPlaying) videoRef.current.pause();
-      else videoRef.current.play();
-    }
   };
 
   const updateNode = (nodeId: string, patch: Partial<AnalysisNode>) => {
@@ -319,12 +307,12 @@ export function WorkspaceScreen() {
         <div className={`flex flex-col relative shrink-0 ${leftWidthClass} min-h-0 bg-slate-100/50 dark:bg-black/20`}>
           <div className="flex-1 relative flex items-center justify-center p-4 min-h-0">
             <div className="relative w-full h-full max-w-full max-h-full flex items-center justify-center rounded-xl overflow-hidden bg-black shadow-xl border border-slate-200/50 dark:border-slate-800/50">
-              <video 
+              <ClipIQVideoPlayer
                 ref={videoRef}
                 src={project.localVideoPath}
                 poster={project.thumbnailUrl}
-                className={`w-full h-full object-contain`}
-                onClick={togglePlay}
+                title={project.title}
+                controllerClassName="h-full w-full"
               />
             </div>
           </div>
@@ -449,11 +437,6 @@ export function WorkspaceScreen() {
                 })}
               </div>
             )}
-            <div className="flex items-center justify-center mt-1">
-              <Button variant="ghost" size="icon" className="w-8 h-8 rounded-full text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors" onClick={togglePlay}>
-                {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
-              </Button>
-            </div>
           </div>
         </div>
 

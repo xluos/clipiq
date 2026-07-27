@@ -1,7 +1,8 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { PhotoProvider, PhotoView } from "react-photo-view";
 import "react-photo-view/dist/react-photo-view.css";
 import { X, Play } from "lucide-react";
+import { ClipIQVideoPlayer } from "./ClipIQVideoPlayer";
 
 // ── 图片查看器 ──
 // 单张: <ImageView src={url}><img .../></ImageView>
@@ -23,14 +24,6 @@ export function VideoPlayerModal({ src, poster, open, onClose }: {
   open: boolean;
   onClose: () => void;
 }) {
-  const videoRef = useRef<HTMLVideoElement>(null);
-
-  useEffect(() => {
-    if (open && videoRef.current) {
-      videoRef.current.play().catch(() => {});
-    }
-  }, [open]);
-
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
@@ -43,8 +36,7 @@ export function VideoPlayerModal({ src, poster, open, onClose }: {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70" onClick={onClose}>
       <div
-        className="relative rounded-xl overflow-hidden bg-black shadow-2xl"
-        style={{ maxWidth: "80vw", maxHeight: "80vh" }}
+        className="relative aspect-video w-[80vw] max-w-6xl rounded-xl overflow-hidden bg-black shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <button
@@ -53,14 +45,12 @@ export function VideoPlayerModal({ src, poster, open, onClose }: {
         >
           <X className="w-4 h-4" strokeWidth={2} />
         </button>
-        <video
-          ref={videoRef}
+        <ClipIQVideoPlayer
           src={src}
           poster={poster}
-          controls
           autoPlay
           preload="auto"
-          className="max-w-[80vw] max-h-[80vh]"
+          controllerClassName="h-full w-full"
         />
       </div>
     </div>

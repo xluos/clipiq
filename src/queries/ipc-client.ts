@@ -107,6 +107,9 @@ export const ipc = {
   mergePeople: (sourcePersonId: string, targetPersonId: string) =>
     api()?.mergePeople(sourcePersonId, targetPersonId)
       ?? Promise.reject(new Error("当前环境不能合并人物")),
+  optimizePeople: (apply = false) =>
+    api()?.optimizePeople(apply)
+      ?? Promise.reject(new Error("当前环境不能整理人物")),
   splitPersonAppearance: (appearanceId: string, person: Person) =>
     api()?.splitPersonAppearance(appearanceId, person)
       ?? Promise.reject(new Error("当前环境不能拆分人物")),

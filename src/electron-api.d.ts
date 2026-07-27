@@ -496,6 +496,7 @@ declare global {
         directoryPath: string,
       ) => Promise<SelectedVideoDirectory>;
       inspectVideoPath: (filePath: string) => Promise<InspectedVideo>;
+      ensureVideoThumbnail: (videoId: string) => Promise<string | null>;
       getPathForFile: (file: File) => string;
       downloadVideo: (url: string) => Promise<DownloadedVideo>;
       downloadVideoAsync: (url: string) => Promise<{
@@ -571,6 +572,9 @@ declare global {
         sourcePersonId: string,
         targetPersonId: string,
       ) => Promise<{ ok: true }>;
+      optimizePeople: (
+        apply?: boolean,
+      ) => Promise<import("../electron/identity/person-library-optimizer").PersonLibraryOptimizationReport>;
       splitPersonAppearance: (
         appearanceId: string,
         person: Person,

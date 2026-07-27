@@ -22,6 +22,11 @@ import {
   planAutomaticPersonMerges,
   SFACE_AUTO_CLUSTER_POLICY,
 } from "./person-auto-clustering";
+import {
+  planUnassignedPersonClusters,
+  SFACE_DENSITY_CLUSTER_POLICY,
+  type AutomaticPersonCluster,
+} from "./person-density-clustering";
 import type { PersonMatchPolicy } from "./person-clusterer";
 import {
   linkSpeakerTracksToPeople,
@@ -34,6 +39,10 @@ export type PersonAnalysisRepository = {
   listPeople?(): import("../../src/types").Person[];
   listDifferentPersonPairs?(): Array<{ leftPersonId: string; rightPersonId: string }>;
   listSpeakerTracks?(videoId?: string): SpeakerTrack[];
+  materializeAutomaticPersonClusters?(clusters: AutomaticPersonCluster[]): {
+    personCount: number;
+    appearanceCount: number;
+  };
   mergePeopleAutomatically?(merges: Array<{
     sourcePersonId: string;
     targetPersonId: string;
@@ -52,6 +61,8 @@ export type PersonAnalysisResult = {
   embeddingTrackCount: number;
   assignedTrackCount: number;
   matchedExistingPersonCount: number;
+  createdPersonCount: number;
+  deferredTrackCount: number;
   automaticallyMergedPersonCount: number;
   linkedSpeakerTrackCount: number;
   speakerLinkDecisions: SpeakerPersonLinkDecision[];
@@ -120,6 +131,8 @@ export async function runPersonAppearanceAnalysis(
       embeddingTrackCount: 0,
       assignedTrackCount: 0,
       matchedExistingPersonCount: 0,
+      createdPersonCount: 0,
+      deferredTrackCount: 0,
       automaticallyMergedPersonCount: 0,
       linkedSpeakerTrackCount: 0,
       speakerLinkDecisions: [],
@@ -164,22 +177,57 @@ export async function runPersonAppearanceAnalysis(
       ? { policy: { ...SFACE_AUTO_IDENTITY_POLICY, ...identityPolicy } }
       : {}),
   });
-  const linkedSpeakers = linkSpeakerTracksToPeople({
-    speakerTracks: repository.listSpeakerTracks?.(videoId) || [],
-    appearances: [
-      ...(repository.listAppearanceEvidence?.(videoId) || [])
-        .filter((appearance) => appearance.manualLocked),
-      ...identity.appearances,
-    ],
-  });
   const batch: IdentityEvidenceBatch = {
     appearances: identity.appearances,
     ...(identity.people.length ? { people: identity.people } : {}),
-    ...(linkedSpeakers.speakerTracks.length
-      ? { speakerTracks: linkedSpeakers.speakerTracks }
-      : {}),
   };
   repository.replaceEvidenceForVideo(videoId, batch);
+  let createdPersonCount = 0;
+  const createdPersonIds: string[] = [];
+  if (
+    repository.materializeAutomaticPersonClusters
+    && repository.listAppearanceEvidence
+    && repository.listPeople
+  ) {
+    const densityPolicy = {
+      ...SFACE_DENSITY_CLUSTER_POLICY,
+      ...(identityPolicy?.minimumQuality == null
+        ? {}
+        : { minimumQuality: identityPolicy.minimumQuality }),
+      ...(identityPolicy?.autoMergeThreshold == null
+        ? {}
+        : {
+          neighborThreshold: identityPolicy.autoMergeThreshold,
+          minimumClusterSimilarity: Math.min(
+            identityPolicy.autoMergeThreshold,
+            SFACE_DENSITY_CLUSTER_POLICY.minimumClusterSimilarity,
+          ),
+        }),
+    };
+    const clusters = planUnassignedPersonClusters({
+      appearances: repository.listAppearanceEvidence(),
+      people: repository.listPeople(),
+      policy: densityPolicy,
+    });
+    const materialized = repository.materializeAutomaticPersonClusters(clusters);
+    createdPersonCount = materialized.personCount;
+    createdPersonIds.push(...clusters.map((cluster) => cluster.person.id));
+  }
+  const persistedCurrentAppearances = (
+    repository.listAppearanceEvidence?.(videoId) || []
+  ).filter((appearance) => appearance.videoId === videoId);
+  const currentAppearances = persistedCurrentAppearances.length > 0
+    ? persistedCurrentAppearances
+    : identity.appearances;
+  const linkedSpeakers = linkSpeakerTracksToPeople({
+    speakerTracks: repository.listSpeakerTracks?.(videoId) || [],
+    appearances: currentAppearances,
+  });
+  if (linkedSpeakers.speakerTracks.length > 0) {
+    repository.replaceEvidenceForVideo(videoId, {
+      speakerTracks: linkedSpeakers.speakerTracks,
+    });
+  }
   let automaticallyMergedPersonCount = 0;
   const clusterPolicy = {
     ...SFACE_AUTO_CLUSTER_POLICY,
@@ -197,7 +245,10 @@ export async function runPersonAppearanceAnalysis(
         appearances: repository.listAppearanceEvidence(),
         differentPersonPairs: repository.listDifferentPersonPairs(),
         policy: clusterPolicy,
-        mergeableSourcePersonIds: identity.people.map((person) => person.id),
+        mergeableSourcePersonIds: [
+          ...identity.people.map((person) => person.id),
+          ...createdPersonIds,
+        ],
       });
       if (merges.length === 0) break;
       const merged = repository.mergePeopleAutomatically(merges);
@@ -212,9 +263,17 @@ export async function runPersonAppearanceAnalysis(
     trackCount: tracks.length,
     appearanceCount: identity.appearances.length,
     embeddingTrackCount: tracks.filter((track) => track.prototypeEmbedding).length,
-    assignedTrackCount: identity.decisions.filter((decision) => decision.personId).length,
+    assignedTrackCount: new Set(
+      currentAppearances
+        .filter((appearance) => appearance.personId)
+        .map((appearance) => appearance.trackId),
+    ).size,
     matchedExistingPersonCount: identity.decisions.filter(
       (decision) => decision.reason === "matched",
+    ).length,
+    createdPersonCount,
+    deferredTrackCount: identity.decisions.filter(
+      (decision) => decision.reason === "deferred",
     ).length,
     automaticallyMergedPersonCount,
     linkedSpeakerTrackCount: linkedSpeakers.linkedTrackCount,

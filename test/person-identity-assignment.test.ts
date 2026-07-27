@@ -36,7 +36,7 @@ describe("跨素材人物身份分配", () => {
     });
   });
 
-  it("同一人物跨视频复用 personId，不同人物创建独立实体", () => {
+  it("同一人物跨视频复用 personId，不同人物进入未归属候选池", () => {
     const existing = appearance(
       "appearance-a",
       "video-a",
@@ -60,21 +60,15 @@ describe("跨素材人物身份分配", () => {
       personId: "person-a",
       identityConfidence: expect.any(Number),
     });
-    expect(result.appearances[1].personId).toMatch(/^person-auto-/);
-    expect(result.appearances[1].personId).not.toBe("person-a");
-    expect(result.people).toEqual([
-      expect.objectContaining({
-        id: result.appearances[1].personId,
-        status: "auto",
-      }),
-    ]);
+    expect(result.appearances[1].personId).toBeUndefined();
+    expect(result.people).toEqual([]);
     expect(result.decisions).toEqual([
       expect.objectContaining({ trackId: "same-track", reason: "matched" }),
-      expect.objectContaining({ trackId: "different-track", reason: "created" }),
+      expect.objectContaining({ trackId: "different-track", reason: "deferred" }),
     ]);
   });
 
-  it("同一视频中断开的同人轨迹复用本批次新建人物", () => {
+  it("同一视频中断开的未知同人轨迹等待密度聚类", () => {
     const result = assignPersonIdentities({
       videoId: "video-a",
       appearances: [
@@ -86,11 +80,11 @@ describe("跨素材人物身份分配", () => {
       differentPersonPairs: [],
     });
 
-    expect(result.appearances[0].personId).toBe(result.appearances[1].personId);
-    expect(result.people).toHaveLength(1);
+    expect(result.appearances.every((item) => !item.personId)).toBe(true);
+    expect(result.people).toHaveLength(0);
     expect(result.decisions.map((decision) => decision.reason)).toEqual([
-      "created",
-      "matched",
+      "deferred",
+      "deferred",
     ]);
   });
 
@@ -165,7 +159,7 @@ describe("跨素材人物身份分配", () => {
     expect(result.appearances[1]).not.toHaveProperty("personId");
     expect(result.appearances[2].personId).toBe("person-b");
     expect(result.decisions.map((decision) => decision.reason)).toEqual([
-      "created",
+      "deferred",
       "low_quality",
       "matched",
     ]);

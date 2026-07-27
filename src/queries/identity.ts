@@ -44,6 +44,12 @@ export function useMergePeople() {
   );
 }
 
+export function useOptimizePeople() {
+  return useIdentityMutation(
+    ({ apply }: { apply: boolean }) => ipc.optimizePeople(apply),
+  );
+}
+
 export function useSplitPersonAppearance() {
   return useIdentityMutation(
     ({ appearanceId, person }: { appearanceId: string; person: Person }) =>
