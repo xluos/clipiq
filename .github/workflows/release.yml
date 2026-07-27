@@ -29,8 +29,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Clone ai-model-daemon
-        run: git clone --depth 1 https://github.com/xluos/ai-model-daemon.git daemon-src
+      - name: Checkout pinned ai-model-daemon
+        uses: actions/checkout@v4
+        with:
+          repository: xluos/ai-model-daemon
+          ref: 84f8df15dba1fec808b33eb82fe7ece2221e064f
+          path: daemon-src
 
       - name: Setup Node
         uses: actions/setup-node@v4
