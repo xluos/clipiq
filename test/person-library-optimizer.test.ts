@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   optimizePersonLibrary,
+  planWeakAutomaticPersonDemotions,
   type PersonLibraryOptimizationRepository,
 } from "../electron/identity/person-library-optimizer";
 import type { PersonAppearanceEvidence } from "../electron/repositories/identity-repository";
@@ -26,19 +27,31 @@ function appearance(
   };
 }
 
-function fixture() {
-  let people: Person[] = [{ id: "person-known", status: "confirmed" }];
+function fixture(includeWeakLegacyPerson = false) {
+  let people: Person[] = [
+    { id: "person-known", status: "confirmed" },
+    ...(includeWeakLegacyPerson
+      ? [{ id: "person-legacy-weak", status: "auto" as const }]
+      : []),
+  ];
   let appearances = [
     appearance("known", "video-known", "person-known"),
     appearance("a", "video-a"),
     appearance("b", "video-b"),
     appearance("c", "video-c"),
+    ...(includeWeakLegacyPerson
+      ? [{
+        ...appearance("legacy", "video-legacy", "person-legacy-weak"),
+        embedding: [0, 1],
+      }]
+      : []),
   ];
   const repository: PersonLibraryOptimizationRepository = {
     listPeople: () => people.map((person) => ({ ...person })),
     listAppearanceEvidence: () =>
       appearances.map((item) => ({ ...item, embedding: [...(item.embedding || [])] })),
     listDifferentPersonPairs: () => [],
+    listSpeakerTracks: () => [],
     materializeAutomaticPersonClusters: (clusters) => {
       for (const cluster of clusters) {
         if (!people.some((person) => person.id === cluster.person.id)) {
@@ -71,6 +84,19 @@ function fixture() {
       }
       return merges.length;
     },
+    demoteWeakAutomaticPeople: (candidates) => {
+      const candidateIds = new Set(candidates.map((candidate) => candidate.personId));
+      appearances = appearances.map((item) =>
+        item.personId && candidateIds.has(item.personId)
+          ? { ...item, personId: undefined, identityConfidence: undefined }
+          : item);
+      return {
+        personCount: candidates.length,
+        appearanceCount: candidates.flatMap(
+          (candidate) => candidate.appearanceIds,
+        ).length,
+      };
+    },
   };
   return { repository, people: () => people, appearances: () => appearances };
 }
@@ -84,9 +110,11 @@ describe("人物库整理", () => {
       unassignedAppearanceCountBefore: 3,
       plannedClusterCount: 1,
       clusteredAppearanceCount: 3,
+      plannedDemotionCount: 0,
       plannedMergeCount: 1,
       estimatedActivePersonCountAfter: 1,
       appliedClusterCount: 0,
+      appliedDemotionCount: 0,
       appliedMergeCount: 0,
     });
     expect(state.people()).toHaveLength(1);
@@ -98,5 +126,62 @@ describe("人物库整理", () => {
     expect(state.appearances().every(
       (item) => item.personId === "person-known",
     )).toBe(true);
+  });
+
+  it("把没有保护证据的历史单轨自动人物降回候选池", () => {
+    const state = fixture(true);
+    const preview = optimizePersonLibrary(state.repository);
+    expect(preview).toMatchObject({
+      activePersonCountBefore: 2,
+      plannedDemotionCount: 1,
+      demotedAppearanceCount: 1,
+      estimatedActivePersonCountAfter: 1,
+    });
+    expect(state.appearances().find(
+      (item) => item.id === "legacy",
+    )?.personId).toBe("person-legacy-weak");
+
+    const applied = optimizePersonLibrary(state.repository, true);
+    expect(applied.appliedDemotionCount).toBe(1);
+    expect(state.appearances().find(
+      (item) => item.id === "legacy",
+    )?.personId).toBeUndefined();
+  });
+
+  it("人工锁、说话人关联和拆分约束都会保护弱人物", () => {
+    const weak = { id: "person-weak", status: "auto" as const };
+    const weakAppearance = {
+      ...appearance("weak", "video-weak", weak.id),
+      manualLocked: true,
+    };
+    expect(planWeakAutomaticPersonDemotions({
+      people: [weak],
+      appearances: [weakAppearance],
+      speakerTracks: [],
+      differentPersonPairs: [],
+    })).toEqual([]);
+    expect(planWeakAutomaticPersonDemotions({
+      people: [weak],
+      appearances: [{ ...weakAppearance, manualLocked: false }],
+      speakerTracks: [{
+        id: "speaker-1",
+        videoId: "video-weak",
+        speakerId: "speaker",
+        personId: weak.id,
+        startSec: 0,
+        endSec: 1,
+        confidence: 1,
+      }],
+      differentPersonPairs: [],
+    })).toEqual([]);
+    expect(planWeakAutomaticPersonDemotions({
+      people: [weak],
+      appearances: [{ ...weakAppearance, manualLocked: false }],
+      speakerTracks: [],
+      differentPersonPairs: [{
+        leftPersonId: weak.id,
+        rightPersonId: "person-other",
+      }],
+    })).toEqual([]);
   });
 });

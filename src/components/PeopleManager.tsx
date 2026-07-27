@@ -161,14 +161,19 @@ export function PeopleManager({ videos }: PeopleManagerProps) {
   const optimizeLibrary = async () => {
     await run(async () => {
       const preview = await optimize.mutateAsync({ apply: false });
-      if (preview.plannedClusterCount === 0 && preview.plannedMergeCount === 0) {
+      if (
+        preview.plannedClusterCount === 0
+        && preview.plannedMergeCount === 0
+        && preview.plannedDemotionCount === 0
+      ) {
         return;
       }
       const accepted = await confirm({
         title: "整理人物",
         description:
           `将新建 ${preview.plannedClusterCount} 个人物分组，`
-          + `合并 ${preview.plannedMergeCount} 个重复人物。`,
+          + `合并 ${preview.plannedMergeCount} 个重复人物，`
+          + `隐藏 ${preview.plannedDemotionCount} 个弱自动人物。`,
         confirmLabel: "开始整理",
       });
       if (!accepted) return;

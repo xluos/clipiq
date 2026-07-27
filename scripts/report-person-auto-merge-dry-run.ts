@@ -6,7 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { optimizePersonLibrary } from "../electron/identity/person-library-optimizer";
 import type { PersonAppearanceEvidence } from "../electron/repositories/identity-repository";
-import type { Person } from "../src/types";
+import type { Person, SpeakerTrack } from "../src/types";
 
 type Row = Record<string, any>;
 
@@ -97,15 +97,36 @@ function main(): void {
         rightPersonId: String(row.right_person_id),
       };
     });
+    const speakerTracks = database.prepare(`
+      SELECT *
+      FROM speaker_tracks
+      ORDER BY video_id, start_sec, end_sec, id
+    `).all().map((raw) => {
+      const row = raw as Row;
+      return {
+        id: String(row.id),
+        videoId: String(row.video_id),
+        speakerId: String(row.speaker_id),
+        personId: row.person_id || undefined,
+        startSec: Number(row.start_sec),
+        endSec: Number(row.end_sec),
+        confidence: Number(row.confidence),
+        manualLocked: Boolean(row.manual_locked),
+      } satisfies SpeakerTrack;
+    });
     const report = optimizePersonLibrary({
       listPeople: () => people,
       listAppearanceEvidence: () => appearances,
       listDifferentPersonPairs: () => differentPersonPairs,
+      listSpeakerTracks: () => speakerTracks,
       materializeAutomaticPersonClusters: () => {
         throw new Error("dry-run 不允许写入人物分组");
       },
       mergePeopleAutomatically: () => {
         throw new Error("dry-run 不允许合并人物");
+      },
+      demoteWeakAutomaticPeople: () => {
+        throw new Error("dry-run 不允许降级人物");
       },
     });
     if (args.includes("--json")) {
@@ -117,6 +138,7 @@ function main(): void {
       + `${report.estimatedActivePersonCountAfter}；`
       + `新建 ${report.plannedClusterCount} 组，`
       + `合并 ${report.plannedMergeCount} 组，`
+      + `隐藏 ${report.plannedDemotionCount} 个弱自动人物，`
       + `收纳 ${report.clusteredAppearanceCount} 段未归属出镜`,
     );
     for (const merge of report.mergeReport.merges) {

@@ -597,6 +597,110 @@ export function createIdentityRepository(db: DatabaseSync) {
       return { personCount, appearanceCount };
     },
 
+    demoteWeakAutomaticPeople(
+      candidates: Array<{
+        personId: string;
+        appearanceIds: string[];
+        observationCount: number;
+      }>,
+    ): { personCount: number; appearanceCount: number } {
+      if (candidates.length === 0) {
+        return { personCount: 0, appearanceCount: 0 };
+      }
+      if (new Set(candidates.map((candidate) => candidate.personId)).size
+        !== candidates.length) {
+        throw new Error("弱自动人物候选重复");
+      }
+      const now = Date.now();
+      let personCount = 0;
+      let appearanceCount = 0;
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const candidate of candidates) {
+          const person = db.prepare(`
+            SELECT id, status, display_name
+            FROM people
+            WHERE id = ?
+          `).get(candidate.personId) as Row | undefined;
+          if (
+            !person
+            || person.status !== "auto"
+            || person.display_name
+            || candidate.appearanceIds.length === 0
+            || new Set(candidate.appearanceIds).size
+              !== candidate.appearanceIds.length
+          ) {
+            throw new Error(`弱自动人物候选已变化: ${candidate.personId}`);
+          }
+          const protectedEvidence = db.prepare(`
+            SELECT
+              EXISTS (
+                SELECT 1 FROM speaker_tracks
+                WHERE person_id = ?
+              ) AS has_speaker,
+              EXISTS (
+                SELECT 1 FROM person_identity_constraints
+                WHERE left_person_id = ? OR right_person_id = ?
+              ) AS has_constraint,
+              EXISTS (
+                SELECT 1 FROM person_appearances
+                WHERE person_id = ? AND manual_locked = 1
+              ) AS has_manual_appearance
+          `).get(
+            candidate.personId,
+            candidate.personId,
+            candidate.personId,
+            candidate.personId,
+          ) as Row;
+          if (
+            protectedEvidence.has_speaker
+            || protectedEvidence.has_constraint
+            || protectedEvidence.has_manual_appearance
+          ) {
+            throw new Error(`弱自动人物存在受保护证据: ${candidate.personId}`);
+          }
+          const rows = candidate.appearanceIds.map((appearanceId) =>
+            db.prepare(`
+              SELECT id, person_id, manual_locked
+              FROM person_appearances
+              WHERE id = ?
+            `).get(appearanceId) as Row | undefined);
+          if (
+            rows.some((row) =>
+              !row
+              || row.person_id !== candidate.personId
+              || Boolean(row.manual_locked))
+          ) {
+            throw new Error(`弱自动人物出镜归属已变化: ${candidate.personId}`);
+          }
+          for (const appearanceId of candidate.appearanceIds) {
+            const result = db.prepare(`
+              UPDATE person_appearances
+              SET person_id = NULL, identity_confidence = NULL, updated_at = ?
+              WHERE id = ? AND person_id = ? AND manual_locked = 0
+            `).run(now, appearanceId, candidate.personId);
+            if (Number(result.changes) !== 1) {
+              throw new Error(`弱自动人物降级写入冲突: ${appearanceId}`);
+            }
+            appearanceCount += 1;
+          }
+          recordEvent("auto_candidate_demote", {
+            personId: candidate.personId,
+            payload: {
+              appearanceCount: candidate.appearanceIds.length,
+              observationCount: candidate.observationCount,
+            },
+          });
+          personCount += 1;
+        }
+        db.exec("COMMIT");
+      } catch (error) {
+        try { db.exec("ROLLBACK"); } catch { /* 保留原始错误。 */ }
+        throw error;
+      }
+      return { personCount, appearanceCount };
+    },
+
     renamePerson(personId: string, displayName?: string): Person {
       requireActivePerson(personId);
       const name = String(displayName || "").trim() || null;

@@ -290,6 +290,64 @@ describe("人物身份 repository", () => {
     )).toBe(false);
   });
 
+  it("原子地把无保护证据的历史弱自动人物降回未归属候选", () => {
+    const repository = createIdentityRepository(createDatabase());
+    repository.upsertPeople([
+      { id: "person-auto-weak", status: "auto" },
+      { id: "person-auto-protected", status: "auto" },
+    ]);
+    repository.replaceEvidenceForVideo("video-1", {
+      appearances: [
+        {
+          id: "appearance-weak",
+          personId: "person-auto-weak",
+          videoId: "video-1",
+          trackId: "track-weak",
+          startSec: 0,
+          endSec: 1,
+          confidence: 0.9,
+          source: "face_track",
+        },
+        {
+          id: "appearance-protected",
+          personId: "person-auto-protected",
+          videoId: "video-1",
+          trackId: "track-protected",
+          startSec: 2,
+          endSec: 3,
+          confidence: 0.9,
+          source: "face_track",
+        },
+      ],
+      speakerTracks: [{
+        id: "speaker-protected",
+        videoId: "video-1",
+        speakerId: "speaker-1",
+        personId: "person-auto-protected",
+        startSec: 2,
+        endSec: 3,
+        confidence: 0.8,
+      }],
+    });
+
+    expect(repository.demoteWeakAutomaticPeople([{
+      personId: "person-auto-weak",
+      appearanceIds: ["appearance-weak"],
+      observationCount: 1,
+    }])).toEqual({ personCount: 1, appearanceCount: 1 });
+    expect(repository.listAppearanceEvidence("video-1").find(
+      (appearance) => appearance.id === "appearance-weak",
+    )?.personId).toBeUndefined();
+    expect(() => repository.demoteWeakAutomaticPeople([{
+      personId: "person-auto-protected",
+      appearanceIds: ["appearance-protected"],
+      observationCount: 1,
+    }])).toThrow("受保护证据");
+    expect(repository.listAppearanceEvidence("video-1").find(
+      (appearance) => appearance.id === "appearance-protected",
+    )?.personId).toBe("person-auto-protected");
+  });
+
   it("自动合并迁移全部脸样本但不伪造人工锁，并保留拆分约束", () => {
     const repository = createIdentityRepository(createDatabase());
     repository.upsertPeople([
