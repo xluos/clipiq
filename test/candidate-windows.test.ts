@@ -156,4 +156,45 @@ describe("确定性子镜头候选窗口", () => {
       boundaryReason: "continuity",
     });
   });
+
+  it("不把对白结束时才开始的下一事件误判为视觉延续", () => {
+    const windows = buildCandidateWindows(
+      "shot-adjacent-event",
+      0,
+      12_000_000,
+      [
+        segment(0, 5_000_000),
+        segment(5_000_000, 9_000_000),
+        segment(9_000_000, 12_000_000),
+      ],
+      {
+        maximumDurationUs: 6_000_000,
+        minimumDurationUs: 800_000,
+        subtitleSegments: [{
+          startUs: 4_000_000,
+          endUs: 5_000_000,
+          text: "上一事件结束",
+        }],
+        eventSegments: [{
+          startUs: 0,
+          endUs: 5_000_000,
+          summary: "整理装备",
+          granularity: "segment",
+          source: "analysis_node",
+        }, {
+          startUs: 5_000_000,
+          endUs: 9_000_000,
+          summary: "到达营地",
+          granularity: "segment",
+          source: "analysis_node",
+        }],
+      },
+    );
+
+    expect(windows[0]).toMatchObject({
+      startUs: 0,
+      endUs: 5_000_000,
+      boundaryReason: "evidence",
+    });
+  });
 });

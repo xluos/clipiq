@@ -588,6 +588,8 @@ export function validateEditPlan(
   }
 
   const seenTrackIds = new Set<string>();
+  const seenTrackKinds = new Set<string>();
+  const supportedTrackKinds = new Set(["video", "audio", "caption", "overlay"]);
   const seenItemIds = new Set<string>();
   const videoClips: VideoClip[] = [];
   const audioClips: AudioClip[] = [];
@@ -601,6 +603,26 @@ export function validateEditPlan(
       add(target, "error", "DUPLICATE_TRACK_ID", "轨道 ID 为空或重复。", `${trackPath}.id`);
     }
     seenTrackIds.add(track.id);
+    const trackKind = String((track as { kind?: unknown }).kind || "");
+    if (!supportedTrackKinds.has(trackKind)) {
+      add(
+        target,
+        "error",
+        "UNSUPPORTED_TRACK_KIND",
+        "轨道类型不受支持。",
+        `${trackPath}.kind`,
+      );
+    } else if (seenTrackKinds.has(trackKind)) {
+      add(
+        target,
+        "error",
+        "DUPLICATE_TRACK_KIND",
+        "每种轨道类型最多只能出现一次。",
+        `${trackPath}.kind`,
+        { kind: trackKind },
+      );
+    }
+    seenTrackKinds.add(trackKind);
 
     let previousEndUs = 0;
     let previousVideoClip: VideoClip | undefined;
@@ -1068,12 +1090,33 @@ export function validateEditPlan(
     }
   }
   const transitionIds = new Set<string>();
+  const transitionBoundaries = new Set<string>();
   for (const [index, transition] of (plan.transitions || []).entries()) {
     const path = `transitions[${index}]`;
     if (!transition.id || transitionIds.has(transition.id)) {
       add(target, "error", "DUPLICATE_TRANSITION_ID", "转场 ID 为空或重复。", `${path}.id`);
     }
     transitionIds.add(transition.id);
+    const boundaryKey = `${transition.fromClipId}\0${transition.toClipId}`;
+    if (transitionBoundaries.has(boundaryKey)) {
+      add(
+        target,
+        "error",
+        "DUPLICATE_TRANSITION_BOUNDARY",
+        "同一相邻镜头边界只能定义一个转场。",
+        path,
+      );
+    }
+    transitionBoundaries.add(boundaryKey);
+    if (!["cut", "dissolve", "fade", "slide"].includes(transition.type)) {
+      add(
+        target,
+        "error",
+        "UNSUPPORTED_TRANSITION_TYPE",
+        "转场类型不受支持。",
+        `${path}.type`,
+      );
+    }
     const fromIndex = clipIndex.get(transition.fromClipId);
     const toIndex = clipIndex.get(transition.toClipId);
     if (fromIndex == null || toIndex == null) {

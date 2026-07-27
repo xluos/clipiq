@@ -1187,11 +1187,81 @@ export type UsefulCandidateAssessment = {
   reasonCodes: string[];
 };
 
+export type EditorialModelExecutionStage =
+  | "curator"
+  | "planner"
+  | "critic";
+
+/**
+ * Configuration asserted by the operator before an editorial model call.
+ *
+ * `revision` is operator-declared metadata. It is not cryptographic proof of
+ * the weights or server revision that executed the request.
+ */
+export type EditorialOperatorDeclaredModelIdentity = {
+  provider: string;
+  model: string;
+  revision: string;
+};
+
+/**
+ * The model string copied from `response.model`, when the server supplies it.
+ *
+ * This is an unsigned server report, not a cryptographic attestation.
+ */
+export type EditorialServerReportedModel =
+  | {
+    status: "available";
+    source: "response.model";
+    model: string;
+  }
+  | {
+    status: "unavailable";
+    source: "response.model";
+    reason: "response_model_missing";
+  };
+
+export type EditorialModelExecutionTraceV1 = {
+  schemaVersion: "clipiq.editorial-model-execution-trace/v1";
+  stage: EditorialModelExecutionStage;
+  seed: number;
+  operatorDeclaredIdentity: EditorialOperatorDeclaredModelIdentity;
+  serverReportedModel: EditorialServerReportedModel;
+  upstreamBindings: Record<string, string>;
+  promptDigestSha256: string;
+  inputDigestSha256: string;
+  outputDigestSha256: string;
+  /**
+   * Canonical, independent JSON snapshot of the parsed model response.
+   * This snapshot intentionally excludes the trace itself.
+   */
+  parsedOutput: unknown;
+  /**
+   * Domain-separated digest over every trace field except this digest itself.
+   */
+  executionDigestSha256: string;
+};
+
 export type UsefulContentInventory = {
   version: 1;
   digest: string;
   goal: string;
   assessedAt: number;
+  /**
+   * Formal editorial runs bind the curator output to a candidate/shot/analysis
+   * bundle frozen before Planner execution. Legacy interactive runs may omit
+   * this until they are regenerated.
+   */
+  evidenceBundleDigest?: string;
+  /**
+   * Current media byte identities keyed by video/material id. A path or mtime
+   * alone cannot prove that the rendered source bytes stayed unchanged.
+   */
+  mediaContentBindings?: Record<string, string>;
+  /**
+   * Present on formal Curator runs. Optional only for legacy artifacts.
+   */
+  curatorExecution?: EditorialModelExecutionTraceV1;
   assessments: UsefulCandidateAssessment[];
 };
 
@@ -1327,19 +1397,29 @@ export type EditScriptArtifact = {
   planId: string;
   sha256: string;
   goal: string;
+  evidenceBundleDigest?: string;
+  mediaContentBindings?: Record<string, string>;
   targetDurationUs: number;
   actualDurationUs: number;
   canvas: EditPlan["canvas"];
+  color?: {
+    lut: Omit<ColorLutConfig, "sourcePath">;
+  };
   storyOutline?: EditPlanStoryOutline;
   clips: Array<{
     index: number;
     clipId: string;
     candidateId?: string;
+    shotId: string;
     videoId: string;
     sourceInUs: number;
     sourceOutUs: number;
     timelineInUs: number;
     durationUs: number;
+    speed: number;
+    volume: number;
+    crop?: CropSpec;
+    transform?: TransformSpec;
     selectionReason: string;
     event: string;
     dialogue: string;
@@ -1352,6 +1432,15 @@ export type EditScriptArtifact = {
     timelineInUs: number;
     text: string;
   }>;
+  audio: Array<
+    Omit<AudioClip, "sourcePath">
+    & { sourceBindingDigest?: string }
+  >;
+  captionCues: CaptionCue[];
+  overlays: Array<
+    Omit<OverlayItem, "assetPath">
+    & { assetBindingDigest?: string }
+  >;
   transitions: EditTransition[];
   materialAudit?: MaterialAudit;
   usefulCandidates: Array<{
@@ -1363,6 +1452,19 @@ export type EditScriptArtifact = {
     retained: boolean;
   }>;
   deterministicMetrics: UsefulRetentionMetrics;
+};
+
+export type EditScriptCriticPromptIdentity = {
+  version: string;
+  digest: string;
+};
+
+export type EditScriptCriticExecutionIdentity = {
+  provider: string;
+  model: string;
+  revision: string;
+  prompt: EditScriptCriticPromptIdentity;
+  digest: string;
 };
 
 export type EditScriptReviewReport = {
@@ -1403,11 +1505,11 @@ export type EditScriptReviewReport = {
     videoId?: string;
   }>;
   deterministicMetrics: UsefulRetentionMetrics;
-  generatedBy: {
-    provider: string;
-    model: string;
-    promptVersion: string;
-  };
+  generatedBy: EditScriptCriticExecutionIdentity;
+  /**
+   * Present on formal Critic runs. Optional only for legacy artifacts.
+   */
+  criticExecution?: EditorialModelExecutionTraceV1;
   createdAt: number;
 };
 
@@ -1467,12 +1569,20 @@ export type EditPlan = {
     generatedAt: number;
     plannerProvider?: string;
     plannerModel?: string;
+    plannerRevision?: string;
+    plannerSeed?: number;
     plannerInputDigest?: string;
     plannerOutput?: unknown;
+    /**
+     * Present on formal Planner runs. Optional only for legacy artifacts.
+     */
+    plannerExecution?: EditorialModelExecutionTraceV1;
     storyOutline?: EditPlanStoryOutline;
     usefulContent?: {
       inventoryDigest: string;
       retention: UsefulRetentionMetrics;
+      evidenceBundleDigest?: string;
+      mediaContentBindings?: Record<string, string>;
       evaluationRound?: number;
       reviewArtifactSha256?: string;
       reviewScriptSha256?: string;
@@ -1663,10 +1773,64 @@ export type Account = {
 };
 
 // 剪辑会话 — 用户输入目标 + 应用方法论 + 引用素材,产出剪辑思路 / 缺失镜头 / 脚本
-export type StudioSessionOutput =
-  | { kind: "draft" }
-  | { kind: "cut-list" }
-  | { kind: "idea" };
+export type AutoRoughCutVariantRun = {
+  sourcePlanId: string;
+  finalPlanId: string;
+  variantKey?: string;
+  variantLabel?: string;
+  criticStatus: "passed" | "converged" | "limit_reached" | "failed";
+  criticScore?: number;
+  rounds: number;
+  preview?: {
+    version: 1;
+    planId: string;
+    planVersion: number;
+    renderDigest: string;
+    outputPath: string;
+    mediaUrl: string;
+    captionsPath?: string;
+    captionsUrl?: string;
+    durationUs: number;
+    width: number;
+    height: number;
+    fps: number;
+    subtitleMode: "external" | "burn" | "none";
+    cacheHits: number;
+    renderedSegments: number;
+    warnings?: string[];
+    createdAt: number;
+  };
+  error?: string;
+};
+
+export type AutoRoughCutRunSummary = {
+  version: 1;
+  directoryPath: string;
+  goal: string;
+  mode?: "auto" | "advanced";
+  targetDurationSec: number;
+  canvas: EditPlan["canvas"];
+  selectedFileCount: number;
+  analyzedFileCount: number;
+  reusedAnalysisCount: number;
+  excludedHoldoutFiles: string[];
+  startedAt: string;
+  completedAt: string;
+  totalDurationMs: number;
+  stageDurationMs: {
+    import: number;
+    analysis: number;
+    planning: number;
+    critic: number;
+    render: number;
+  };
+  variants: AutoRoughCutVariantRun[];
+};
+
+export type StudioSessionOutput = {
+  kind: "draft" | "cut-list" | "idea";
+  autoRoughCutRun?: AutoRoughCutRunSummary;
+};
 
 export type StudioStep = {
   index: number;

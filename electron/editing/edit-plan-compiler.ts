@@ -58,6 +58,12 @@ export type CompileEditPlanOptions = {
   generatedAt: number;
   plannerProvider?: string;
   plannerModel?: string;
+  /** Immutable model/weights revision supplied by the Planner caller. */
+  plannerRevision?: string;
+  /** Exact uint32 seed supplied to the Planner request. */
+  plannerSeed?: number;
+  /** Canonical digest over the exact prompt, seed, model, and sampling config. */
+  plannerInputDigest?: string;
   storyOutline?: EditPlan["provenance"]["storyOutline"];
   variant?: EditPlan["provenance"]["variant"];
   evidenceQuality?: AnalysisEvidenceQualityReport;
@@ -66,6 +72,113 @@ export type CompileEditPlanOptions = {
   voiceovers?: PlannerVoiceover[];
   sourceExists?: EditPlanValidationOptions["sourceExists"];
 };
+
+export type EditorialPlannerCompiledPlanProjection = {
+  id: string;
+  version: 1;
+  revision?: number;
+  parentPlanId?: string;
+  sessionId: string;
+  status: EditPlan["status"];
+  canvas: EditPlan["canvas"];
+  color?: EditPlan["color"];
+  targetDurationUs: number;
+  actualDurationUs: number;
+  tracks: EditPlan["tracks"];
+  transitions: EditPlan["transitions"];
+  emotionSegments?: EditPlan["emotionSegments"];
+  provenance: {
+    goal: string;
+    genre: "vlog";
+    methodologyIds: string[];
+    generatedAt: number;
+    plannerProvider?: string;
+    plannerModel?: string;
+    plannerRevision?: string;
+    plannerSeed?: number;
+    plannerInputDigest?: string;
+    plannerOutput: {
+      selections: unknown;
+      voiceover: unknown;
+    };
+    storyOutline?: EditPlan["provenance"]["storyOutline"];
+    evidenceQuality?: EditPlan["provenance"]["evidenceQuality"];
+    variant?: EditPlan["provenance"]["variant"];
+  };
+  validation: EditPlan["validation"];
+};
+
+/**
+ * Projection used to prove that normalized Planner output compiled into the
+ * video and voiceover tracks that are actually rendered.
+ */
+export function buildEditorialPlannerCompiledPlanProjection(
+  plan: EditPlan,
+): EditorialPlannerCompiledPlanProjection {
+  const plannerOutput = (
+    plan.provenance.plannerOutput
+    && typeof plan.provenance.plannerOutput === "object"
+    && !Array.isArray(plan.provenance.plannerOutput)
+      ? plan.provenance.plannerOutput
+      : {}
+  ) as Record<string, unknown>;
+  return {
+    id: plan.id,
+    version: plan.version,
+    ...(plan.revision === undefined ? {} : { revision: plan.revision }),
+    ...(plan.parentPlanId === undefined
+      ? {}
+      : { parentPlanId: plan.parentPlanId }),
+    sessionId: plan.sessionId,
+    status: plan.status,
+    canvas: structuredClone(plan.canvas),
+    ...(plan.color === undefined
+      ? {}
+      : { color: structuredClone(plan.color) }),
+    targetDurationUs: plan.targetDurationUs,
+    actualDurationUs: plan.actualDurationUs,
+    tracks: structuredClone(plan.tracks),
+    transitions: structuredClone(plan.transitions),
+    ...(plan.emotionSegments === undefined
+      ? {}
+      : { emotionSegments: structuredClone(plan.emotionSegments) }),
+    provenance: {
+      goal: plan.provenance.goal,
+      genre: plan.provenance.genre,
+      methodologyIds: structuredClone(plan.provenance.methodologyIds),
+      generatedAt: plan.provenance.generatedAt,
+      ...(plan.provenance.plannerProvider === undefined
+        ? {}
+        : { plannerProvider: plan.provenance.plannerProvider }),
+      ...(plan.provenance.plannerModel === undefined
+        ? {}
+        : { plannerModel: plan.provenance.plannerModel }),
+      ...(plan.provenance.plannerRevision === undefined
+        ? {}
+        : { plannerRevision: plan.provenance.plannerRevision }),
+      ...(plan.provenance.plannerSeed === undefined
+        ? {}
+        : { plannerSeed: plan.provenance.plannerSeed }),
+      ...(plan.provenance.plannerInputDigest === undefined
+        ? {}
+        : { plannerInputDigest: plan.provenance.plannerInputDigest }),
+      plannerOutput: {
+        selections: structuredClone(plannerOutput.selections),
+        voiceover: structuredClone(plannerOutput.voiceover),
+      },
+      ...(plan.provenance.storyOutline === undefined
+        ? {}
+        : { storyOutline: structuredClone(plan.provenance.storyOutline) }),
+      ...(plan.provenance.evidenceQuality === undefined
+        ? {}
+        : { evidenceQuality: structuredClone(plan.provenance.evidenceQuality) }),
+      ...(plan.provenance.variant === undefined
+        ? {}
+        : { variant: structuredClone(plan.provenance.variant) }),
+    },
+    validation: structuredClone(plan.validation),
+  };
+}
 
 const US_PER_SECOND = 1_000_000;
 
@@ -87,6 +200,10 @@ function stablePlannerDigest(
     goal: options.goal,
     targetDurationUs: options.targetDurationUs,
     canvas: options.canvas,
+    plannerProvider: options.plannerProvider,
+    plannerModel: options.plannerModel,
+    plannerRevision: options.plannerRevision,
+    plannerSeed: options.plannerSeed,
     methodologyIds: [...new Set(options.methodologyIds || [])].sort(),
     minimumIdentityConfidence: options.minimumIdentityConfidence,
     variant: options.variant,
@@ -425,6 +542,16 @@ export function compileEditPlan(
   sources: EditPlanShotSource[],
   options: CompileEditPlanOptions,
 ): EditPlan {
+  if (
+    options.plannerSeed !== undefined
+    && (
+      !Number.isSafeInteger(options.plannerSeed)
+      || options.plannerSeed < 0
+      || options.plannerSeed > 0xffff_ffff
+    )
+  ) {
+    throw new Error("plannerSeed 必须是 0～4294967295 的安全整数。");
+  }
   const compileErrors: EditPlanIssue[] = [];
   const sourceByCandidateId = new Map<string, EditPlanShotSource>();
   const validationSources = new Map<string, ShotValidationSource>();
@@ -664,7 +791,14 @@ export function compileEditPlan(
       generatedAt: options.generatedAt,
       ...(options.plannerProvider ? { plannerProvider: options.plannerProvider } : {}),
       ...(options.plannerModel ? { plannerModel: options.plannerModel } : {}),
-      plannerInputDigest: stablePlannerDigest(selections, sources, options),
+      ...(options.plannerRevision === undefined
+        ? {}
+        : { plannerRevision: options.plannerRevision }),
+      ...(options.plannerSeed === undefined
+        ? {}
+        : { plannerSeed: options.plannerSeed }),
+      plannerInputDigest: options.plannerInputDigest
+        ?? stablePlannerDigest(selections, sources, options),
       plannerOutput: {
         selections,
         voiceover: options.voiceovers || [],

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { createReadStream } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type {
@@ -17,9 +18,22 @@ import {
   deriveCaptionHighlights,
 } from "./caption-highlights";
 import { getOverlayTemplate } from "./overlay-templates";
+import {
+  canonicalRenderAttestationJson,
+  type RenderAttestationRequestPayload,
+  type RenderConfigurationIdentity,
+  type RenderPlanIdentity,
+  type RenderSourceIdentity,
+} from "../editorial/render-attestation";
+import {
+  digestFfprobeMediaIdentity,
+} from "../editorial/media-probe-identity";
 
 const US_PER_SECOND = 1_000_000;
-const PROXY_RENDERER_VERSION = 8;
+export const PROXY_RENDERER_ID = "clipiq-proxy-renderer" as const;
+export const PROXY_RENDERER_VERSION = 11;
+export const PROXY_RENDER_PREFLIGHT_SCHEMA =
+  "clipiq.proxy-render-preflight/v1" as const;
 
 export type ProxySubtitleMode = "external" | "burn" | "none";
 
@@ -36,14 +50,25 @@ export type ProxyRenderManifest = {
   version: 1;
   planId: string;
   planVersion: number;
+  planDigest: string;
   renderDigest: string;
+  rendererId?: typeof PROXY_RENDERER_ID;
+  renderConfigurationSha256?: string;
+  renderSourceIdentities?: RenderSourceIdentity[];
+  evidenceBundleDigest?: string;
+  mediaContentBindings?: Record<string, string>;
+  mediaContentDigest?: string;
   outputPath: string;
+  outputSha256: string;
+  outputBytes: number;
   captionsPath?: string;
   durationUs: number;
   width: number;
   height: number;
   fps: number;
   subtitleMode: ProxySubtitleMode;
+  quality: "proxy" | "final";
+  rendererVersion: number;
   cacheHits: number;
   renderedSegments: number;
   warnings?: string[];
@@ -67,6 +92,51 @@ export type ProxyRendererOptions = {
   onProgress?: (progress: ProxyProgress) => void;
   registerChild?: (child: { kill: (signal?: string) => void }) => void;
   now?: () => number;
+  /**
+   * Supplying a preflight opts into attested mode. The renderer re-measures
+   * every source before invoking FFmpeg and refuses any plan, configuration,
+   * source, or FFprobe identity drift.
+   */
+  attestedPreflight?: ProxyRenderPreflightIdentity;
+};
+
+export type ProxyRenderConfiguration = {
+  readonly quality: "proxy" | "final";
+  readonly width: number;
+  readonly height: number;
+  readonly fps: number;
+  readonly subtitleMode: ProxySubtitleMode;
+  readonly rendererVersion: number;
+};
+
+export type ProxyRenderAssetIdentity = {
+  readonly assetId: "color-lut";
+  readonly sourcePath: string;
+  readonly sha256: string;
+  readonly bytes: number;
+};
+
+export type ProxyRenderPreflightIdentity = {
+  readonly schemaVersion: typeof PROXY_RENDER_PREFLIGHT_SCHEMA;
+  readonly plan: Readonly<RenderPlanIdentity>;
+  readonly render: Readonly<RenderConfigurationIdentity>;
+  readonly configuration: ProxyRenderConfiguration;
+  readonly sources: readonly Readonly<RenderSourceIdentity>[];
+  readonly sourceBindings: Readonly<Record<string, string>>;
+  readonly assets: readonly ProxyRenderAssetIdentity[];
+};
+
+export type ProxyRenderPreflightOptions = {
+  ffprobePath: string;
+  quality?: "proxy" | "final";
+  subtitleMode?: ProxySubtitleMode;
+  /**
+   * Additional frozen case sources which must be attested even when the
+   * Planner legitimately excludes them from the compiled timeline.
+   */
+  requiredSourceBindings?: Readonly<Record<string, string>>;
+  signal?: AbortSignal;
+  registerChild?: (child: { kill: (signal?: string) => void }) => void;
 };
 
 type ProcessResult = {
@@ -431,6 +501,7 @@ export function buildProxySegmentArgs(
   const preparedVideoFilters = [
     cropFilter(clip),
     "setpts=(PTS-STARTPTS)/" + clip.speed.toFixed(6),
+    lut ? `lut3d=file='${escapeSubtitleFilterPath(lut.sourcePath)}'` : null,
   ].filter(Boolean);
   const foregroundFilters = [
     `scale=trunc(iw*${fitScale}/2)*2:trunc(ih*${fitScale}/2)*2`,
@@ -441,9 +512,7 @@ export function buildProxySegmentArgs(
     `[0:v:0]${preparedVideoFilters.join(",")},split=2[bgsrc][fgsrc]`,
     `[bgsrc]scale=${spec.width}:${spec.height}:force_original_aspect_ratio=increase,crop=${spec.width}:${spec.height},gblur=sigma=28:steps=2,format=yuv420p[bg]`,
     `[fgsrc]${foregroundFilters.join(",")}[fg]`,
-    `[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1`
-      + `${lut ? `,lut3d=file='${escapeSubtitleFilterPath(lut.sourcePath)}'` : ""}`
-      + `,fps=${spec.fps},setsar=1,format=yuv420p[v]`,
+    `[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,fps=${spec.fps},setsar=1,format=yuv420p[v]`,
   ].join(";");
   const audioFilters = hasAudio
     ? [
@@ -818,6 +887,485 @@ function digest(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+function canonicalDigest(value: unknown): string {
+  return createHash("sha256")
+    .update(canonicalRenderAttestationJson(value), "utf8")
+    .digest("hex");
+}
+
+/**
+ * Canonical full-document digest for the rendered output receipt. Source
+ * identities intentionally use the stable workload projection instead.
+ */
+export function digestProxyFfprobeDocument(value: unknown): string {
+  return canonicalDigest(value);
+}
+
+function sortedBindings(
+  value: Record<string, string> | undefined,
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(value || {}).sort(([left], [right]) =>
+      left.localeCompare(right)),
+  );
+}
+
+async function fileSha256(
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const hash = createHash("sha256");
+  await new Promise<void>((resolve, reject) => {
+    const input = createReadStream(filePath);
+    const onAbort = () => input.destroy(abortError());
+    signal?.addEventListener("abort", onAbort, { once: true });
+    input.on("data", (chunk) => hash.update(chunk));
+    input.once("error", (error) => {
+      signal?.removeEventListener("abort", onAbort);
+      reject(error);
+    });
+    input.once("end", () => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    });
+  });
+  return hash.digest("hex");
+}
+
+function proxyRenderConfiguration(
+  plan: EditPlan,
+  options: Pick<ProxyRenderPreflightOptions, "quality" | "subtitleMode">,
+): ProxyRenderConfiguration {
+  const quality = options.quality || "proxy";
+  const subtitleMode = options.subtitleMode || "external";
+  const spec = quality === "final"
+    ? finalVideoSpecForCanvas(plan.canvas)
+    : proxyVideoSpecForCanvas(plan.canvas);
+  return {
+    quality,
+    width: spec.width,
+    height: spec.height,
+    fps: spec.fps,
+    subtitleMode,
+    rendererVersion: PROXY_RENDERER_VERSION,
+  };
+}
+
+function normalizedProxyPlanDigest(plan: EditPlan): string {
+  // rendered/exported are lifecycle states, not changes to the timeline.
+  // JSON artifacts omit optional undefined properties. Normalize through the
+  // same JSON boundary before canonical hashing so in-memory optional fields
+  // cannot make preflight disagree with the persisted artifact.
+  const artifactProjection = JSON.parse(JSON.stringify({
+    ...plan,
+    status: "validated",
+  })) as unknown;
+  return canonicalDigest(artifactProjection);
+}
+
+function assertAttestableSourceId(sourceId: string): void {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}$/.test(sourceId)) {
+    throw new Error(
+      `代理渲染 preflight sourceId 无法用于渲染证明：${sourceId}`,
+    );
+  }
+}
+
+function proxySourceBindings(
+  plan: EditPlan,
+  requiredSourceBindings?: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const bindings = new Map<string, string>();
+  const videoPaths = new Set<string>();
+  for (const clip of videoTrack(plan)) {
+    assertAttestableSourceId(clip.videoId);
+    const existing = bindings.get(clip.videoId);
+    if (existing && existing !== clip.sourcePath) {
+      throw new Error(
+        `代理渲染 preflight sourceId ${clip.videoId} 指向多个文件`,
+      );
+    }
+    bindings.set(clip.videoId, clip.sourcePath);
+    videoPaths.add(clip.sourcePath);
+  }
+  for (const clip of audioTrack(plan)) {
+    if (!clip.sourcePath || videoPaths.has(clip.sourcePath)) continue;
+    const sourceId = `audio:${digest({
+      id: clip.id,
+      sourcePath: clip.sourcePath,
+    }).slice(0, 32)}`;
+    bindings.set(sourceId, clip.sourcePath);
+  }
+  if (requiredSourceBindings !== undefined) {
+    if (
+      !requiredSourceBindings
+      || typeof requiredSourceBindings !== "object"
+      || Array.isArray(requiredSourceBindings)
+      || (
+        Object.getPrototypeOf(requiredSourceBindings) !== Object.prototype
+        && Object.getPrototypeOf(requiredSourceBindings) !== null
+      )
+    ) {
+      throw new Error(
+        "代理渲染 preflight requiredSourceBindings 必须是普通对象。",
+      );
+    }
+    if (Object.getOwnPropertySymbols(requiredSourceBindings).length > 0) {
+      throw new Error(
+        "代理渲染 preflight requiredSourceBindings 不能包含 symbol 字段。",
+      );
+    }
+    for (const sourceId of Object.getOwnPropertyNames(requiredSourceBindings)) {
+      assertAttestableSourceId(sourceId);
+      const descriptor = Object.getOwnPropertyDescriptor(
+        requiredSourceBindings,
+        sourceId,
+      );
+      if (!descriptor?.enumerable || !("value" in descriptor)) {
+        throw new Error(
+          `代理渲染 preflight requiredSourceBindings.${sourceId} 不是普通字段。`,
+        );
+      }
+      const sourcePath = descriptor.value;
+      if (
+        typeof sourcePath !== "string"
+        || !sourcePath.trim()
+        || sourcePath.includes("\0")
+      ) {
+        throw new Error(
+          `代理渲染 preflight requiredSourceBindings.${sourceId} 路径无效。`,
+        );
+      }
+      const existing = bindings.get(sourceId);
+      if (existing !== undefined && existing !== sourcePath) {
+        throw new Error(
+          `代理渲染 preflight requiredSourceBindings.${sourceId} 与 EditPlan 路径冲突。`,
+        );
+      }
+      bindings.set(sourceId, sourcePath);
+    }
+  }
+  return Object.fromEntries(
+    [...bindings.entries()].sort(([left], [right]) =>
+      left.localeCompare(right)),
+  );
+}
+
+type MeasuredProxySource = {
+  mediaSha256: string;
+  bytes: number;
+  ffprobeDigestSha256: string;
+};
+
+async function measureProxySource(
+  sourcePath: string,
+  options: Pick<
+    ProxyRenderPreflightOptions,
+    "ffprobePath" | "signal" | "registerChild"
+  >,
+): Promise<MeasuredProxySource> {
+  ensureNotAborted(options.signal);
+  const linkMetadata = await fs.lstat(sourcePath);
+  if (!linkMetadata.isFile() || linkMetadata.isSymbolicLink()) {
+    throw new Error(`代理渲染 preflight 只接受普通源文件：${sourcePath}`);
+  }
+  const before = await fs.stat(sourcePath);
+  const mediaSha256 = await fileSha256(sourcePath, options.signal);
+  const probe = await runProcess(options.ffprobePath, [
+    "-v", "error",
+    "-show_streams",
+    "-show_format",
+    "-of", "json",
+    sourcePath,
+  ], {
+    signal: options.signal,
+    registerChild: options.registerChild,
+  });
+  let ffprobeDocument: unknown;
+  try {
+    ffprobeDocument = JSON.parse(probe.stdout);
+  } catch {
+    throw new Error(`FFprobe 未返回可解析的 JSON：${sourcePath}`);
+  }
+  if (
+    !ffprobeDocument
+    || typeof ffprobeDocument !== "object"
+    || Array.isArray(ffprobeDocument)
+  ) {
+    throw new Error(`FFprobe document 必须是 JSON 对象：${sourcePath}`);
+  }
+  const after = await fs.stat(sourcePath);
+  if (
+    before.size !== after.size
+    || before.mtimeMs !== after.mtimeMs
+    || before.ctimeMs !== after.ctimeMs
+  ) {
+    throw new Error(`源文件在代理渲染 preflight 期间发生变化：${sourcePath}`);
+  }
+  return {
+    mediaSha256,
+    bytes: after.size,
+    ffprobeDigestSha256: digestFfprobeMediaIdentity(
+      ffprobeDocument,
+      after.size,
+    ),
+  };
+}
+
+async function measureProxyAssets(
+  plan: EditPlan,
+  signal?: AbortSignal,
+): Promise<ProxyRenderAssetIdentity[]> {
+  const lut = plan.color?.lut;
+  if (!lut) return [];
+  const metadata = await fs.lstat(lut.sourcePath);
+  if (!metadata.isFile() || metadata.isSymbolicLink()) {
+    throw new Error(`代理渲染 preflight 只接受普通 LUT 文件：${lut.sourcePath}`);
+  }
+  const sha256 = await fileSha256(lut.sourcePath, signal);
+  if (metadata.size !== lut.fileSize || sha256 !== lut.sha256) {
+    throw new Error("EditPlan LUT 身份与代理渲染 preflight 实测不一致");
+  }
+  return [{
+    assetId: "color-lut",
+    sourcePath: lut.sourcePath,
+    sha256,
+    bytes: metadata.size,
+  }];
+}
+
+function assertMediaContentBindingsMatch(
+  plan: EditPlan,
+  sources: readonly Readonly<RenderSourceIdentity>[],
+  requiredSourceBindings?: Readonly<Record<string, string>>,
+): void {
+  const bindings = plan.provenance.usefulContent?.mediaContentBindings;
+  if (bindings === undefined) return;
+  if (
+    !bindings
+    || typeof bindings !== "object"
+    || Array.isArray(bindings)
+  ) {
+    throw new Error(
+      "attested preflight mediaContentBindings 必须是 SHA-256 映射",
+    );
+  }
+  const expectedVideoIds = [...new Set([
+    ...videoTrack(plan).map((clip) => clip.videoId),
+    ...Object.keys(requiredSourceBindings || {})
+      .filter((sourceId) => !sourceId.startsWith("audio:")),
+  ])].sort((left, right) => left.localeCompare(right));
+  const bindingVideoIds = Object.keys(bindings)
+    .sort((left, right) => left.localeCompare(right));
+  if (
+    expectedVideoIds.length !== bindingVideoIds.length
+    || expectedVideoIds.some((videoId, index) =>
+      videoId !== bindingVideoIds[index])
+  ) {
+    throw new Error(
+      "attested preflight mediaContentBindings 必须精确覆盖全部且仅覆盖 videoId",
+    );
+  }
+  const sourceById = new Map(
+    sources.map((source) => [source.sourceId, source]),
+  );
+  for (const videoId of expectedVideoIds) {
+    const declaredSha256 = bindings[videoId];
+    const measuredSha256 = sourceById.get(videoId)?.mediaSha256;
+    if (
+      !/^[a-f0-9]{64}$/.test(declaredSha256)
+      || declaredSha256 !== measuredSha256
+    ) {
+      throw new Error(
+        `attested preflight mediaContentBindings.${videoId} 与实测媒体 SHA-256 不一致`,
+      );
+    }
+  }
+}
+
+function freezeProxyPreflight(
+  value: ProxyRenderPreflightIdentity,
+): ProxyRenderPreflightIdentity {
+  Object.freeze(value.plan);
+  Object.freeze(value.render);
+  Object.freeze(value.configuration);
+  value.sources.forEach(Object.freeze);
+  Object.freeze(value.sources);
+  Object.freeze(value.sourceBindings);
+  value.assets.forEach(Object.freeze);
+  Object.freeze(value.assets);
+  return Object.freeze(value);
+}
+
+/**
+ * Read-only preflight for an attested render. It hashes every selected and
+ * required frozen source, captures a stable path-free FFprobe workload
+ * identity, and performs no output or cache writes.
+ */
+export async function preflightEditPlanProxy(
+  plan: EditPlan,
+  options: ProxyRenderPreflightOptions,
+): Promise<ProxyRenderPreflightIdentity> {
+  ensureNotAborted(options.signal);
+  if (!options.ffprobePath) {
+    throw new Error("受证明代理渲染 preflight 必须提供 ffprobePath");
+  }
+  if (!/^[A-Za-z0-9._-]+$/.test(plan.id)) {
+    throw new Error("EditPlan id 含有不安全的路径字符");
+  }
+  if (!plan.validation.valid) {
+    throw new Error("EditPlan 未通过校验，不能生成受证明代理渲染 preflight");
+  }
+  if (videoTrack(plan).length === 0) {
+    throw new Error("EditPlan 没有可渲染的视频片段");
+  }
+
+  const configuration = proxyRenderConfiguration(plan, options);
+  const planIdentity: RenderPlanIdentity = {
+    planId: plan.id,
+    planVersion: plan.version,
+    planSha256: normalizedProxyPlanDigest(plan),
+  };
+  const sourceBindings = proxySourceBindings(
+    plan,
+    options.requiredSourceBindings,
+  );
+  const measuredByPath = new Map<string, Promise<MeasuredProxySource>>();
+  const sources = await Promise.all(
+    Object.entries(sourceBindings).map(async ([sourceId, sourcePath]) => {
+      let measured = measuredByPath.get(sourcePath);
+      if (!measured) {
+        measured = measureProxySource(sourcePath, options);
+        measuredByPath.set(sourcePath, measured);
+      }
+      return {
+        sourceId,
+        ...await measured,
+      } satisfies RenderSourceIdentity;
+    }),
+  );
+  assertMediaContentBindingsMatch(
+    plan,
+    sources,
+    options.requiredSourceBindings,
+  );
+  const assets = await measureProxyAssets(plan, options.signal);
+  const configurationSha256 = canonicalDigest(configuration);
+  const renderDigestSha256 = canonicalDigest({
+    plan: planIdentity,
+    rendererId: PROXY_RENDERER_ID,
+    configuration,
+    configurationSha256,
+    sources,
+    assets,
+  });
+  return freezeProxyPreflight({
+    schemaVersion: PROXY_RENDER_PREFLIGHT_SCHEMA,
+    plan: planIdentity,
+    render: {
+      rendererId: PROXY_RENDERER_ID,
+      rendererVersion: PROXY_RENDERER_VERSION,
+      renderDigestSha256,
+      configurationSha256,
+    },
+    configuration,
+    sources,
+    sourceBindings,
+    assets,
+  });
+}
+
+/**
+ * Produces the exact request inputs bound by a proxy preflight. The executor
+ * identity and request timestamp remain the independent caller's concern.
+ */
+export function renderAttestationInputsFromProxyPreflight(
+  preflight: ProxyRenderPreflightIdentity,
+): RenderAttestationRequestPayload["inputs"] {
+  return {
+    plan: { ...preflight.plan },
+    render: { ...preflight.render },
+    sources: preflight.sources.map((source) => ({ ...source })),
+  };
+}
+
+function preflightMismatch(message: string): Error {
+  return new Error(`代理渲染 attested preflight 身份漂移：${message}`);
+}
+
+function assertPreflightPlanAndConfiguration(
+  supplied: ProxyRenderPreflightIdentity,
+  plan: EditPlan,
+  options: Pick<ProxyRenderPreflightOptions, "quality" | "subtitleMode">,
+): void {
+  if (
+    supplied.schemaVersion !== PROXY_RENDER_PREFLIGHT_SCHEMA
+    || supplied.plan.planId !== plan.id
+    || supplied.plan.planVersion !== plan.version
+    || supplied.plan.planSha256 !== normalizedProxyPlanDigest(plan)
+  ) {
+    throw preflightMismatch("EditPlan");
+  }
+  const configuration = proxyRenderConfiguration(plan, options);
+  const configurationSha256 = canonicalDigest(configuration);
+  if (
+    supplied.render.rendererId !== PROXY_RENDERER_ID
+    || supplied.render.rendererVersion !== PROXY_RENDERER_VERSION
+    || supplied.render.configurationSha256 !== configurationSha256
+    || canonicalRenderAttestationJson(supplied.configuration)
+      !== canonicalRenderAttestationJson(configuration)
+  ) {
+    throw preflightMismatch("renderer/configuration");
+  }
+}
+
+function assertMeasuredPreflightMatches(
+  supplied: ProxyRenderPreflightIdentity,
+  measured: ProxyRenderPreflightIdentity,
+): void {
+  if (
+    canonicalRenderAttestationJson(supplied.sourceBindings)
+      !== canonicalRenderAttestationJson(measured.sourceBindings)
+    || canonicalRenderAttestationJson(supplied.sources)
+      !== canonicalRenderAttestationJson(measured.sources)
+    || canonicalRenderAttestationJson(supplied.assets)
+      !== canonicalRenderAttestationJson(measured.assets)
+  ) {
+    throw preflightMismatch("source SHA/bytes/FFprobe");
+  }
+  if (
+    supplied.render.renderDigestSha256
+      !== measured.render.renderDigestSha256
+  ) {
+    throw preflightMismatch("renderDigest");
+  }
+}
+
+function attestedFingerprints(
+  preflight: ProxyRenderPreflightIdentity,
+): Array<Record<string, unknown>> {
+  const byPath = new Map<string, RenderSourceIdentity[]>();
+  for (const source of preflight.sources) {
+    const sourcePath = preflight.sourceBindings[source.sourceId];
+    const identities = byPath.get(sourcePath) || [];
+    identities.push(source);
+    byPath.set(sourcePath, identities);
+  }
+  const fingerprints: Array<Record<string, unknown>> = [...byPath.entries()]
+    .map(([sourcePath, identities]) => ({
+      sourcePath,
+      identities: [...identities].sort((left, right) =>
+        left.sourceId.localeCompare(right.sourceId)),
+    }));
+  for (const asset of preflight.assets) {
+    fingerprints.push({
+      sourcePath: asset.sourcePath,
+      assetIdentity: asset,
+    });
+  }
+  return fingerprints;
+}
+
 async function replaceFile(sourcePath: string, targetPath: string): Promise<void> {
   await fs.rm(targetPath, { force: true });
   await fs.rename(sourcePath, targetPath);
@@ -843,22 +1391,62 @@ export async function renderEditPlanProxy(
     ? finalVideoSpecForCanvas(plan.canvas)
     : proxyVideoSpecForCanvas(plan.canvas);
   const now = options.now || Date.now;
-  const fingerprints = await Promise.all(
-    [...new Set([
-      ...clips.map((clip) => clip.sourcePath),
-      ...audioTrack(plan).flatMap((clip) => clip.sourcePath ? [clip.sourcePath] : []),
-      ...(plan.color?.lut?.sourcePath ? [plan.color.lut.sourcePath] : []),
-    ])].map(sourceFingerprint),
+  let attestedPreflight: ProxyRenderPreflightIdentity | undefined;
+  let fingerprints: Array<Record<string, unknown>>;
+  let planDigest: string;
+  let renderDigest: string;
+  if (options.attestedPreflight) {
+    if (!options.ffprobePath) {
+      throw new Error(
+        "attestedPreflight 模式必须提供 ffprobePath 以重新实测源身份",
+      );
+    }
+    assertPreflightPlanAndConfiguration(options.attestedPreflight, plan, {
+      quality,
+      subtitleMode,
+    });
+    const measured = await preflightEditPlanProxy(plan, {
+      ffprobePath: options.ffprobePath,
+      quality,
+      subtitleMode,
+      requiredSourceBindings:
+        options.attestedPreflight.sourceBindings,
+      signal: options.signal,
+      registerChild: options.registerChild,
+    });
+    assertMeasuredPreflightMatches(options.attestedPreflight, measured);
+    // Reuse the request-time identity after proving it still matches disk.
+    attestedPreflight = options.attestedPreflight;
+    fingerprints = attestedFingerprints(attestedPreflight);
+    planDigest = attestedPreflight.plan.planSha256;
+    renderDigest = attestedPreflight.render.renderDigestSha256;
+  } else {
+    // Compatibility path for interactive previews. This remains an
+    // unattested cache identity and must not be used to create a receipt.
+    fingerprints = await Promise.all(
+      [...new Set([
+        ...clips.map((clip) => clip.sourcePath),
+        ...audioTrack(plan).flatMap((clip) =>
+          clip.sourcePath ? [clip.sourcePath] : []),
+        ...(plan.color?.lut?.sourcePath ? [plan.color.lut.sourcePath] : []),
+      ])].map(sourceFingerprint),
+    );
+    planDigest = normalizedProxyPlanDigest(plan);
+    renderDigest = digest({
+      planDigest,
+      fingerprints,
+      subtitleMode,
+      quality,
+      spec,
+      rendererVersion: PROXY_RENDERER_VERSION,
+    });
+  }
+  const mediaContentBindings = sortedBindings(
+    plan.provenance.usefulContent?.mediaContentBindings,
   );
-  const renderDigest = digest({
-    // rendered/exported 是生命周期状态，不应让同一时间线的代理缓存失效。
-    plan: { ...plan, status: "validated" },
-    fingerprints,
-    subtitleMode,
-    quality,
-    spec,
-    rendererVersion: PROXY_RENDERER_VERSION,
-  });
+  const mediaContentDigest = Object.keys(mediaContentBindings).length > 0
+    ? digest(mediaContentBindings)
+    : undefined;
   const outputDir = path.join(options.outputRoot, plan.id);
   const outputPath = path.join(outputDir, `preview-${renderDigest.slice(0, 16)}.mp4`);
   const manifestPath = path.join(outputDir, "preview.json");
@@ -867,12 +1455,23 @@ export async function renderEditPlanProxy(
   await fs.mkdir(outputDir, { recursive: true });
   await fs.mkdir(options.cacheRoot, { recursive: true });
 
-  if (await existingNonEmpty(outputPath)) {
+  if (!attestedPreflight && await existingNonEmpty(outputPath)) {
     try {
       const stored = JSON.parse(await fs.readFile(manifestPath, "utf8")) as ProxyRenderManifest;
+      const outputMetadata = await fs.stat(outputPath);
+      const outputSha256 = await fileSha256(outputPath);
       if (
         stored?.renderDigest === renderDigest
         && stored.outputPath === outputPath
+        && stored.planDigest === planDigest
+        && stored.outputBytes === outputMetadata.size
+        && stored.outputSha256 === outputSha256
+        && stored.quality === quality
+        && stored.rendererVersion === PROXY_RENDERER_VERSION
+        && stored.width === spec.width
+        && stored.height === spec.height
+        && stored.fps === spec.fps
+        && stored.subtitleMode === subtitleMode
       ) {
         const cached = {
           ...stored,
@@ -883,29 +1482,10 @@ export async function renderEditPlanProxy(
         return cached;
       }
     } catch {
-      // 旧 manifest 缺失或损坏时，按现有文件重建。
+      // 缺失、损坏或旧版 manifest 不能证明现有文件来自当前计划。
     }
-    const cached: ProxyRenderManifest = {
-      version: 1,
-      planId: plan.id,
-      planVersion: plan.version,
-      renderDigest,
-      outputPath,
-      ...(subtitleMode !== "none" && await existingNonEmpty(captionsPath)
-        ? { captionsPath }
-        : {}),
-      durationUs: plan.actualDurationUs,
-      width: spec.width,
-      height: spec.height,
-      fps: spec.fps,
-      subtitleMode: effectiveSubtitleMode,
-      cacheHits: clips.length,
-      renderedSegments: 0,
-      createdAt: now(),
-    };
-    await fs.writeFile(manifestPath, JSON.stringify(cached, null, 2), "utf8");
-    options.onProgress?.({ progress: 100, stage: "完成", message: "复用已有代理预览" });
-    return cached;
+    await fs.rm(outputPath, { force: true });
+    await fs.rm(manifestPath, { force: true });
   }
 
   const segmentPaths: string[] = [];
@@ -922,6 +1502,9 @@ export async function renderEditPlanProxy(
     const segmentDigest = digest({
       clip,
       fingerprint,
+      ...(mediaContentBindings[clip.videoId]
+        ? { sourceContentSha256: mediaContentBindings[clip.videoId] }
+        : {}),
       color: plan.color,
       lutFingerprint,
       spec,
@@ -929,7 +1512,7 @@ export async function renderEditPlanProxy(
     });
     const segmentPath = path.join(options.cacheRoot, `${segmentDigest}.mp4`);
     segmentPaths.push(segmentPath);
-    if (await existingNonEmpty(segmentPath)) {
+    if (!attestedPreflight && await existingNonEmpty(segmentPath)) {
       cacheHits += 1;
       options.onProgress?.({
         progress: Math.round(((index + 1) / clips.length) * 70),
@@ -1091,6 +1674,11 @@ export async function renderEditPlanProxy(
         await fs.rm(burnedPath, { force: true });
         const message = error instanceof Error ? error.message : String(error);
         if (/No such filter:\s*'subtitles'|Filter not found/i.test(message)) {
+          if (attestedPreflight) {
+            throw preflightMismatch(
+              "runtime renderer 无法执行已绑定的字幕/overlay 配置",
+            );
+          }
           if (subtitleMode === "burn" && cues.length > 0) {
             effectiveSubtitleMode = "external";
             warnings.push("当前 FFmpeg 不支持字幕烧录，已输出外挂 SRT。");
@@ -1127,18 +1715,43 @@ export async function renderEditPlanProxy(
 
     ensureNotAborted(options.signal);
     await replaceFile(currentPath, outputPath);
+    const outputMetadata = await fs.stat(outputPath);
+    const outputSha256 = await fileSha256(outputPath);
     const manifest: ProxyRenderManifest = {
       version: 1,
       planId: plan.id,
       planVersion: plan.version,
+      planDigest,
       renderDigest,
+      ...(attestedPreflight
+        ? {
+          rendererId: PROXY_RENDERER_ID,
+          renderConfigurationSha256:
+            attestedPreflight.render.configurationSha256,
+          renderSourceIdentities:
+            attestedPreflight.sources.map((source) => ({ ...source })),
+        }
+        : {}),
+      ...(plan.provenance.usefulContent?.evidenceBundleDigest
+        ? {
+          evidenceBundleDigest:
+            plan.provenance.usefulContent.evidenceBundleDigest,
+        }
+        : {}),
+      ...(Object.keys(mediaContentBindings).length > 0
+        ? { mediaContentBindings, mediaContentDigest }
+        : {}),
       outputPath,
+      outputSha256,
+      outputBytes: outputMetadata.size,
       ...(subtitleMode !== "none" && cues.length > 0 ? { captionsPath } : {}),
       durationUs: plan.actualDurationUs,
       width: spec.width,
       height: spec.height,
       fps: spec.fps,
       subtitleMode: effectiveSubtitleMode,
+      quality,
+      rendererVersion: PROXY_RENDERER_VERSION,
       cacheHits,
       renderedSegments,
       ...(warnings.length > 0 ? { warnings } : {}),

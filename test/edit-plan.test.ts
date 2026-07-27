@@ -620,6 +620,69 @@ describe("EditPlan 确定性编译", () => {
 });
 
 describe("EditPlan 硬校验", () => {
+  it("拒绝重复或未知轨道，以及重复边界或未知类型的转场", () => {
+    const sources = [
+      candidateSource({
+        shot: shot({}),
+        videoId: "video-1",
+        sourcePath: "/videos/video-1.mp4",
+      }),
+      candidateSource({
+        shot: shot({ id: "shot-2", shotIndex: 2, startSec: 5, endSec: 9 }),
+        videoId: "video-1",
+        sourcePath: "/videos/video-1.mp4",
+      }),
+    ];
+    const plan = compileEditPlan(
+      [
+        candidateSelection(sources[0], "开场", 0.9),
+        candidateSelection(sources[1], "结果", 0.9),
+      ],
+      sources,
+      {
+        planId: "plan-track-contract",
+        sessionId: "session-1",
+        targetDurationUs: 8_000_000,
+        canvas: { width: 1920, height: 1080, fps: 30 },
+        goal: "测试结构约束",
+        generatedAt: 1000,
+      },
+    );
+
+    const duplicateTrack = structuredClone(plan);
+    duplicateTrack.tracks.push({
+      ...structuredClone(duplicateTrack.tracks[0]),
+      id: "hidden-video-track",
+    });
+    expect(validateEditPlan(duplicateTrack).errors.map((issue) => issue.code))
+      .toContain("DUPLICATE_TRACK_KIND");
+
+    const unknownTrack = structuredClone(plan);
+    unknownTrack.tracks.push({
+      id: "unknown-track",
+      kind: "banana",
+      items: [],
+    } as unknown as EditPlan["tracks"][number]);
+    expect(validateEditPlan(unknownTrack).errors.map((issue) => issue.code))
+      .toContain("UNSUPPORTED_TRACK_KIND");
+
+    const duplicateBoundary = structuredClone(plan);
+    duplicateBoundary.transitions.push({
+      ...duplicateBoundary.transitions[0],
+      id: "duplicate-boundary",
+    });
+    expect(
+      validateEditPlan(duplicateBoundary).errors.map((issue) => issue.code),
+    ).toContain("DUPLICATE_TRANSITION_BOUNDARY");
+
+    const unknownTransition = structuredClone(plan);
+    unknownTransition.transitions[0].type =
+      "banana" as EditPlan["transitions"][number]["type"];
+    expect(
+      validateEditPlan(unknownTransition).errors.map((issue) => issue.code),
+    ).toContain("UNSUPPORTED_TRANSITION_TYPE");
+  });
+
   it("拒绝超出 Shot、轨道重叠和不一致的实际时长", () => {
     const sources = [
       candidateSource({

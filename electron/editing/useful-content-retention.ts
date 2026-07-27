@@ -145,7 +145,13 @@ export function buildUsefulContentCuratorPrompt(input: {
 export function parseUsefulContentInventory(
   parsed: unknown,
   candidates: VlogCandidate[],
-  input: { goal: string; assessedAt: number; minimumConfidence?: number },
+  input: {
+    goal: string;
+    assessedAt: number;
+    minimumConfidence?: number;
+    evidenceBundleDigest?: string;
+    mediaContentBindings?: Record<string, string>;
+  },
 ): { inventory: UsefulContentInventory | null; errors: string[] } {
   const candidateById = new Map(
     candidates.map((candidate) => [candidate.candidateId, candidate]),
@@ -191,11 +197,17 @@ export function parseUsefulContentInventory(
       errors.push(`assessments[${index}] 有用候选缺少合法 usefulRangesUs: ${candidateId}`);
       continue;
     }
-    const duplicateOfCandidateId = String(raw?.duplicateOfCandidateId || "").trim();
-    if (duplicateOfCandidateId && !seen.has(duplicateOfCandidateId)) {
-      errors.push(`assessments[${index}] duplicateOfCandidateId 必须指向更早候选: ${candidateId}`);
-      continue;
-    }
+    const requestedDuplicateOfCandidateId = String(
+      raw?.duplicateOfCandidateId || "",
+    ).trim();
+    // duplicateOfCandidateId 只是可选的去重提示。模型偶尔会把关系写成
+    // “当前候选 → 本批稍后候选”；核心裁判字段仍然完整时，丢弃这条无效引用，
+    // 不能连带丢掉整条 assessment 并把自动剪片硬失败。
+    const duplicateOfCandidateId =
+      requestedDuplicateOfCandidateId
+      && seen.has(requestedDuplicateOfCandidateId)
+        ? requestedDuplicateOfCandidateId
+        : "";
     assessments.push({
       candidateId,
       videoId: candidate.videoId,
@@ -220,17 +232,59 @@ export function parseUsefulContentInventory(
   if (errors.length > 0 || assessments.length !== candidates.length) {
     return { inventory: null, errors };
   }
-  const canonical = JSON.stringify({
-    version: 1,
+  const evidenceBundleDigest = String(input.evidenceBundleDigest || "")
+    .trim()
+    .toLowerCase();
+  if (
+    evidenceBundleDigest
+    && !/^[a-f0-9]{64}$/.test(evidenceBundleDigest)
+  ) {
+    return {
+      inventory: null,
+      errors: ["evidenceBundleDigest 必须是小写 SHA-256。"],
+    };
+  }
+  const mediaContentBindings: Record<string, string> | undefined =
+    input.mediaContentBindings
+    ? Object.fromEntries(
+      Object.entries(input.mediaContentBindings)
+        .map(([videoId, sha256]) => [
+          String(videoId).trim(),
+          String(sha256).trim().toLowerCase(),
+        ] as const)
+        .sort(([left], [right]) => left.localeCompare(right)),
+    )
+    : undefined;
+  if (
+    mediaContentBindings
+    && (
+      Object.keys(mediaContentBindings).length === 0
+      || Object.entries(mediaContentBindings).some(([videoId, sha256]) =>
+        !videoId || !/^[a-f0-9]{64}$/.test(sha256))
+    )
+  ) {
+    return {
+      inventory: null,
+      errors: ["mediaContentBindings 必须包含非空 videoId 与小写 SHA-256。"],
+    };
+  }
+  const identity = {
+    version: 1 as const,
     goal: input.goal,
+    ...(evidenceBundleDigest ? { evidenceBundleDigest } : {}),
+    ...(mediaContentBindings ? { mediaContentBindings } : {}),
     assessments,
-  });
+  };
   return {
     inventory: {
       version: 1,
-      digest: createHash("sha256").update(canonical).digest("hex"),
+      digest: createHash("sha256")
+        .update(JSON.stringify(identity))
+        .digest("hex"),
       goal: input.goal,
       assessedAt: input.assessedAt,
+      ...(evidenceBundleDigest ? { evidenceBundleDigest } : {}),
+      ...(mediaContentBindings ? { mediaContentBindings } : {}),
       assessments,
     },
     errors: [],

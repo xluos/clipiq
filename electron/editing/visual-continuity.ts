@@ -5,7 +5,6 @@ import type {
 
 export const DEFAULT_POST_SPEECH_VISUAL_TAIL_US = 1_000_000;
 export const DEFAULT_MAX_POST_SPEECH_VISUAL_TAIL_US = 2_500_000;
-const VISUAL_EVENT_JOIN_TOLERANCE_US = 250_000;
 
 export type PreservePostSpeechVisualTailOptions = {
   minimumTailUs?: number;
@@ -87,11 +86,18 @@ export function preservePostSpeechVisualTail(
   );
   const continuingEventEnds = eventSegments
     .filter((event) =>
-      event.startUs <= previousSpeech.endUs + VISUAL_EVENT_JOIN_TOLERANCE_US
+      // The event must already be in progress while the utterance ends.
+      // An event that starts exactly at the cut is the next semantic beat,
+      // not evidence that the previous picture is still continuing.
+      event.startUs < previousSpeech.endUs
       && event.endUs > desiredEndUs)
     .map((event) => Math.min(event.endUs, maximumEndUs))
     .filter((eventEndUs) => eventEndUs >= minimumEndUs)
     .sort((left, right) => left - right);
+
+  if (eventSegments.length > 0 && continuingEventEnds.length === 0) {
+    return desiredEndUs;
+  }
 
   return Math.max(
     desiredEndUs,

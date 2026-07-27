@@ -1,4 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { execFile } from "node:child_process";
+import * as fs from "node:fs/promises";
+import { createRequire } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import { promisify } from "node:util";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { EditPlan, VideoClip } from "../src/types";
 import {
   buildProxyAssemblyArgs,
@@ -8,11 +14,32 @@ import {
   collectProxyCaptions,
   collectProxyWarnings,
   finalVideoSpecForCanvas,
+  preflightEditPlanProxy,
+  PROXY_RENDERER_ID,
+  PROXY_RENDERER_VERSION,
   proxyVideoSpecForCanvas,
+  renderAttestationInputsFromProxyPreflight,
+  renderEditPlanProxy,
   serializeAss,
   serializeSrt,
 } from "../electron/editing/proxy-renderer";
 import { validateEditPlan } from "../electron/editing/edit-plan-validator";
+import { createRenderAttestationRequest } from "../electron/editorial/render-attestation";
+import {
+  editorialMediaProbeAttestationDigest,
+} from "../electron/editorial/editorial-evaluation-runner";
+import {
+  parseEditorialMediaProbeIdentity,
+} from "../electron/editorial/media-probe-identity";
+
+const execFileAsync = promisify(execFile);
+const moduleRequire = createRequire(import.meta.url);
+const ffmpegPath = (
+  moduleRequire("@ffmpeg-installer/ffmpeg") as { path: string }
+).path;
+const ffprobePath = (
+  moduleRequire("ffprobe-static") as { path: string }
+).path;
 
 function clip(patch: Partial<VideoClip> = {}): VideoClip {
   return {
@@ -83,6 +110,366 @@ function plan(patch: Partial<EditPlan> = {}): EditPlan {
     ...patch,
   };
 }
+
+function attestedPlan(sourcePath: string): EditPlan {
+  const current = plan({
+    id: "attested-plan",
+    canvas: { width: 64, height: 64, fps: 25 },
+    targetDurationUs: 500_000,
+    actualDurationUs: 500_000,
+    transitions: [],
+  });
+  const video = current.tracks[0];
+  if (video.kind !== "video") throw new Error("fixture");
+  video.items = [clip({
+    id: "attested-clip",
+    shotId: "attested-shot",
+    videoId: "source-a",
+    sourcePath,
+    sourceInUs: 0,
+    sourceOutUs: 500_000,
+    timelineInUs: 0,
+    volume: 1,
+    evidence: undefined,
+  })];
+  return current;
+}
+
+function withMediaContentBindings(
+  currentPlan: EditPlan,
+  mediaContentBindings: Record<string, string>,
+): EditPlan {
+  const current = structuredClone(currentPlan);
+  const inventoryDigest = "c".repeat(64);
+  current.provenance.usefulContent = {
+    inventoryDigest,
+    retention: {
+      inventoryDigest,
+      minimumRecall: 0.8,
+      uniqueUsefulDurationUs: 500_000,
+      retainedUsefulDurationUs: 500_000,
+      usefulContentRecall: 1,
+      usefulUnitCount: 1,
+      coveredUsefulUnitCount: 1,
+      usefulCountRecall: 1,
+      planVideoDurationUs: 500_000,
+      wasteRatio: 0,
+      duplicateWasteRatio: 0,
+      requiredUsefulDurationUs: 500_000,
+      feasibleAtTargetDuration: true,
+      passed: true,
+    },
+    mediaContentBindings,
+  };
+  return current;
+}
+
+describe("受证明代理渲染 preflight", () => {
+  let root = "";
+  let sourcePath = "";
+  let excludedSourcePath = "";
+  let currentPlan: EditPlan;
+  let preflight: Awaited<ReturnType<typeof preflightEditPlanProxy>>;
+
+  beforeAll(async () => {
+    root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "clipiq-proxy-preflight-"),
+    );
+    sourcePath = path.join(root, "source.mp4");
+    await execFileAsync(ffmpegPath, [
+      "-y",
+      "-f", "lavfi",
+      "-i", "color=c=blue:s=64x64:r=25",
+      "-f", "lavfi",
+      "-i", "sine=frequency=1000:sample_rate=48000",
+      "-t", "0.6",
+      "-c:v", "libx264",
+      "-pix_fmt", "yuv420p",
+      "-c:a", "aac",
+      sourcePath,
+    ], { windowsHide: true });
+    excludedSourcePath = path.join(root, "excluded-source.mp4");
+    await execFileAsync(ffmpegPath, [
+      "-y",
+      "-f", "lavfi",
+      "-i", "color=c=red:s=64x64:r=25",
+      "-f", "lavfi",
+      "-i", "sine=frequency=800:sample_rate=48000",
+      "-t", "0.7",
+      "-c:v", "libx264",
+      "-pix_fmt", "yuv420p",
+      "-c:a", "aac",
+      excludedSourcePath,
+    ], { windowsHide: true });
+    currentPlan = attestedPlan(sourcePath);
+    preflight = await preflightEditPlanProxy(currentPlan, {
+      ffprobePath,
+      quality: "final",
+      subtitleMode: "none",
+    });
+  }, 30_000);
+
+  afterAll(async () => {
+    if (root) await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it("在 FFmpeg 渲染前即可构造完整 render attestation request", () => {
+    const request = createRenderAttestationRequest({
+      requestId: "proxy-preflight-request",
+      requestedAt: "2026-07-26T01:00:00.000Z",
+      executor: {
+        executorId: "fixture-render-executor",
+        executorVersion: "fixture",
+        buildSha256: "a".repeat(64),
+        configurationSha256: "b".repeat(64),
+      },
+      inputs: renderAttestationInputsFromProxyPreflight(preflight),
+    });
+
+    expect(request.inputs).toEqual({
+      plan: preflight.plan,
+      render: preflight.render,
+      sources: preflight.sources,
+    });
+    expect(preflight.sources).toEqual([
+      expect.objectContaining({
+        sourceId: "source-a",
+        mediaSha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+        bytes: expect.any(Number),
+        ffprobeDigestSha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+      }),
+    ]);
+    expect(Object.isFrozen(preflight)).toBe(true);
+  });
+
+  it("Runner probe 与 renderer preflight 使用同一稳定 FFprobe 身份", async () => {
+    const { stdout } = await execFileAsync(ffprobePath, [
+      "-v", "error",
+      "-show_streams",
+      "-show_format",
+      "-of", "json",
+      sourcePath,
+    ], { windowsHide: true });
+    const stat = await fs.stat(sourcePath);
+    const probeIdentity = parseEditorialMediaProbeIdentity(
+      JSON.parse(stdout),
+      stat.size,
+    );
+    const runnerDigest = editorialMediaProbeAttestationDigest({
+      materialKey: "source-a",
+      absolutePath: sourcePath,
+      exists: true,
+      ...probeIdentity,
+      sha256: preflight.sources[0].mediaSha256,
+    });
+
+    expect(runnerDigest).toBe(preflight.sources[0].ffprobeDigestSha256);
+  });
+
+  it("将 Planner 排除的冻结 source 纳入 request 并在 render 前重测", async () => {
+    const measuredSources = await preflightEditPlanProxy(currentPlan, {
+      ffprobePath,
+      quality: "final",
+      subtitleMode: "none",
+      requiredSourceBindings: {
+        "source-a": sourcePath,
+        "source-excluded": excludedSourcePath,
+      },
+    });
+    const boundPlan = withMediaContentBindings(
+      currentPlan,
+      Object.fromEntries(measuredSources.sources.map((source) => [
+        source.sourceId,
+        source.mediaSha256,
+      ])),
+    );
+    const completePreflight = await preflightEditPlanProxy(boundPlan, {
+      ffprobePath,
+      quality: "final",
+      subtitleMode: "none",
+      requiredSourceBindings: {
+        "source-a": sourcePath,
+        "source-excluded": excludedSourcePath,
+      },
+    });
+    const request = createRenderAttestationRequest({
+      requestId: "proxy-complete-source-request",
+      requestedAt: "2026-07-26T01:00:00.000Z",
+      executor: {
+        executorId: "fixture-render-executor",
+        executorVersion: "fixture",
+        buildSha256: "a".repeat(64),
+        configurationSha256: "b".repeat(64),
+      },
+      inputs: renderAttestationInputsFromProxyPreflight(completePreflight),
+    });
+
+    expect(completePreflight.sourceBindings).toEqual({
+      "source-a": sourcePath,
+      "source-excluded": excludedSourcePath,
+    });
+    expect(request.inputs.sources.map((source) => source.sourceId)).toEqual([
+      "source-a",
+      "source-excluded",
+    ]);
+
+    const original = await fs.readFile(excludedSourcePath);
+    await fs.appendFile(excludedSourcePath, Buffer.from([0]));
+    try {
+      await expect(renderEditPlanProxy(boundPlan, {
+        ffmpegPath,
+        ffprobePath,
+        outputRoot: path.join(root, "excluded-drift-output"),
+        cacheRoot: path.join(root, "excluded-drift-cache"),
+        quality: "final",
+        subtitleMode: "none",
+        attestedPreflight: completePreflight,
+      })).rejects.toThrow(
+        /source-excluded.*SHA-256|preflight.*source SHA\/bytes\/FFprobe/,
+      );
+    } finally {
+      await fs.writeFile(excludedSourcePath, original);
+    }
+  }, 30_000);
+
+  it("required sourceId 与 EditPlan 指向不同路径时 fail-closed", async () => {
+    await expect(preflightEditPlanProxy(currentPlan, {
+      ffprobePath,
+      quality: "final",
+      subtitleMode: "none",
+      requiredSourceBindings: {
+        "source-a": excludedSourcePath,
+      },
+    })).rejects.toThrow(/requiredSourceBindings\.source-a.*路径冲突/);
+  });
+
+  it("已声明的 mediaContentBindings 必须精确匹配实测 video SHA", async () => {
+    const measuredSha256 = preflight.sources[0].mediaSha256;
+    await expect(preflightEditPlanProxy(
+      withMediaContentBindings(currentPlan, {
+        "source-a": measuredSha256 === "d".repeat(64)
+          ? "e".repeat(64)
+          : "d".repeat(64),
+      }),
+      {
+        ffprobePath,
+        quality: "final",
+        subtitleMode: "none",
+      },
+    )).rejects.toThrow(/mediaContentBindings\.source-a.*SHA-256/);
+
+    await expect(preflightEditPlanProxy(
+      withMediaContentBindings(currentPlan, {}),
+      {
+        ffprobePath,
+        quality: "final",
+        subtitleMode: "none",
+      },
+    )).rejects.toThrow(/mediaContentBindings.*精确覆盖/);
+
+    await expect(preflightEditPlanProxy(
+      withMediaContentBindings(currentPlan, {
+        "source-a": measuredSha256,
+      }),
+      {
+        ffprobePath,
+        quality: "final",
+        subtitleMode: "none",
+      },
+    )).resolves.toMatchObject({
+      sources: [{ sourceId: "source-a", mediaSha256: measuredSha256 }],
+    });
+  }, 30_000);
+
+  it("final manifest 精确复用 request-time plan/render/source 身份", async () => {
+    const manifest = await renderEditPlanProxy(currentPlan, {
+      ffmpegPath,
+      ffprobePath,
+      outputRoot: path.join(root, "output"),
+      cacheRoot: path.join(root, "cache"),
+      quality: "final",
+      subtitleMode: "none",
+      attestedPreflight: preflight,
+    });
+
+    expect(manifest).toMatchObject({
+      planDigest: preflight.plan.planSha256,
+      renderDigest: preflight.render.renderDigestSha256,
+      rendererId: PROXY_RENDERER_ID,
+      rendererVersion: PROXY_RENDERER_VERSION,
+      renderConfigurationSha256:
+        preflight.render.configurationSha256,
+      renderSourceIdentities: preflight.sources,
+      subtitleMode: preflight.configuration.subtitleMode,
+      quality: preflight.configuration.quality,
+      width: preflight.configuration.width,
+      height: preflight.configuration.height,
+      fps: preflight.configuration.fps,
+    });
+  }, 30_000);
+
+  it("plan 或 renderer configuration 漂移时 fail-closed", async () => {
+    const changedPlan = structuredClone(currentPlan);
+    const video = changedPlan.tracks[0];
+    if (video.kind !== "video") throw new Error("fixture");
+    video.items[0].selectionReason = "changed after request";
+
+    await expect(renderEditPlanProxy(changedPlan, {
+      ffmpegPath,
+      ffprobePath,
+      outputRoot: path.join(root, "plan-drift-output"),
+      cacheRoot: path.join(root, "plan-drift-cache"),
+      quality: "final",
+      subtitleMode: "none",
+      attestedPreflight: preflight,
+    })).rejects.toThrow(/preflight.*EditPlan/);
+
+    await expect(renderEditPlanProxy(currentPlan, {
+      ffmpegPath,
+      ffprobePath,
+      outputRoot: path.join(root, "config-drift-output"),
+      cacheRoot: path.join(root, "config-drift-cache"),
+      quality: "final",
+      subtitleMode: "external",
+      attestedPreflight: preflight,
+    })).rejects.toThrow(/preflight.*renderer\/configuration/);
+  });
+
+  it("源文件在 request 后发生字节漂移时 fail-closed", async () => {
+    const original = await fs.readFile(sourcePath);
+    const originalMetadata = await fs.stat(sourcePath);
+    const changed = Buffer.from(original);
+    changed[changed.length - 1] ^= 1;
+    await fs.writeFile(sourcePath, changed);
+    await fs.utimes(
+      sourcePath,
+      originalMetadata.atime,
+      originalMetadata.mtime,
+    );
+    const changedMetadata = await fs.stat(sourcePath);
+    expect(changedMetadata.size).toBe(originalMetadata.size);
+    expect(Math.round(changedMetadata.mtimeMs))
+      .toBe(Math.round(originalMetadata.mtimeMs));
+    try {
+      await expect(renderEditPlanProxy(currentPlan, {
+        ffmpegPath,
+        ffprobePath,
+        outputRoot: path.join(root, "source-drift-output"),
+        cacheRoot: path.join(root, "source-drift-cache"),
+        quality: "final",
+        subtitleMode: "none",
+        attestedPreflight: preflight,
+      })).rejects.toThrow(/preflight.*source SHA\/bytes\/FFprobe/);
+    } finally {
+      await fs.writeFile(sourcePath, original);
+      await fs.utimes(
+        sourcePath,
+        originalMetadata.atime,
+        originalMetadata.mtime,
+      );
+    }
+  }, 30_000);
+});
 
 describe("FFmpeg 代理规格", () => {
   it("按画布方向生成 720p 固定偶数尺寸", () => {

@@ -167,6 +167,35 @@ describe("有用内容清单与召回率", () => {
     expect(metrics.duplicateWasteRatio).toBe(0.5);
   });
 
+  it("忽略指向本批稍后候选的可选重复引用，不丢掉核心裁判结果", () => {
+    const candidates = [
+      candidate("a", 0, 5_000_000),
+      candidate("b", 0, 5_000_000),
+    ];
+    const parsed = parseUsefulContentInventory({
+      assessments: [{
+        candidateId: "a",
+        verdict: "filler",
+        confidence: 0.8,
+        usefulRangesUs: [],
+        duplicateOfCandidateId: "b",
+        narrativeRole: "相似空镜",
+        reasonCodes: ["近似重复"],
+      }, {
+        candidateId: "b",
+        verdict: "useful",
+        confidence: 0.9,
+        usefulRangesUs: [{ startUs: 0, endUs: 5_000_000 }],
+        narrativeRole: "保留版本",
+        reasonCodes: ["推进"],
+      }],
+    }, candidates, { goal: "test", assessedAt: 1 });
+
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.inventory?.assessments).toHaveLength(2);
+    expect(parsed.inventory?.assessments[0].duplicateOfCandidateId).toBeUndefined();
+  });
+
   it("目标时长不足时明确标记 80% 物理不可达", () => {
     const inventory = parseUsefulContentInventory({
       assessments: [{

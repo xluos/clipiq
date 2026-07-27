@@ -50,6 +50,16 @@ function deriveDefaultMaxTokens(provider) {
   return Math.max(1500, Math.floor(ctx * 0.25));
 }
 
+const MAX_DETERMINISTIC_SEED = 0xffff_ffff;
+
+function validateDeterministicSeed(seed) {
+  if (seed === undefined) return undefined;
+  if (!Number.isSafeInteger(seed) || seed < 0 || seed > MAX_DETERMINISTIC_SEED) {
+    throw new TypeError("seed must be an integer between 0 and 4294967295.");
+  }
+  return seed;
+}
+
 function tryParseJsonFromText(text) {
   if (!text) return null;
   try {
@@ -160,6 +170,7 @@ async function streamSSE(response, onEvent) {
  *   userText: string
  *   imageDataUrls?: string[]
  *   temperature?: number
+ *   seed?: number            // deterministic uint32 seed
  *   maxTokens?: number       // 仅 chat/completions
  *   maxOutputTokens?: number // 仅 responses
  *   signal?: AbortSignal
@@ -200,11 +211,13 @@ async function callOpenAIChatCompletionsRaw(provider, opts) {
     userText,
     imageDataUrls = [],
     temperature,
+    seed,
     maxTokens,
     responseFormat,
     enableThinking,
     signal,
   } = opts;
+  const deterministicSeed = validateDeterministicSeed(seed);
   const slot = await maybeAcquireLocalSlot(provider, signal);
   try {
     const baseUrl = slot ? slot.baseUrl : provider.baseUrl;
@@ -217,6 +230,7 @@ async function callOpenAIChatCompletionsRaw(provider, opts) {
       // 非 OpenAI 兼容服务端可能忽略此字段, 但不会因此报错。
       stream_options: { include_usage: true },
       temperature: temperature ?? provider.temperature ?? 0.2,
+      ...(deterministicSeed === undefined ? {} : { seed: deterministicSeed }),
       // 默认走 deriveDefaultMaxTokens(provider) 从 ctx 派生 (settings 里 ctx slider 调大,
       // output budget 自动跟着大)。调用方需要更严格的限制时仍可显式传 maxTokens override
       // (例如 prefilter 单帧用 280)。原来 hardcode 2500 对 thinking 模型不够 → 删除。
@@ -289,10 +303,12 @@ async function callOpenAIResponsesRaw(provider, opts) {
     userText,
     imageDataUrls = [],
     temperature,
+    seed,
     maxOutputTokens,
     responseFormat,
     signal,
   } = opts;
+  const deterministicSeed = validateDeterministicSeed(seed);
   const slot = await maybeAcquireLocalSlot(provider, signal);
   try {
     const baseUrl = slot ? slot.baseUrl : provider.baseUrl;
@@ -306,17 +322,18 @@ async function callOpenAIResponsesRaw(provider, opts) {
       model: provider.model,
       stream: true,
       temperature: temperature ?? provider.temperature ?? 0.2,
+      ...(deterministicSeed === undefined ? {} : { seed: deterministicSeed }),
       // 同 chat/completions: 默认从 ctx 派生 (deriveDefaultMaxTokens)
       max_output_tokens: maxOutputTokens ?? provider.maxOutputTokens ?? deriveDefaultMaxTokens(provider),
       input: [
         { role: "system", content: [{ type: "input_text", text: systemText }] },
         { role: "user", content: userContent },
       ],
-      // /responses endpoint 的 schema 约束字段叫 text.format, 跟 chat/completions 的
-      // response_format 形态不同 (本期没主分析跑 reasoning 模型场景, 暂不映射)。
-      // 调用方传 responseFormat 时这里忽略, 避免在不支持的端点发生错误。
+      // Responses API 的结构化输出字段是 text.format, 与 chat/completions
+      // 的 response_format 不同。responseFormat 本身已经是 Responses 所需的
+      // { type, name?, schema?, strict? } 形态, 必须原样嵌入 format。
+      ...(responseFormat ? { text: { format: responseFormat } } : {}),
     };
-    void responseFormat;
     const response = await fetchWithTransientRetry(endpoint, {
       method: "POST",
       signal,
@@ -376,6 +393,7 @@ async function callOpenAIChatCompletions(provider, systemText, userText, imageDa
     systemText,
     userText,
     imageDataUrls,
+    seed: options?.seed,
     maxTokens: options?.maxTokens,
     responseFormat: options?.responseFormat,
     enableThinking: options?.enableThinking,
@@ -389,6 +407,7 @@ async function callOpenAIResponses(provider, systemText, userText, imageDataUrls
     systemText,
     userText,
     imageDataUrls,
+    seed: options?.seed,
     maxOutputTokens: options?.maxOutputTokens ?? options?.maxTokens,
     responseFormat: options?.responseFormat,
     signal: handle?.abortController?.signal,
