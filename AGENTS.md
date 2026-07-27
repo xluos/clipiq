@@ -33,6 +33,7 @@ DESIGN.md 是本项目设计系统的 source of truth,采用 Google Stitch 的 [
 
 具体约束:
 
+- **组件库**:新增或优化交互组件时,优先复用仓库 `components/ui/*` 中的 shadcn 组件,不要直接使用浏览器原生的 `select` / `dialog` 等控件,避免不同平台的默认样式和交互与产品不一致。现有 shadcn 组件无法覆盖需求时,先基于对应 Radix / Base UI primitive 在 `components/ui/*` 补齐统一封装;只有原生控件确有必要时才例外使用。
 - **颜色**:使用 `colors.*` 定义的 token,不要引入文件外的 hex。Indigo(`tertiary` / `accent-*`)只用于 primary CTA / 当前节点高亮 / active state,不做装饰。状态色(`ok` / `warn` / `error` / `danger`)的 `-soft` 变体用于填充,bare 变体用于文字和小标记。
 - **字体**:body 类用系统 sans;时间戳、模型名、端口、文件名、评分、hex 这类&ldquo;可复制粘贴&rdquo;的值用 monospace(`label-*` / `data-*`)。这种 sans+mono 的混排是产品的视觉签名,不要随意打破。
 - **间距**:8px 网格(允许 4px 半步)。padding / gap / margin 一律是 4 的倍数。

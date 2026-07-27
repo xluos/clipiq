@@ -3,6 +3,13 @@
 // ShotList 双栏: 视频预览 + 镜头索引
 
 import { type FunctionComponent, type ReactNode, useMemo, useState } from "react";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { useApp } from "../AppContext";
 import type { AppLocation, Person, Video, Shot } from "../types";
 import {
@@ -503,18 +510,38 @@ const LibrarySelect: FunctionComponent<{
   value: string;
   options: Array<[string, string]>;
   onChange: (value: string) => void;
-}> = ({ ariaLabel, value, options, onChange }) => (
-  <select
-    aria-label={ariaLabel}
-    value={value}
-    onChange={(event) => onChange(event.target.value)}
-    className="h-7 max-w-40 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-[11.5px] text-slate-700 dark:text-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-200 dark:focus:ring-indigo-900/40"
-  >
-    {options.map(([optionValue, label]) => (
-      <option key={optionValue || "__all__"} value={optionValue}>{label}</option>
-    ))}
-  </select>
-);
+}> = ({ ariaLabel, value, options, onChange }) => {
+  const allValue = "__all__";
+
+  return (
+    <Select
+      value={value || allValue}
+      onValueChange={(nextValue) => onChange(nextValue === allValue ? "" : nextValue)}
+    >
+      <SelectTrigger
+        aria-label={ariaLabel}
+        size="sm"
+        className="w-auto min-w-28 max-w-44 border-slate-200 bg-white px-2.5 text-[11.5px] text-slate-700 shadow-none hover:bg-slate-50 data-[state=open]:border-indigo-200 data-[state=open]:bg-indigo-50 data-[state=open]:text-indigo-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:data-[state=open]:border-indigo-800/50 dark:data-[state=open]:bg-indigo-950/40 dark:data-[state=open]:text-indigo-300"
+      >
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent
+        position="item-aligned"
+        className="min-w-40 border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+      >
+        {options.map(([optionValue, label]) => (
+          <SelectItem
+            key={optionValue || allValue}
+            value={optionValue || allValue}
+            className="text-[12px] focus:bg-slate-100 focus:text-slate-900 data-[state=checked]:bg-indigo-50 data-[state=checked]:text-indigo-700 dark:focus:bg-slate-800 dark:focus:text-slate-100 dark:data-[state=checked]:bg-indigo-950/40 dark:data-[state=checked]:text-indigo-300"
+          >
+            {label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+};
 
 function EmptyLibrary({ onUpload }: { onUpload: () => void }) {
   return (
