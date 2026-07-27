@@ -97,10 +97,14 @@ export function planAutomaticPersonMerges(input: {
   appearances: PersonAppearanceEvidence[];
   differentPersonPairs: Array<{ leftPersonId: string; rightPersonId: string }>;
   policy: PersonMatchPolicy;
+  mergeableSourcePersonIds?: string[];
 }): AutomaticPersonMerge[] {
   const activePeople = input.people.filter((person) => person.status !== "merged");
   const activePersonIds = new Set(activePeople.map((person) => person.id));
   const peopleById = new Map(activePeople.map((person) => [person.id, person]));
+  const mergeableSources = input.mergeableSourcePersonIds
+    ? new Set(input.mergeableSourcePersonIds)
+    : undefined;
   const exemplars = buildExemplars(
     input.appearances,
     activePersonIds,
@@ -190,9 +194,16 @@ export function planAutomaticPersonMerges(input: {
       continue;
     }
     const other = peopleById.get(match.personId)!;
+    const personMergeable = mergeableSources?.has(person.id) ?? true;
+    const otherMergeable = mergeableSources?.has(other.id) ?? true;
+    if (!personMergeable && !otherMergeable) continue;
     const personCount = exemplarGroups.get(person.id)?.length || 0;
     const otherCount = exemplarGroups.get(other.id)?.length || 0;
-    const target = person.status === "confirmed"
+    const target = personMergeable !== otherMergeable
+      ? personMergeable
+        ? other
+        : person
+      : person.status === "confirmed"
       ? person
       : other.status === "confirmed"
         ? other

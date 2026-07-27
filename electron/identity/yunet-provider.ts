@@ -7,9 +7,10 @@ import type {
   FaceFrameAnalysis,
 } from "./face-analysis-provider";
 import {
-  SFACE_EMBEDDING_MODEL_ID,
+  SFACE_EMBEDDING_DESCRIPTOR,
   SFaceEmbedder,
 } from "./sface-embedder";
+import type { FaceEmbeddingProvider } from "./face-embedding-provider";
 
 type OrtModule = typeof import("onnxruntime-node");
 type OrtSession = import("onnxruntime-node").InferenceSession;
@@ -20,6 +21,7 @@ type YuNetRawOutputs = Record<string, ArrayLike<number>>;
 export type YuNetProviderOptions = {
   modelPath: string;
   embeddingModelPath?: string;
+  embeddingProvider?: FaceEmbeddingProvider;
   minimumEmbeddingQuality?: number;
   scoreThreshold?: number;
   nmsThreshold?: number;
@@ -79,14 +81,7 @@ export const YUNET_PROVIDER_DESCRIPTOR: FaceAnalysisProviderDescriptor = {
   }],
 };
 
-export const SFACE_MODEL_DESCRIPTOR = {
-  id: SFACE_EMBEDDING_MODEL_ID,
-  role: "embedding" as const,
-  version: "2021dec",
-  sourceUrl: "https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface",
-  licenseName: "Apache-2.0",
-  productionUse: "allowed" as const,
-};
+export const SFACE_MODEL_DESCRIPTOR = SFACE_EMBEDDING_DESCRIPTOR;
 
 function clamp(value: number, minimum: number, maximum: number): number {
   return Math.max(minimum, Math.min(maximum, value));
@@ -314,14 +309,17 @@ export class YuNetFaceAnalysisProvider implements FaceAnalysisProvider {
   readonly descriptor: FaceAnalysisProviderDescriptor;
   private readonly options: Required<Omit<
     YuNetProviderOptions,
-    "embeddingModelPath" | "minimumEmbeddingQuality"
+    "embeddingModelPath" | "embeddingProvider" | "minimumEmbeddingQuality"
   >> & {
     minimumEmbeddingQuality: number;
   };
   private sessionPromise?: Promise<OrtSession>;
-  private readonly embedder?: SFaceEmbedder;
+  private readonly embedder?: FaceEmbeddingProvider;
 
   constructor(options: YuNetProviderOptions) {
+    if (options.embeddingModelPath && options.embeddingProvider) {
+      throw new Error("YuNet 不能同时配置 embeddingModelPath 和 embeddingProvider");
+    }
     this.options = {
       modelPath: options.modelPath,
       scoreThreshold: options.scoreThreshold ?? 0.7,
@@ -331,19 +329,20 @@ export class YuNetFaceAnalysisProvider implements FaceAnalysisProvider {
       inputHeight: options.inputHeight ?? 640,
       minimumEmbeddingQuality: options.minimumEmbeddingQuality ?? 0.5,
     };
-    this.embedder = options.embeddingModelPath
-      ? new SFaceEmbedder(options.embeddingModelPath)
-      : undefined;
+    this.embedder = options.embeddingProvider
+      || (options.embeddingModelPath
+        ? new SFaceEmbedder(options.embeddingModelPath)
+        : undefined);
     this.descriptor = this.embedder
       ? {
         ...YUNET_PROVIDER_DESCRIPTOR,
-        id: "yunet-sface-onnxruntime",
-        version: "2023mar+2021dec",
+        id: `yunet-${this.embedder.descriptor.id}-onnxruntime`,
+        version: `2023mar+${this.embedder.descriptor.version || "unknown"}`,
         capabilities: {
           ...YUNET_PROVIDER_DESCRIPTOR.capabilities,
           embedding: true,
         },
-        models: [...YUNET_PROVIDER_DESCRIPTOR.models, SFACE_MODEL_DESCRIPTOR],
+        models: [...YUNET_PROVIDER_DESCRIPTOR.models, this.embedder.descriptor],
       }
       : YUNET_PROVIDER_DESCRIPTOR;
   }
@@ -434,7 +433,7 @@ export class YuNetFaceAnalysisProvider implements FaceAnalysisProvider {
         const detection = toDetection(face, index, frame, image.width, image.height);
         if (this.embedder && detection.quality >= this.options.minimumEmbeddingQuality) {
           detection.embedding = {
-            modelId: SFACE_EMBEDDING_MODEL_ID,
+            modelId: this.embedder.descriptor.id,
             vector: await this.embedder.embed(
               image.data,
               image.width,

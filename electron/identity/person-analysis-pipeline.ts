@@ -197,6 +197,7 @@ export async function runPersonAppearanceAnalysis(
         appearances: repository.listAppearanceEvidence(),
         differentPersonPairs: repository.listDifferentPersonPairs(),
         policy: clusterPolicy,
+        mergeableSourcePersonIds: identity.people.map((person) => person.id),
       });
       if (merges.length === 0) break;
       const merged = repository.mergePeopleAutomatically(merges);

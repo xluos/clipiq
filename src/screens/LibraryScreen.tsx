@@ -4,7 +4,7 @@
 
 import { type FunctionComponent, type ReactNode, useMemo, useState } from "react";
 import { useApp } from "../AppContext";
-import type { AppLocation, Video, Shot } from "../types";
+import type { AppLocation, Person, Video, Shot } from "../types";
 import {
   Folder,
   Upload as UploadIcon,
@@ -15,6 +15,7 @@ import {
   Plus,
   Play,
   Sparkles,
+  UserRound,
 } from "lucide-react";
 import { PeopleManager } from "../components/PeopleManager";
 import {
@@ -23,6 +24,14 @@ import {
   type AutoRoughCutProgress,
 } from "../lib/auto-rough-cut-workflow";
 import type { SelectedVideoDirectory } from "../electron-api";
+import { queryClient } from "../queries/client";
+import { IDENTITY_QUERY_KEY, useIdentityEvidence } from "../queries/identity";
+import {
+  appearancesInShot,
+  assetContentTitle,
+  latestAnalysisSummary,
+  personIdsInVideo,
+} from "../lib/library-analysis-view";
 
 export function LibraryScreen() {
   const { currentLocation } = useApp();
@@ -44,13 +53,23 @@ function setActiveAssetId(id: string | null) {
   } catch { /* noop */ }
 }
 
+async function refreshLibraryAnalysisData() {
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: ["videos"] }),
+    queryClient.invalidateQueries({ queryKey: ["shots"] }),
+    queryClient.invalidateQueries({ queryKey: ["analyses"] }),
+    queryClient.invalidateQueries({ queryKey: IDENTITY_QUERY_KEY }),
+  ]);
+}
+
 // ─────────────────────────────────────────────────────────────
 // list
 
 const ASSET_TAG_OPTIONS = ["采访", "主拍", "B-roll", "空镜", "动画"];
 
 function LibraryListScreen() {
-  const { projects, setLocation, shotsByAsset } = useApp();
+  const { projects, setLocation, shotsByAsset, analysesByVideo } = useApp();
+  const identityEvidence = useIdentityEvidence();
   const [tab, setTab] = useState<"all" | "unused" | "used" | "favorite">("all");
   const [view, setView] = useState<"assets" | "people">("assets");
   const [tagFilter, setTagFilter] = useState<string | null>(null);
@@ -68,13 +87,21 @@ function LibraryListScreen() {
       if (tagFilter && !(a.tags || []).includes(tagFilter)) return false;
       if (query) {
         const q = query.toLowerCase();
-        if (!a.title.toLowerCase().includes(q) && !(a.tags || []).some((t) => t.toLowerCase().includes(q))) {
+        const shots = shotsByAsset[a.id] || a.shots || [];
+        const searchable = [
+          a.title,
+          assetContentTitle(a, shots),
+          latestAnalysisSummary(analysesByVideo[a.id]),
+          ...shots.map((shot) => shot.description),
+          ...(a.tags || []),
+        ].filter(Boolean).join(" ").toLowerCase();
+        if (!searchable.includes(q)) {
           return false;
         }
       }
       return true;
     });
-  }, [assets, tab, tagFilter, query, shotsByAsset]);
+  }, [assets, tab, tagFilter, query, shotsByAsset, analysesByVideo]);
 
   const uploadLoc: AppLocation = { module: "library", screen: "upload" };
   const shotListLoc: AppLocation = { module: "library", screen: "shot-list" };
@@ -156,6 +183,11 @@ function LibraryListScreen() {
                   key={a.id}
                   asset={a}
                   shots={shotsByAsset[a.id] || a.shots || []}
+                  summary={latestAnalysisSummary(analysesByVideo[a.id])}
+                  personCount={personIdsInVideo(
+                    a.id,
+                    identityEvidence.data?.appearances || [],
+                  ).length}
                   onClick={() => {
                     setActiveAssetId(a.id);
                     setLocation(shotListLoc);
@@ -204,8 +236,24 @@ function EmptyLibrary({ onUpload }: { onUpload: () => void }) {
   );
 }
 
-const AssetCard: FunctionComponent<{ asset: Video; shots: Shot[]; onClick: () => void }> = ({ asset, shots, onClick }) => {
+const AssetCard: FunctionComponent<{
+  asset: Video;
+  shots: Shot[];
+  summary?: string;
+  personCount: number;
+  onClick: () => void;
+}> = ({ asset, shots, summary, personCount, onClick }) => {
   const shotCount = shots.length;
+  const displayTitle = assetContentTitle(asset, shots);
+  const contentSummary = summary || shots[0]?.description;
+  const analyzed = asset.status === "completed" && shotCount > 0;
+  const statusLabel = analyzed
+    ? "已分析"
+    : asset.status === "analyzing"
+      ? "分析中"
+      : asset.status === "interrupted"
+        ? "已中断"
+        : "待分析";
   return (
     <button
       onClick={onClick}
@@ -218,11 +266,33 @@ const AssetCard: FunctionComponent<{ asset: Video; shots: Shot[]; onClick: () =>
         <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/70 text-white font-mono text-[10px]">
           {formatDuration(asset.durationSec)}
         </span>
+        <span className={`absolute left-1.5 top-1.5 px-1.5 py-0.5 rounded text-[10px] font-medium ${
+          analyzed
+            ? "bg-emerald-50 text-emerald-700"
+            : asset.status === "analyzing"
+              ? "bg-indigo-50 text-indigo-700"
+              : "bg-amber-50 text-amber-700"
+        }`}>
+          {statusLabel}
+        </span>
       </div>
-      <div className="px-2.5 py-2">
-        <div className="text-[12.5px] font-medium text-slate-900 dark:text-slate-100 truncate" title={asset.title}>{asset.title}</div>
+      <div className="px-3 py-3">
+        <div className="text-[13px] font-medium text-slate-900 dark:text-slate-100 line-clamp-2 leading-snug" title={displayTitle}>
+          {displayTitle}
+        </div>
+        {displayTitle !== asset.title && (
+          <div className="mt-1 text-[10px] font-mono text-slate-400 dark:text-slate-500 truncate" title={asset.title}>
+            {asset.title}
+          </div>
+        )}
+        {contentSummary && (
+          <p className="mt-2 text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-400 line-clamp-2" title={contentSummary}>
+            {contentSummary}
+          </p>
+        )}
         <div className="mt-1 flex items-center gap-1.5 text-[10.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">
           <span>{shotCount} 镜头</span>
+          <span>· {personCount} 人</span>
           {asset.updatedAt && <span>· {formatDate(asset.updatedAt)}</span>}
         </div>
         {(asset.tags?.length ?? 0) > 0 && (
@@ -247,7 +317,6 @@ function LibraryUploadScreen() {
     setLocation,
     setProjects,
     setActiveProjectId,
-    setShotsForAsset,
     upsertSession,
   } = useApp();
   const backToList: AppLocation = { module: "library", screen: "list" };
@@ -281,11 +350,12 @@ function LibraryUploadScreen() {
         },
         { onProgress: setAutoProgress },
       );
-      setProjects((current) => {
+      queryClient.setQueryData<Video[]>(["videos", {}], (current = []) => {
         return [...result.videos, ...current.filter((video) =>
           !result.videos.some((next) => next.id === video.id)
         )];
       });
+      await refreshLibraryAnalysisData();
       upsertSession(result.session);
       try {
         window.sessionStorage.setItem(
@@ -375,21 +445,17 @@ function LibraryUploadScreen() {
       setActiveProjectId(id);
       setActiveAssetId(id);
 
-      // 真分镜: ffmpeg scenedetect 切镜头边界,落库
-      setBusy("ffmpeg 分镜中...");
-      try {
-        const result = await window.videoAnalyzer.analyzeVideoShots?.({
-          videoId: id,
-          filePath: video.filePath,
-          durationSec: video.durationSec,
-        });
-        if (result?.shots) {
-          setShotsForAsset(id, result.shots);
-        }
-      } catch (e) {
-        // 分镜失败不阻塞,用户可以在 ShotList 里点 "重新分镜"
-        console.warn("analyzeAssetShots failed:", e);
+      setBusy("分析素材内容...");
+      const analysis = await window.videoAnalyzer.analyzeVideo({
+        videoId: id,
+        pipelineId: "builtin-pipeline",
+      });
+      if (analysis.status !== "completed") {
+        throw new Error(
+          analysis.errorMessage || `素材分析状态：${analysis.status}`,
+        );
       }
+      await refreshLibraryAnalysisData();
       setBusy("");
       setLocation({ module: "library", screen: "shot-list" });
     } catch (e) {
@@ -621,12 +687,14 @@ const SHOT_KIND_LABEL: Record<string, string> = {
 };
 
 function ShotListScreen() {
-  const { projects, shotsByAsset, setLocation, setShotsForAsset } = useApp();
+  const { projects, shotsByAsset, setLocation } = useApp();
+  const identityEvidence = useIdentityEvidence();
   const id = activeAssetId();
   const asset = projects.find((p) => p.id === id && p.videoRole === "asset");
   const shots = (id && shotsByAsset[id]) || asset?.shots || [];
   const [selectedIdx, setSelectedIdx] = useState(0);
-  const [reanalyzing, setReanalyzing] = useState(false);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [analysisError, setAnalysisError] = useState("");
 
   const backToList: AppLocation = { module: "library", screen: "list" };
 
@@ -644,27 +712,49 @@ function ShotListScreen() {
     );
   }
 
-  // 真分镜 — ffmpeg scenedetect
-  const reanalyzeShots = async () => {
-    if (!asset.localPath) return;
-    setReanalyzing(true);
+  const analyzeAsset = async () => {
+    if (!window.videoAnalyzer?.analyzeVideo) return;
+    setAnalyzing(true);
+    setAnalysisError("");
     try {
-      const result = await window.videoAnalyzer?.analyzeVideoShots?.({
+      const result = await window.videoAnalyzer.analyzeVideo({
         videoId: asset.id,
-        filePath: (asset as any).localFilePath || (asset as any).localPath,
-        durationSec: asset.durationSec,
+        pipelineId: "builtin-pipeline",
       });
-      if (result?.shots) {
-        setShotsForAsset(asset.id, result.shots);
-        setSelectedIdx(0);
+      if (result.status !== "completed") {
+        throw new Error(result.errorMessage || `分析状态：${result.status}`);
       }
+      await refreshLibraryAnalysisData();
+      setSelectedIdx(0);
     } catch (e) {
-      console.warn("reanalyzeShots failed:", e);
+      setAnalysisError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAnalyzing(false);
     }
-    setReanalyzing(false);
   };
 
   const sel = shots[selectedIdx];
+  const videoAppearances = (identityEvidence.data?.appearances || [])
+    .filter((appearance) => appearance.videoId === asset.id);
+  const peopleById = new Map(
+    (identityEvidence.data?.people || []).map((person) => [person.id, person]),
+  );
+  const peopleForShot = (shot: Shot | undefined): Person[] => {
+    if (!shot) return [];
+    const personIds = new Set(
+      appearancesInShot(shot, videoAppearances)
+        .map((appearance) => appearance.personId)
+        .filter((personId): personId is string => Boolean(personId)),
+    );
+    return [...personIds].map((personId) =>
+      peopleById.get(personId) || {
+        id: personId,
+        status: "auto",
+      }
+    );
+  };
+  const selectedPeople = peopleForShot(sel);
+  const displayTitle = assetContentTitle(asset, shots);
 
   return (
     <div className="flex-1 flex flex-col bg-slate-50 dark:bg-[#0A0A0B] overflow-hidden">
@@ -677,9 +767,18 @@ function ShotListScreen() {
           素材库
         </button>
         <div className="w-px h-4 bg-slate-200 dark:bg-slate-800" />
-        <h1 className="text-[14px] font-semibold tracking-tight text-slate-900 dark:text-slate-100 truncate max-w-xl">{asset.title}</h1>
+        <div className="min-w-0">
+          <h1 className="text-[14px] font-semibold tracking-tight text-slate-900 dark:text-slate-100 truncate max-w-xl">
+            {displayTitle}
+          </h1>
+          {displayTitle !== asset.title && (
+            <div className="text-[9.5px] font-mono text-slate-400 dark:text-slate-500 truncate max-w-xl">
+              {asset.title}
+            </div>
+          )}
+        </div>
         <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-          {formatDuration(asset.durationSec)} · {shots.length} 镜头
+          {formatDuration(asset.durationSec)} · {shots.length} 镜头 · {personIdsInVideo(asset.id, videoAppearances).length} 人
         </span>
         <div className="flex-1" />
         <button className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-[12.5px] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">
@@ -736,69 +835,128 @@ function ShotListScreen() {
           {shots.length === 0 ? (
             <div className="rounded-md border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/40 p-5 text-center">
               <p className="text-[12.5px] text-slate-600 dark:text-slate-400 leading-relaxed">
-                这条素材还没分镜。
-                <br />
-                <span className="text-[10.5px] font-mono tracking-wider uppercase">ffmpeg scenedetect 切镜头边界</span>
+                这条素材还未完成内容分析。
               </p>
               <button
-                onClick={reanalyzeShots}
-                disabled={reanalyzing || !asset.localPath}
-                className="mt-3 inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-[12.5px] border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                onClick={analyzeAsset}
+                disabled={analyzing || !window.videoAnalyzer?.analyzeVideo}
+                className="mt-3 inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[12.5px] disabled:opacity-50"
               >
                 <Sparkles className="w-3 h-3" strokeWidth={1.5} />
-                {reanalyzing ? "分镜中..." : "重新分镜"}
+                {analyzing ? "分析中..." : "分析素材"}
               </button>
+              {analysisError && (
+                <p className="mt-3 text-[11.5px] text-red-600 dark:text-red-400">
+                  {analysisError}
+                </p>
+              )}
             </div>
           ) : (
-            <ul className="space-y-1.5">
-              {shots.map((s, i) => {
-                const active = selectedIdx === i;
-                return (
-                  <li key={s.id}>
-                    <button
-                      onClick={() => setSelectedIdx(i)}
-                      className={`w-full text-left rounded-lg p-2.5 border ${
-                        active
-                          ? "bg-white dark:bg-slate-900 border-indigo-500 ring-2 ring-indigo-100 dark:ring-indigo-900/30"
-                          : "border-transparent hover:bg-slate-100 dark:hover:bg-slate-800/40"
-                      }`}
-                    >
-                      <div className="flex gap-2.5">
-                        <div className="w-[66px] h-[38px] rounded bg-slate-300 dark:bg-slate-700 shrink-0 grid place-items-center text-slate-500 text-[10px]">
-                          {s.thumbnailUrl ? (
-                            <img src={s.thumbnailUrl} alt={`s${s.shotIndex}`} className="w-full h-full object-cover rounded" />
-                          ) : (
-                            <Play className="w-3 h-3" strokeWidth={1.5} />
-                          )}
-                        </div>
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
-                              #{String(s.shotIndex).padStart(2, "0")}
-                            </span>
-                            {s.shotType && (
-                              <span className="text-[10px] font-mono tracking-wider uppercase px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
-                                {SHOT_KIND_LABEL[s.shotType] || s.shotType.toUpperCase()}
-                              </span>
+            <>
+              {sel && (
+                <section className="mb-4 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-3">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
+                      镜头 #{String(sel.shotIndex).padStart(2, "0")} · {formatTimeRange(sel.startSec, sel.endSec)}
+                    </span>
+                    {selectedPeople.length > 0 && (
+                      <span className="ml-auto inline-flex items-center gap-1 text-[10.5px] text-slate-500 dark:text-slate-400">
+                        <UserRound className="w-3 h-3" strokeWidth={1.5} />
+                        {selectedPeople.length} 人
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-2 text-[12.5px] leading-relaxed text-slate-800 dark:text-slate-200">
+                    {sel.description}
+                  </p>
+                  {sel.subtitleText && (
+                    <div className="mt-3">
+                      <div className="text-[10px] font-mono tracking-wider text-slate-400">字幕</div>
+                      <p className="mt-1 text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-400">
+                        {sel.subtitleText}
+                      </p>
+                    </div>
+                  )}
+                  {sel.audioSummary && (
+                    <div className="mt-3">
+                      <div className="text-[10px] font-mono tracking-wider text-slate-400">声音</div>
+                      <p className="mt-1 text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-400">
+                        {sel.audioSummary}
+                      </p>
+                    </div>
+                  )}
+                  {selectedPeople.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 mt-3">
+                      {selectedPeople.map((person) => (
+                        <span
+                          key={person.id}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10.5px] text-slate-600 dark:text-slate-300"
+                        >
+                          <UserRound className="w-3 h-3" strokeWidth={1.5} />
+                          {person.displayName || `人物 ${person.id.slice(-4)}`}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
+              <ul className="space-y-1.5">
+                {shots.map((s, i) => {
+                  const active = selectedIdx === i;
+                  const shotPeople = peopleForShot(s);
+                  return (
+                    <li key={s.id}>
+                      <button
+                        onClick={() => setSelectedIdx(i)}
+                        className={`w-full text-left rounded-lg p-2.5 border ${
+                          active
+                            ? "bg-white dark:bg-slate-900 border-indigo-500 ring-2 ring-indigo-100 dark:ring-indigo-900/30"
+                            : "border-transparent hover:bg-slate-100 dark:hover:bg-slate-800/40"
+                        }`}
+                      >
+                        <div className="flex gap-2.5">
+                          <div className="w-[66px] h-[38px] rounded bg-slate-300 dark:bg-slate-700 shrink-0 grid place-items-center text-slate-500 text-[10px]">
+                            {s.thumbnailUrl ? (
+                              <img src={s.thumbnailUrl} alt={`s${s.shotIndex}`} className="w-full h-full object-cover rounded" />
+                            ) : (
+                              <Play className="w-3 h-3" strokeWidth={1.5} />
                             )}
-                            <span className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400 ml-auto">
-                              {formatTimeRange(s.startSec, s.endSec)}
-                            </span>
-                            {s.isFavorite && <Star className="w-3 h-3 text-amber-500" strokeWidth={1.5} fill="currentColor" />}
                           </div>
-                          <p className="mt-1 text-[12.5px] leading-relaxed text-slate-700 dark:text-slate-300 line-clamp-2">{s.description}</p>
-                          {s.usageTags.length > 0 && (
-                            <div className="mt-1 text-[10.5px] font-mono tracking-wider text-indigo-600 dark:text-indigo-400">
-                              用途 · {s.usageTags.join(" / ")}
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
+                                #{String(s.shotIndex).padStart(2, "0")}
+                              </span>
+                              {s.shotType && (
+                                <span className="text-[10px] font-mono tracking-wider uppercase px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+                                  {SHOT_KIND_LABEL[s.shotType] || s.shotType.toUpperCase()}
+                                </span>
+                              )}
+                              {shotPeople.length > 0 && (
+                                <span className="inline-flex items-center gap-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                                  <UserRound className="w-2.5 h-2.5" strokeWidth={1.5} />
+                                  {shotPeople.length}
+                                </span>
+                              )}
+                              <span className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400 ml-auto">
+                                {formatTimeRange(s.startSec, s.endSec)}
+                              </span>
+                              {s.isFavorite && <Star className="w-3 h-3 text-amber-500" strokeWidth={1.5} fill="currentColor" />}
                             </div>
-                          )}
+                            <p className="mt-1 text-[12.5px] leading-relaxed text-slate-700 dark:text-slate-300 line-clamp-2">{s.description}</p>
+                            {s.usageTags.length > 0 && (
+                              <div className="mt-1 text-[10.5px] font-mono tracking-wider text-indigo-600 dark:text-indigo-400">
+                                用途 · {s.usageTags.join(" / ")}
+                              </div>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
           )}
         </aside>
       </div>

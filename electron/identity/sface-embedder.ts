@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import type { FaceEmbeddingProvider } from "./face-embedding-provider";
 
 type OrtModule = typeof import("onnxruntime-node");
 type OrtSession = import("onnxruntime-node").InferenceSession;
@@ -15,6 +16,14 @@ export type SFacePreparedInput = {
 };
 
 export const SFACE_EMBEDDING_MODEL_ID = "opencv-zoo-sface-2021dec";
+export const SFACE_EMBEDDING_DESCRIPTOR = {
+  id: SFACE_EMBEDDING_MODEL_ID,
+  role: "embedding" as const,
+  version: "2021dec",
+  sourceUrl: "https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface",
+  licenseName: "Apache-2.0",
+  productionUse: "allowed" as const,
+};
 
 export const SFACE_REFERENCE_LANDMARKS: readonly PixelLandmark[] = [
   { x: 38.2946, y: 51.6963 },
@@ -181,7 +190,8 @@ function normalizeEmbedding(values: ArrayLike<number>): number[] {
   return Array.from(values, (value) => Number(value) / norm);
 }
 
-export class SFaceEmbedder {
+export class SFaceEmbedder implements FaceEmbeddingProvider {
+  readonly descriptor = SFACE_EMBEDDING_DESCRIPTOR;
   private sessionPromise?: Promise<OrtSession>;
 
   constructor(private readonly modelPath: string) {}

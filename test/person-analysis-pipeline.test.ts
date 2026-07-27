@@ -283,15 +283,33 @@ describe("人物分析编排", () => {
     });
   });
 
-  it("分析落库后自动整理完整人物库并返回合并数量", async () => {
+  it("只自动整理本次新建人物，存量人物之间不直接写合并", async () => {
     const mergePeopleAutomatically = vi.fn()
       .mockReturnValueOnce(1)
       .mockReturnValue(0);
+    let writtenPeople: Array<{ id: string; status: "auto" }> = [];
+    let writtenAppearances: Array<{
+      id: string;
+      personId?: string;
+      videoId: string;
+      trackId: string;
+      startSec: number;
+      endSec: number;
+      confidence: number;
+      source: "face_track";
+      embeddingModel?: string;
+      embeddingQuality?: number;
+      embedding?: number[];
+    }> = [];
     const repository = {
-      replaceEvidenceForVideo: vi.fn(),
+      replaceEvidenceForVideo: vi.fn((_videoId, batch) => {
+        writtenPeople = batch.people || [];
+        writtenAppearances = batch.appearances || [];
+      }),
       listPeople: () => [
         { id: "person-a", status: "auto" as const },
         { id: "person-b", status: "auto" as const },
+        ...writtenPeople,
       ],
       listAppearanceEvidence: () => [
         {
@@ -318,8 +336,9 @@ describe("人物分析编排", () => {
           source: "face_track" as const,
           embeddingModel: "face-v1",
           embeddingQuality: 0.9,
-          embedding: [0.8, 0.6],
+          embedding: [0.995, 0.1],
         },
+        ...writtenAppearances,
       ],
       listDifferentPersonPairs: () => [],
       mergePeopleAutomatically,
@@ -327,7 +346,28 @@ describe("人物分析编排", () => {
     const result = await runPersonAppearanceAnalysis({
       videoId: "video-a",
       frames: [inputFrame],
-      provider: provider([{ frame: inputFrame, detections: [] }]),
+      provider: provider([{
+        frame: inputFrame,
+        detections: [{
+          detectionId: "face-new",
+          bbox: { x: 0.1, y: 0.2, width: 0.2, height: 0.3 },
+          confidence: 0.95,
+          quality: 0.9,
+          embedding: { modelId: "face-v1", vector: [1, 0] },
+        }],
+      }], true, {
+        id: "test-embedding-provider",
+        version: "1",
+        capabilities: {
+          detection: true,
+          landmarks: true,
+          embedding: true,
+        },
+        models: [
+          { id: "detector", role: "detection", productionUse: "allowed" },
+          { id: "face-v1", role: "embedding", productionUse: "allowed" },
+        ],
+      }),
       repository,
       usePolicy: { environment: "production" },
     });
@@ -335,9 +375,9 @@ describe("人物分析编排", () => {
     expect(result.automaticallyMergedPersonCount).toBe(1);
     expect(mergePeopleAutomatically).toHaveBeenCalledWith([
       expect.objectContaining({
-        sourcePersonId: expect.any(String),
-        targetPersonId: expect.any(String),
-        similarity: 0.8,
+        sourcePersonId: expect.stringMatching(/^person-auto-/),
+        targetPersonId: "person-a",
+        similarity: 1,
       }),
     ]);
   });
