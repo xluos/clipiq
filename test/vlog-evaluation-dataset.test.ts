@@ -7,6 +7,10 @@ import {
   type VlogEvaluationMediaProbe,
   type VlogEvaluationMaterial,
 } from "../electron/editing/vlog-evaluation-dataset";
+import {
+  parseVlogEvaluationDatasetArgs,
+  probeVlogEvaluationMaterial,
+} from "../scripts/validate-vlog-evaluation-dataset";
 
 function material(
   index: number,
@@ -78,6 +82,17 @@ function probes(
 }
 
 describe("Vlog 真人固定素材集", () => {
+  it("数据集 CLI 拒绝拼错选项和额外 positional", () => {
+    expect(() => parseVlogEvaluationDatasetArgs([
+      "manifest.json",
+      "--verfiy-sha256",
+    ])).toThrow("未知选项");
+    expect(() => parseVlogEvaluationDatasetArgs([
+      "one.json",
+      "two.json",
+    ])).toThrow("只能提供一个");
+  });
+
   it("校验素材数量、总时长、路径、横竖屏、负样本和跨素材人物覆盖", () => {
     const value = manifest();
     const report = validateVlogEvaluationDataset(
@@ -147,6 +162,150 @@ describe("Vlog 真人固定素材集", () => {
     expect(missingNegative.issues).toContainEqual(expect.objectContaining({
       code: "IDENTITY_NEGATIVE_PERSON_MISSING",
     }));
+  });
+
+  it("正式基线可强制冻结工作量、存储类型和媒体 digest", () => {
+    const value = manifest();
+    value.materials = value.materials.map((item, index) => ({
+      ...item,
+      workload: {
+        sizeBytes: 125_000_000,
+        averageBitrateMbps: 16.667,
+        width: item.orientation === "landscape" ? 1920 : 1080,
+        height: item.orientation === "landscape" ? 1080 : 1920,
+        fps: 30,
+        codec: "h264",
+        bitDepth: 8,
+        audioChannels: 2,
+        storageClass: "local_ssd",
+      },
+      sha256: (index + 1).toString(16).padStart(64, "0"),
+    }));
+    const measured = probes(value).map((probe, index) => ({
+      ...probe,
+      sizeBytes: value.materials[index].workload?.sizeBytes,
+      averageBitrateMbps:
+        value.materials[index].workload?.averageBitrateMbps,
+      fps: value.materials[index].workload?.fps,
+      codec: value.materials[index].workload?.codec,
+      bitDepth: value.materials[index].workload?.bitDepth,
+      audioChannels: value.materials[index].workload?.audioChannels,
+      sha256: value.materials[index].sha256,
+    }));
+
+    const report = validateVlogEvaluationDataset(value, measured, {
+      requireFileProbes: true,
+      requireMediaWorkload: true,
+      requireMaterialSha256: true,
+    });
+
+    expect(report.valid).toBe(true);
+    expect(report.stats).toMatchObject({
+      workloadMaterialCount: 10,
+      digestedMaterialCount: 10,
+      declaredTotalBytes: 1_250_000_000,
+      storageClassCounts: { local_ssd: 10 },
+    });
+
+    value.materials[0].workload = {
+      ...value.materials[0].workload!,
+      codec: "hevc",
+      storageClass: "network",
+    };
+    value.materials[0].sha256 = "f".repeat(64);
+    const changed = validateVlogEvaluationDataset(value, measured, {
+      requireFileProbes: true,
+      requireMediaWorkload: true,
+      requireMaterialSha256: true,
+    });
+    const codes = new Set(changed.issues.map((issue) => issue.code));
+
+    expect(changed.valid).toBe(false);
+    expect(codes.has("MATERIAL_WORKLOAD_CODEC_MISMATCH")).toBe(true);
+    expect(codes.has("MATERIAL_SHA256_MISMATCH")).toBe(true);
+  });
+
+  it("正式探测即使进程成功，也拒绝无视频流或缺少关键解码字段", () => {
+    const value = manifest();
+    value.materials = value.materials.map((item) => ({
+      ...item,
+      workload: {
+        sizeBytes: 125_000_000,
+        averageBitrateMbps: 16.667,
+        width: item.orientation === "landscape" ? 1920 : 1080,
+        height: item.orientation === "landscape" ? 1080 : 1920,
+        fps: 30,
+        codec: "h264",
+        bitDepth: 8,
+        storageClass: "local_ssd",
+      },
+    }));
+    const measured = probes(value);
+    measured[0] = {
+      ...measured[0],
+      width: undefined,
+      height: undefined,
+    };
+
+    const report = validateVlogEvaluationDataset(value, measured, {
+      requireFileProbes: true,
+      requireMediaWorkload: true,
+    });
+    const codes = new Set(report.issues.map((issue) => issue.code));
+
+    expect(report.valid).toBe(false);
+    expect(codes.has("MEDIA_VIDEO_STREAM_MISSING")).toBe(true);
+    expect(codes.has("MEDIA_PROBE_FPS_MISSING")).toBe(true);
+    expect(codes.has("MEDIA_PROBE_CODEC_MISSING")).toBe(true);
+    expect(codes.has("MEDIA_PROBE_BIT_DEPTH_MISSING")).toBe(true);
+  });
+
+  it("拒绝 Windows UNC、根路径、盘符相对路径和 ADS 路径", () => {
+    const unsafePaths = [
+      String.raw`\\server\share\clip.mp4`,
+      String.raw`\rooted\clip.mp4`,
+      String.raw`C:relative\clip.mp4`,
+      String.raw`素材\clip.mp4:preview`,
+      "//server/share/clip.mp4",
+      "素材/./clip.mp4",
+      "素材//clip.mp4",
+      "素材/clip.mp4.",
+      "素材/clip.mp4 ",
+      "素材./clip.mp4",
+      "素材/NUL.mp4",
+      "素材/clip?.mp4",
+    ];
+
+    for (const unsafePath of unsafePaths) {
+      const value = manifest();
+      value.materials[0].file = unsafePath;
+      const report = validateVlogEvaluationDataset(
+        value,
+        probes(value),
+        { requireFileProbes: true },
+      );
+
+      expect(
+        report.issues.some((issue) =>
+          issue.code === "MATERIAL_PATH_UNSAFE"
+          && issue.materialKey === "material-1"),
+        unsafePath,
+      ).toBe(true);
+    }
+  });
+
+  it("probe 在文件系统访问前拒绝 Windows 非便携别名", async () => {
+    const probe = await probeVlogEvaluationMaterial(
+      material(1, { file: "素材/clip.mp4." }),
+      process.cwd(),
+      true,
+    );
+
+    expect(probe).toMatchObject({
+      materialKey: "material-1",
+      exists: false,
+      error: "路径不安全，未执行 ffprobe",
+    });
   });
 
   it("缺少真实文件、必要负样本和跨素材人物时明确失败", () => {

@@ -1,5 +1,7 @@
+import path from "node:path";
 import type { PersonAppearance } from "../../src/types";
 import type { IdentityGroundTruthItem } from "./vlog-quality-evaluator";
+import type { CalibrationStorageClass } from "./hardware-calibration";
 
 export type VlogShotRole =
   | "wide"
@@ -43,6 +45,18 @@ export type VlogIdentityLabel = {
   conditions?: VlogIdentityCondition[];
 };
 
+export type VlogEvaluationMaterialWorkload = {
+  sizeBytes: number;
+  averageBitrateMbps: number;
+  width: number;
+  height: number;
+  fps: number;
+  codec: string;
+  bitDepth: number;
+  audioChannels?: number;
+  storageClass: CalibrationStorageClass;
+};
+
 export type VlogEvaluationMaterial = {
   key: string;
   file: string;
@@ -52,6 +66,16 @@ export type VlogEvaluationMaterial = {
   shotRoles: VlogShotRole[];
   traits: VlogMaterialTrait[];
   identities: VlogIdentityLabel[];
+  /**
+   * Frozen M0 workload metadata. It is optional for legacy/identity manifests;
+   * the editorial evaluation runner can require it for a formal baseline.
+   */
+  workload?: VlogEvaluationMaterialWorkload;
+  /**
+   * Full media content digest. Computing it is deliberately opt-in because
+   * fixed datasets can contain tens of GiB.
+   */
+  sha256?: string;
 };
 
 export type VlogEvaluationDatasetManifest = {
@@ -67,9 +91,16 @@ export type VlogEvaluationMediaProbe = {
   absolutePath: string;
   exists: boolean;
   durationSec?: number;
+  sizeBytes?: number;
+  averageBitrateMbps?: number;
   width?: number;
   height?: number;
+  fps?: number;
+  codec?: string;
+  bitDepth?: number;
   hasAudio?: boolean;
+  audioChannels?: number;
+  sha256?: string;
   error?: string;
 };
 
@@ -87,7 +118,11 @@ export type VlogEvaluationDatasetReport = {
   stats: {
     materialCount: number;
     probedMaterialCount: number;
+    workloadMaterialCount: number;
+    digestedMaterialCount: number;
     totalDurationSec: number;
+    declaredTotalBytes: number;
+    storageClassCounts: Partial<Record<CalibrationStorageClass, number>>;
     landscapeCount: number;
     portraitCount: number;
     identityLabelCount: number;
@@ -99,6 +134,14 @@ export type VlogEvaluationDatasetReport = {
 
 export type ValidateVlogEvaluationDatasetOptions = {
   requireFileProbes?: boolean;
+  /**
+   * Limits mandatory file probes to the material keys selected for this run.
+   * Manifest-level workload/SHA declarations are still validated for all
+   * materials.
+   */
+  requiredProbeMaterialKeys?: readonly string[];
+  requireMediaWorkload?: boolean;
+  requireMaterialSha256?: boolean;
 };
 
 export type BuildDatasetIdentityGroundTruthInput = {
@@ -140,8 +183,38 @@ const REQUIRED_IDENTITY_CONDITIONS: VlogIdentityCondition[] = [
   "lighting_change",
 ];
 
+const CALIBRATION_STORAGE_CLASSES: CalibrationStorageClass[] = [
+  "local_ssd",
+  "local_hdd",
+  "external",
+  "network",
+  "unknown",
+];
+
 function finitePositive(value: unknown): value is number {
   return Number.isFinite(value) && Number(value) > 0;
+}
+
+function finitePositiveInteger(value: unknown): value is number {
+  return finitePositive(value) && Number.isInteger(value);
+}
+
+function normalizedCodec(value: unknown): string {
+  return String(value || "").trim().toLocaleLowerCase();
+}
+
+function valuesDiffer(
+  declared: number | undefined,
+  observed: number | undefined,
+  absoluteTolerance = 0,
+  relativeTolerance = 0,
+): boolean {
+  if (!finitePositive(declared) || !finitePositive(observed)) return false;
+  const difference = Math.abs(declared - observed);
+  return difference > Math.max(
+    absoluteTolerance,
+    Math.abs(declared) * relativeTolerance,
+  );
 }
 
 function uniqueStrings(values: unknown): string[] {
@@ -152,12 +225,34 @@ function uniqueStrings(values: unknown): string[] {
   )];
 }
 
-function isRelativeSafePath(value: string): boolean {
-  return Boolean(value)
-    && !value.includes("\0")
-    && !value.startsWith("/")
-    && !/^[A-Za-z]:[\\/]/.test(value)
-    && !value.split(/[\\/]/).includes("..");
+export function isPortableVlogMaterialPath(
+  value: unknown,
+): value is string {
+  if (
+    typeof value !== "string"
+    || !value
+    || value !== value.trim()
+    || /[\u0000-\u001f<>:"|?*]/.test(value)
+    || path.posix.isAbsolute(value)
+    || path.win32.isAbsolute(value)
+  ) {
+    return false;
+  }
+  const parts = value.split(/[\\/]/);
+  return !parts.some((part) => {
+    if (
+      part === ""
+      || part === "."
+      || part === ".."
+      || /[ .]$/.test(part)
+    ) {
+      return true;
+    }
+    const basename = part.normalize("NFC").toLowerCase().split(".", 1)[0];
+    return /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])$/.test(
+      basename,
+    );
+  });
 }
 
 function validFocusBounds(
@@ -234,6 +329,9 @@ export function validateVlogEvaluationDataset(
   }
 
   const probesByKey = new Map(probes.map((probe) => [probe.materialKey, probe]));
+  const requiredProbeMaterialKeys = options.requiredProbeMaterialKeys
+    ? new Set(options.requiredProbeMaterialKeys)
+    : undefined;
   const materialKeys = new Set<string>();
   const traitSet = new Set<string>();
   const personMaterialKeys = new Map<string, Set<string>>();
@@ -246,10 +344,16 @@ export function validateVlogEvaluationDataset(
   let hasChinesePath = false;
   let hasSpacePath = false;
   let probedMaterialCount = 0;
+  let workloadMaterialCount = 0;
+  let digestedMaterialCount = 0;
+  let declaredTotalBytes = 0;
+  const storageClassCounts: Partial<
+    Record<CalibrationStorageClass, number>
+  > = {};
 
   for (const material of materials) {
     const key = String(material?.key || "").trim();
-    const file = String(material?.file || "").trim();
+    const file = String(material?.file || "");
     if (!key) {
       addIssue(issues, "MATERIAL_KEY_MISSING", "error", "素材缺少稳定 key。");
       continue;
@@ -258,12 +362,12 @@ export function validateVlogEvaluationDataset(
       addIssue(issues, "MATERIAL_KEY_DUPLICATE", "error", `素材 key 重复：${key}。`, key);
     }
     materialKeys.add(key);
-    if (!isRelativeSafePath(file)) {
+    if (!isPortableVlogMaterialPath(file)) {
       addIssue(
         issues,
         "MATERIAL_PATH_UNSAFE",
         "error",
-        "素材路径必须相对 manifest，且不能包含 ..。",
+        "素材路径必须是跨平台安全相对路径，且不能使用 Windows 非便携名称。",
         key,
       );
     }
@@ -272,12 +376,59 @@ export function validateVlogEvaluationDataset(
 
     const probe = probesByKey.get(key);
     if (probe) probedMaterialCount += 1;
-    if (options.requireFileProbes && !probe) {
+    if (
+      options.requireFileProbes
+      && (!requiredProbeMaterialKeys || requiredProbeMaterialKeys.has(key))
+      && !probe
+    ) {
       addIssue(issues, "MEDIA_NOT_PROBED", "error", "素材没有文件探测结果。", key);
     } else if (probe && !probe.exists) {
       addIssue(issues, "MEDIA_FILE_MISSING", "error", "素材文件不存在。", key);
     } else if (probe?.error) {
       addIssue(issues, "MEDIA_PROBE_FAILED", "error", `媒体探测失败：${probe.error}`, key);
+    }
+    if (
+      options.requireMediaWorkload
+      && probe
+      && probe.exists
+      && !probe.error
+    ) {
+      if (!finitePositive(probe.width) || !finitePositive(probe.height)) {
+        addIssue(
+          issues,
+          "MEDIA_VIDEO_STREAM_MISSING",
+          "error",
+          "正式基线探测结果缺少有效视频流或视频尺寸。",
+          key,
+        );
+      }
+      if (!finitePositive(probe.fps)) {
+        addIssue(
+          issues,
+          "MEDIA_PROBE_FPS_MISSING",
+          "error",
+          "正式基线探测结果缺少有效 fps。",
+          key,
+        );
+      }
+      if (!normalizedCodec(probe.codec)) {
+        addIssue(
+          issues,
+          "MEDIA_PROBE_CODEC_MISSING",
+          "error",
+          "正式基线探测结果缺少 codec。",
+          key,
+        );
+      }
+      if (!finitePositiveInteger(probe.bitDepth)) {
+        addIssue(
+          issues,
+          "MEDIA_PROBE_BIT_DEPTH_MISSING",
+          "error",
+          "正式基线探测结果缺少有效位深。",
+          key,
+        );
+      }
     }
 
     const durationSec = finitePositive(probe?.durationSec)
@@ -318,6 +469,249 @@ export function validateVlogEvaluationDataset(
         `声明方向 ${material?.orientation || "(缺失)"} 与实测 ${actualOrientation} 不一致。`,
         key,
       );
+    }
+
+    const workload = material?.workload;
+    if (!workload) {
+      if (options.requireMediaWorkload) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_MISSING",
+          "error",
+          "正式基线素材必须冻结文件大小、码率、尺寸、fps、codec、位深和存储类型。",
+          key,
+        );
+      }
+    } else {
+      workloadMaterialCount += 1;
+      if (!finitePositiveInteger(workload.sizeBytes)) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_SIZE_INVALID",
+          "error",
+          "workload.sizeBytes 必须是正整数。",
+          key,
+        );
+      } else {
+        declaredTotalBytes += workload.sizeBytes;
+      }
+      if (!finitePositive(workload.averageBitrateMbps)) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_BITRATE_INVALID",
+          "error",
+          "workload.averageBitrateMbps 必须是正数。",
+          key,
+        );
+      }
+      if (
+        !finitePositiveInteger(workload.width)
+        || !finitePositiveInteger(workload.height)
+      ) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_DIMENSIONS_INVALID",
+          "error",
+          "workload.width / height 必须是正整数。",
+          key,
+        );
+      }
+      if (!finitePositive(workload.fps)) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_FPS_INVALID",
+          "error",
+          "workload.fps 必须是正数。",
+          key,
+        );
+      }
+      if (!normalizedCodec(workload.codec)) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_CODEC_INVALID",
+          "error",
+          "workload.codec 不能为空。",
+          key,
+        );
+      }
+      if (
+        !finitePositiveInteger(workload.bitDepth)
+        || workload.bitDepth < 8
+        || workload.bitDepth > 32
+      ) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_BIT_DEPTH_INVALID",
+          "error",
+          "workload.bitDepth 必须是 8～32 的整数。",
+          key,
+        );
+      }
+      if (
+        workload.audioChannels !== undefined
+        && !finitePositiveInteger(workload.audioChannels)
+      ) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_AUDIO_CHANNELS_INVALID",
+          "error",
+          "workload.audioChannels 必须是正整数。",
+          key,
+        );
+      }
+      if (!CALIBRATION_STORAGE_CLASSES.includes(workload.storageClass)) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_STORAGE_CLASS_INVALID",
+          "error",
+          "workload.storageClass 不受支持。",
+          key,
+        );
+      } else {
+        storageClassCounts[workload.storageClass] =
+          (storageClassCounts[workload.storageClass] || 0) + 1;
+        if (
+          options.requireMediaWorkload
+          && workload.storageClass === "unknown"
+        ) {
+          addIssue(
+            issues,
+            "MATERIAL_WORKLOAD_STORAGE_CLASS_UNRESOLVED",
+            "error",
+            "正式基线不能使用 unknown storageClass。",
+            key,
+          );
+        }
+      }
+
+      if (
+        finitePositive(probe?.sizeBytes)
+        && finitePositive(workload.sizeBytes)
+        && probe.sizeBytes !== workload.sizeBytes
+      ) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_SIZE_MISMATCH",
+          "error",
+          `声明大小 ${workload.sizeBytes} 与实测 ${probe.sizeBytes} 不一致。`,
+          key,
+        );
+      }
+      if (
+        valuesDiffer(
+          workload.averageBitrateMbps,
+          probe?.averageBitrateMbps,
+          0.1,
+          0.01,
+        )
+      ) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_BITRATE_MISMATCH",
+          "error",
+          "声明平均码率与实测结果不一致。",
+          key,
+        );
+      }
+      if (
+        finitePositive(probe?.width)
+        && finitePositive(probe?.height)
+        && (
+          workload.width !== probe.width
+          || workload.height !== probe.height
+        )
+      ) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_DIMENSIONS_MISMATCH",
+          "error",
+          `声明尺寸 ${workload.width}×${workload.height} 与实测 `
+            + `${probe.width}×${probe.height} 不一致。`,
+          key,
+        );
+      }
+      if (valuesDiffer(workload.fps, probe?.fps, 0.01, 0.001)) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_FPS_MISMATCH",
+          "error",
+          `声明 fps ${workload.fps} 与实测 ${probe?.fps} 不一致。`,
+          key,
+        );
+      }
+      if (
+        normalizedCodec(probe?.codec)
+        && normalizedCodec(workload.codec) !== normalizedCodec(probe?.codec)
+      ) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_CODEC_MISMATCH",
+          "error",
+          `声明 codec ${workload.codec} 与实测 ${probe?.codec} 不一致。`,
+          key,
+        );
+      }
+      if (
+        finitePositiveInteger(probe?.bitDepth)
+        && workload.bitDepth !== probe.bitDepth
+      ) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_BIT_DEPTH_MISMATCH",
+          "error",
+          `声明位深 ${workload.bitDepth} 与实测 ${probe?.bitDepth} 不一致。`,
+          key,
+        );
+      }
+      if (
+        finitePositiveInteger(probe?.audioChannels)
+        && workload.audioChannels !== probe.audioChannels
+      ) {
+        addIssue(
+          issues,
+          "MATERIAL_WORKLOAD_AUDIO_CHANNELS_MISMATCH",
+          "error",
+          `声明声道 ${workload.audioChannels ?? "(缺失)"} 与实测 `
+            + `${probe.audioChannels} 不一致。`,
+          key,
+        );
+      }
+    }
+
+    const materialSha256 = String(material?.sha256 || "").trim();
+    if (!materialSha256) {
+      if (options.requireMaterialSha256) {
+        addIssue(
+          issues,
+          "MATERIAL_SHA256_MISSING",
+          "error",
+          "正式基线素材必须保存完整媒体 SHA-256。",
+          key,
+        );
+      }
+    } else if (!/^[a-f0-9]{64}$/i.test(materialSha256)) {
+      addIssue(
+        issues,
+        "MATERIAL_SHA256_INVALID",
+        "error",
+        "素材 sha256 必须是 64 位十六进制。",
+        key,
+      );
+    } else {
+      digestedMaterialCount += 1;
+      if (
+        probe?.sha256
+        && materialSha256.toLocaleLowerCase()
+          !== probe.sha256.toLocaleLowerCase()
+      ) {
+        addIssue(
+          issues,
+          "MATERIAL_SHA256_MISMATCH",
+          "error",
+          "声明 SHA-256 与实测媒体内容不一致。",
+          key,
+        );
+      }
     }
 
     const roles = uniqueStrings(material?.shotRoles);
@@ -480,7 +874,11 @@ export function validateVlogEvaluationDataset(
     stats: {
       materialCount: materials.length,
       probedMaterialCount,
+      workloadMaterialCount,
+      digestedMaterialCount,
       totalDurationSec: Math.round(totalDurationSec * 1_000) / 1_000,
+      declaredTotalBytes,
+      storageClassCounts,
       landscapeCount,
       portraitCount,
       identityLabelCount,

@@ -1,6 +1,6 @@
 # Vlog 真人固定素材集
 
-更新时间：2026-07-24
+更新时间：2026-07-26
 
 ## 目的
 
@@ -32,6 +32,17 @@ npm run vlog:inventory-dataset -- /absolute/path/to/videos /another/path
 也不会从文件名或画面猜测 `eventKey / shotRoles / traits / identities`。
 这些字段必须经人工查看原片后标注。
 
+目录中同时存在代理、成片或缓存时，使用可重复的 basename 过滤参数：
+
+```bash
+npm run vlog:inventory-dataset -- /absolute/path/to/videos \
+  --include-name "DJI_*.MP4" \
+  --exclude-dir "*-cache"
+```
+
+另支持 `--exclude-name <glob>`。报告会保留 `activeFilters`，并输出文件大小、码率、
+fps、codec、位深、声道和 D1～DX / I1～IX 工作量档位。
+
 确定固定子集并填好 manifest 后再运行契约校验：
 
 ```bash
@@ -43,6 +54,19 @@ npm run vlog:validate-dataset -- /absolute/path/to/dataset/manifest.json
 ```bash
 npm run vlog:validate-dataset -- /absolute/path/to/dataset/manifest.json --json
 ```
+
+冻结 M0 正式基线时同时要求逐素材工作量和内容 digest：
+
+```bash
+npm run vlog:validate-dataset -- /absolute/path/to/dataset/manifest.json \
+  --require-workload \
+  --require-sha256 \
+  --verify-sha256
+```
+
+`--require-sha256` 只校验 manifest 已保存 64 位 SHA-256，不会自动重算完整文件散列。
+`--verify-sha256` 会按 manifest 顺序流式读取当前媒体字节并核对 digest，但不会解码画面
+或音频；正式冻结输入时必须使用，后续运行可按已验证 checkpoint 策略决定是否重验。
 
 `identity_bootstrap` 通过文件校验后，可运行生产人物链路评测：
 
@@ -64,8 +88,10 @@ npm run vlog:evaluate-identity-dataset -- /absolute/path/to/dataset/manifest.jso
 - 至少两个不同人物，用于统计错误自动合并。
 - 人物标注时间范围不越过真实素材时长。
 
-声明时长与 `ffprobe` 实测相差超过 1 秒会产生 warning；文件缺失、方向不一致或必需覆盖缺失会判定失败。
-FFprobe 只能验证文件、时长、方向和音轨；模糊、遮挡、相似人物等内容标签仍是人工真值，校验器只保证这些标签在固定集中有明确覆盖。
+声明时长与 `ffprobe` 实测相差超过 1 秒会产生 warning；文件缺失、方向不一致、
+冻结的工作量元数据漂移或必需覆盖缺失会判定失败。FFprobe 可以复核文件、时长、大小、
+码率、尺寸、fps、codec、位深、声道和方向；存储类型以及模糊、遮挡、相似人物等内容标签
+仍是人工/硬件校准真值，校验器只保证这些标签在固定集中有明确覆盖。
 
 ## Manifest 字段
 
@@ -78,6 +104,11 @@ FFprobe 只能验证文件、时长、方向和音轨；模糊、遮挡、相似
 - `shotRoles`：`wide / person / action / detail / reaction`。
 - `traits`：负样本或身份挑战标签。
 - `identities`：人物真值时间段，`personKey` 只在该固定集内使用；多人同框素材必须提供归一化 `focusBounds`。
+- `workload`：冻结 `sizeBytes / averageBitrateMbps / width / height / fps / codec /
+  bitDepth / audioChannels / storageClass`。`storageClass` 使用
+  `local_ssd / local_hdd / external / network / unknown`。
+- `sha256`：完整媒体内容散列；正式 M0 基线要求提供，旧 manifest 和
+  `identity_bootstrap` 可渐进补齐。
 
 人物条件使用：
 
@@ -234,3 +265,19 @@ Reviewer 输出八维 `0–100` 分数、优点、问题和可执行修改指令
 成片评价数据仍用于最终视频的编码、字幕烧录和混音回归；脚本复审用于内容定稿。
 两者职责分离后，评价器不会再把抽样帧数量误当成视频总帧，也不会在脚本尚未渲染
 时对画质、调色、响度或编码质量做无依据评分。
+
+## 2026-07-26 三档素材工作量盘点
+
+使用 `--include-name "DJI_*.MP4"` 只读盘点相机原片，郭庄的 ClipIQ 派生成片、备份和
+Whisper 临时目录均未计入：
+
+| 目录 | 原片 | 总时长 | 大小 | 平均/最高文件平均码率 | 档位 | 探测失败 |
+|---|---:|---:|---:|---:|---|---:|
+| 午潮山 | 20 | 14.0 分钟 | 13.00 GiB | 132.8 / 136.3 Mbps | D3 / I3 | 0 |
+| 郭庄 | 29 | 14.0 分钟 | 11.24 GiB | 115.2 / 117.0 Mbps | D3 / I3 | 0 |
+| 大理 | 112 | 72.0 分钟 | 62.16 GiB | 123.6 / 141.4 Mbps | D3 / IX | 0 |
+
+三个目录均不能直接替代 `full_vlog` 固定集：午潮山和大理没有竖屏；郭庄和大理超过
+20 条；大理同时超过 30 分钟。固定 Dev/Holdout 仍需按事件人工选择 10～20 条子集并
+补齐语义真值。剪辑标注契约和划分规则见
+[`editorial-cases.md`](./editorial-cases.md)。
