@@ -31,6 +31,7 @@
     "prevlog:evaluate-editorial": "node scripts/clean-electron-ts-js.cjs",
     "vlog:evaluate-editorial": "tsx scripts/evaluate-editorial.ts",
     "vlog:evaluate-identity-dataset": "tsx scripts/evaluate-vlog-identity-dataset.ts",
+    "identity:merge-dry-run": "tsx scripts/report-person-auto-merge-dry-run.ts",
     "vlog:probe-editing-app": "tsx scripts/probe-editing-app-environment.ts",
     "vlog:validate-jianying-spike": "tsx scripts/validate-editing-app-spike-report.ts",
     "vlog:export-jianying-draft": "tsx scripts/export-jianying-edit-plan.ts",
