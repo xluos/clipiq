@@ -13,6 +13,7 @@ import type {
   StudioSession,
   Video,
 } from "../types";
+import { ensureVideoAnalyzed } from "./video-analysis-service";
 
 export type AutoRoughCutSettings = {
   mode?: "auto" | "advanced";
@@ -290,10 +291,24 @@ export async function runAutoRoughCutWorkflow(
   let reusedAnalysisCount = 0;
   for (let index = 0; index < importedVideos.length; index += 1) {
     let video = importedVideos[index];
-    const shots = video.status === "completed"
-      ? await api.listShots(video.id)
-      : [];
-    if (video.status === "completed" && shots.length > 0) {
+    const ensured = await ensureVideoAnalyzed(api, video, {
+      pipelineId: settings.pipelineId || "builtin-pipeline",
+      onProgress: (event) => {
+        const detail = [event.stage, event.message]
+          .map((value) => String(value || "").trim())
+          .filter(Boolean)
+          .join(" · ");
+        options.onProgress?.({
+          stage: "analysis",
+          current: index + 1,
+          total: importedVideos.length,
+          message: `完整分析 ${index + 1}/${importedVideos.length} · ${video.title}`
+            + (detail ? ` · ${detail}` : ""),
+          itemProgress: Math.max(0, Math.min(100, Number(event.progress) || 0)),
+        });
+      },
+    });
+    if (ensured.reused) {
       reusedAnalysisCount += 1;
       progress(
         "analysis",
@@ -307,42 +322,13 @@ export async function runAutoRoughCutWorkflow(
       "analysis",
       index + 1,
       importedVideos.length,
-      `完整分析 ${index + 1}/${importedVideos.length} · ${video.title}`,
+      `分析完成 ${index + 1}/${importedVideos.length} · ${video.title}`,
     );
-    const unsubscribe = api.onAnalysisProgress?.((event) => {
-      if ((event.videoId || event.projectId) !== video.id) return;
-      const detail = [event.stage, event.message]
-        .map((value) => String(value || "").trim())
-        .filter(Boolean)
-        .join(" · ");
-      options.onProgress?.({
-        stage: "analysis",
-        current: index + 1,
-        total: importedVideos.length,
-        message: `完整分析 ${index + 1}/${importedVideos.length} · ${video.title}`
-          + (detail ? ` · ${detail}` : ""),
-        itemProgress: Math.max(0, Math.min(100, Number(event.progress) || 0)),
-      });
-    });
-    let analysis: Analysis;
-    try {
-      analysis = await api.analyzeVideo({
-        videoId: video.id,
-        pipelineId: settings.pipelineId || "builtin-pipeline",
-      });
-    } finally {
-      unsubscribe?.();
-    }
-    if (analysis.status !== "completed") {
-      throw new Error(
-        `${video.title} 分析未完成：${analysis.errorMessage || analysis.status}`,
-      );
-    }
     analyzedFileCount += 1;
     video = {
       ...video,
       status: "completed",
-      currentAnalysisId: analysis.id,
+      currentAnalysisId: ensured.analysis?.id,
       updatedAt: new Date(now()).toISOString(),
     };
     importedVideos[index] = video;

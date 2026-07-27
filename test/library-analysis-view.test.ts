@@ -4,6 +4,8 @@ import {
   assetContentTitle,
   latestAnalysisSummary,
   personIdsInVideo,
+  videoDirectoryName,
+  videoDirectoryPath,
 } from "../src/lib/library-analysis-view";
 import type { Analysis, PersonAppearance, Shot, Video } from "../src/types";
 
@@ -37,6 +39,16 @@ describe("library analysis view", () => {
     expect(assetContentTitle(video, [shot])).toBe("两位游客沿湖边步道缓慢前行");
     expect(assetContentTitle({ ...video, title: "湖边漫步" }, [shot]))
       .toBe("湖边漫步");
+  });
+
+  it("derives a stable directory filter from local media paths", () => {
+    const localVideo = {
+      ...video,
+      localPath: "C:\\Users\\13605\\Videos\\大理\\DJI_0081.MP4",
+    };
+    expect(videoDirectoryPath(localVideo))
+      .toBe("C:\\Users\\13605\\Videos\\大理");
+    expect(videoDirectoryName(localVideo)).toBe("大理");
   });
 
   it("reads the latest completed global summary", () => {

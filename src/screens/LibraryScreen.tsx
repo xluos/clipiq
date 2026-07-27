@@ -16,6 +16,9 @@ import {
   Play,
   Sparkles,
   UserRound,
+  Check,
+  Tags,
+  X,
 } from "lucide-react";
 import { PeopleManager } from "../components/PeopleManager";
 import {
@@ -31,7 +34,13 @@ import {
   assetContentTitle,
   latestAnalysisSummary,
   personIdsInVideo,
+  videoDirectoryName,
+  videoDirectoryPath,
 } from "../lib/library-analysis-view";
+import {
+  ensureVideoAnalyzed,
+  needsVideoAnalysis,
+} from "../lib/video-analysis-service";
 
 export function LibraryScreen() {
   const { currentLocation } = useApp();
@@ -65,31 +74,91 @@ async function refreshLibraryAnalysisData() {
 // ─────────────────────────────────────────────────────────────
 // list
 
-const ASSET_TAG_OPTIONS = ["采访", "主拍", "B-roll", "空镜", "动画"];
+type LibraryAnalysisFilter =
+  | "all"
+  | "needs-analysis"
+  | "completed"
+  | "analyzing"
+  | "interrupted";
 
 function LibraryListScreen() {
   const { projects, setLocation, shotsByAsset, analysesByVideo } = useApp();
   const identityEvidence = useIdentityEvidence();
-  const [tab, setTab] = useState<"all" | "unused" | "used" | "favorite">("all");
   const [view, setView] = useState<"assets" | "people">("assets");
-  const [tagFilter, setTagFilter] = useState<string | null>(null);
+  const [analysisFilter, setAnalysisFilter] = useState<LibraryAnalysisFilter>("all");
+  const [directoryFilter, setDirectoryFilter] = useState("");
+  const [tagFilter, setTagFilter] = useState("");
+  const [personFilter, setPersonFilter] = useState("");
+  const [favoriteOnly, setFavoriteOnly] = useState(false);
   const [query, setQuery] = useState("");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [tagDraft, setTagDraft] = useState("");
+  const [analyzingIds, setAnalyzingIds] = useState<Set<string>>(new Set());
+  const [batchProgress, setBatchProgress] = useState("");
+  const [actionError, setActionError] = useState("");
 
   const assets = useMemo(() => projects.filter((p) => p.videoRole === "asset"), [projects]);
   const totalDurationSec = useMemo(() => assets.reduce((sum, a) => sum + (a.durationSec || 0), 0), [assets]);
+  const appearances = identityEvidence.data?.appearances || [];
+  const people = identityEvidence.data?.people || [];
+  const directoryOptions = useMemo(() => {
+    const labels = new Map<string, string>();
+    for (const asset of assets) {
+      const path = videoDirectoryPath(asset);
+      if (path) labels.set(path, videoDirectoryName(asset));
+    }
+    return [...labels.entries()].sort((left, right) =>
+      left[1].localeCompare(right[1], "zh-CN")
+    );
+  }, [assets]);
+  const tagOptions = useMemo(() => [...new Set<string>(
+    assets.flatMap((asset) => (asset.tags || []).map(String)),
+  )].sort((left, right) => left.localeCompare(right, "zh-CN")), [assets]);
+  const personOptions = useMemo(() => {
+    const assetIds = new Set(assets.map((asset) => asset.id));
+    const visiblePersonIds = new Set(
+      appearances
+        .filter((appearance) => assetIds.has(appearance.videoId))
+        .map((appearance) => appearance.personId)
+        .filter((personId): personId is string => Boolean(personId)),
+    );
+    return people
+      .filter((person) =>
+        visiblePersonIds.has(person.id)
+        && person.status !== "merged"
+      )
+      .sort((left, right) =>
+        (left.displayName || left.id).localeCompare(
+          right.displayName || right.id,
+          "zh-CN",
+        )
+      );
+  }, [appearances, assets, people]);
 
   const filtered = useMemo(() => {
     return assets.filter((a) => {
-      if (tab === "favorite") {
+      const shots = shotsByAsset[a.id] || a.shots || [];
+      const needsAnalysis = needsVideoAnalysis(a, shots);
+      if (analysisFilter === "needs-analysis" && !needsAnalysis) return false;
+      if (analysisFilter === "completed" && needsAnalysis) return false;
+      if (analysisFilter === "analyzing" && a.status !== "analyzing") return false;
+      if (analysisFilter === "interrupted" && a.status !== "interrupted") return false;
+      if (directoryFilter && videoDirectoryPath(a) !== directoryFilter) return false;
+      if (tagFilter && !(a.tags || []).includes(tagFilter)) return false;
+      if (
+        personFilter
+        && !appearances.some((appearance) =>
+          appearance.videoId === a.id && appearance.personId === personFilter)
+      ) return false;
+      if (favoriteOnly) {
         const shots = shotsByAsset[a.id] || a.shots || [];
         if (!shots.some((s) => s.isFavorite)) return false;
       }
-      if (tagFilter && !(a.tags || []).includes(tagFilter)) return false;
       if (query) {
         const q = query.toLowerCase();
-        const shots = shotsByAsset[a.id] || a.shots || [];
         const searchable = [
           a.title,
+          videoDirectoryName(a),
           assetContentTitle(a, shots),
           latestAnalysisSummary(analysesByVideo[a.id]),
           ...shots.map((shot) => shot.description),
@@ -101,7 +170,126 @@ function LibraryListScreen() {
       }
       return true;
     });
-  }, [assets, tab, tagFilter, query, shotsByAsset, analysesByVideo]);
+  }, [
+    analysisFilter,
+    analysesByVideo,
+    appearances,
+    assets,
+    directoryFilter,
+    favoriteOnly,
+    personFilter,
+    query,
+    shotsByAsset,
+    tagFilter,
+  ]);
+
+  const pendingFiltered = filtered.filter((asset) =>
+    needsVideoAnalysis(asset, shotsByAsset[asset.id] || asset.shots || [])
+  );
+  const selectedAssets = assets.filter((asset) => selectedIds.has(asset.id));
+
+  const setLocalAnalysisStatus = (videoId: string, status: Video["status"]) => {
+    queryClient.setQueryData<Video[]>(["videos", {}], (current = []) =>
+      current.map((video) =>
+        video.id === videoId
+          ? { ...video, status, updatedAt: new Date().toISOString() }
+          : video
+      )
+    );
+  };
+
+  const analyzeAssets = async (targets: Video[]) => {
+    if (!window.videoAnalyzer || targets.length === 0) return;
+    setActionError("");
+    const failures: string[] = [];
+    for (let index = 0; index < targets.length; index += 1) {
+      const asset = targets[index];
+      setAnalyzingIds((current) => new Set(current).add(asset.id));
+      setLocalAnalysisStatus(asset.id, "analyzing");
+      setBatchProgress(`分析 ${index + 1}/${targets.length} · ${asset.title}`);
+      try {
+        await ensureVideoAnalyzed(window.videoAnalyzer, asset, {
+          pipelineId: "builtin-pipeline",
+          onProgress: (event) => {
+            const detail = [event.stage, event.message]
+              .map((value) => String(value || "").trim())
+              .filter(Boolean)
+              .join(" · ");
+            setBatchProgress(
+              `分析 ${index + 1}/${targets.length} · ${asset.title}`
+              + (detail ? ` · ${detail}` : ""),
+            );
+          },
+        });
+        await refreshLibraryAnalysisData();
+      } catch (error) {
+        failures.push(`${asset.title}：${error instanceof Error ? error.message : String(error)}`);
+        setLocalAnalysisStatus(asset.id, "failed");
+      } finally {
+        setAnalyzingIds((current) => {
+          const next = new Set(current);
+          next.delete(asset.id);
+          return next;
+        });
+      }
+    }
+    setBatchProgress("");
+    if (failures.length > 0) {
+      setActionError(failures.slice(0, 3).join("\n"));
+    }
+  };
+
+  const toggleSelected = (videoId: string) => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(videoId)) next.delete(videoId);
+      else next.add(videoId);
+      return next;
+    });
+  };
+
+  const toggleSelectFiltered = () => {
+    const allSelected = filtered.length > 0
+      && filtered.every((asset) => selectedIds.has(asset.id));
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      for (const asset of filtered) {
+        if (allSelected) next.delete(asset.id);
+        else next.add(asset.id);
+      }
+      return next;
+    });
+  };
+
+  const applyTagsToSelection = async () => {
+    const tags: string[] = [...new Set<string>(
+      tagDraft
+        .split(/[,，]/)
+        .map((tag) => tag.trim())
+        .filter(Boolean),
+    )].slice(0, 12);
+    if (!window.videoAnalyzer || selectedAssets.length === 0 || tags.length === 0) return;
+    setActionError("");
+    const updated: Video[] = selectedAssets.map((asset) => ({
+      ...asset,
+      tags: [...new Set([...(asset.tags || []), ...tags])].slice(0, 24),
+      updatedAt: new Date().toISOString(),
+    }));
+    queryClient.setQueryData<Video[]>(["videos", {}], (current = []) => {
+      const updates = new Map<string, Video>(
+        updated.map((asset) => [asset.id, asset]),
+      );
+      return current.map((asset) => updates.get(asset.id) || asset);
+    });
+    try {
+      await Promise.all(updated.map((asset) => window.videoAnalyzer.upsertVideo(asset)));
+      await queryClient.invalidateQueries({ queryKey: ["videos"] });
+      setTagDraft("");
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
+      await queryClient.invalidateQueries({ queryKey: ["videos"] });
+    }
+  };
 
   const uploadLoc: AppLocation = { module: "library", screen: "upload" };
   const shotListLoc: AppLocation = { module: "library", screen: "shot-list" };
@@ -119,40 +307,91 @@ function LibraryListScreen() {
             </h1>
             <span className="text-[11.5px] font-mono text-slate-500 dark:text-slate-400">
               {view === "assets"
-                ? `${assets.length} 条 · ${formatTotalDuration(totalDurationSec)} 总时长`
+                ? `${filtered.length}/${assets.length} 条 · ${formatTotalDuration(totalDurationSec)} 总时长`
                 : "跨素材人物档案"}
             </span>
             <div className="flex-1" />
             {view === "assets" && (
-              <button
-                onClick={() => setLocation(uploadLoc)}
-                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
-              >
-                <UploadIcon className="w-3.5 h-3.5" strokeWidth={1.5} />
-                导入素材
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setLocation(uploadLoc)}
+                  className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  <UploadIcon className="w-3.5 h-3.5" strokeWidth={1.5} />
+                  导入素材
+                </button>
+                <button
+                  onClick={() => analyzeAssets(pendingFiltered)}
+                  disabled={pendingFiltered.length === 0 || analyzingIds.size > 0}
+                  className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] disabled:opacity-50"
+                >
+                  <Sparkles className="w-3.5 h-3.5" strokeWidth={1.5} />
+                  分析当前筛选 · {pendingFiltered.length}
+                </button>
+              </div>
             )}
           </div>
-          {/* filters */}
-          <div className="flex items-center gap-1.5 mt-4">
+          <div className="flex items-center gap-1.5 mt-4 flex-wrap">
             <FilterChip active={view === "assets"} onClick={() => setView("assets")}>素材</FilterChip>
             <FilterChip active={view === "people"} onClick={() => setView("people")}>人物</FilterChip>
             {view === "assets" && (
               <>
                 <div className="w-px h-4 bg-slate-200 dark:bg-slate-800 mx-1" />
-                {([
-                  ["all", "全部"],
-                  ["unused", "未用过"],
-                  ["used", "已用"],
-                  ["favorite", "收藏"],
-                ] as const).map(([k, l]) => (
-                  <FilterChip key={k} active={tab === k} onClick={() => setTab(k)}>{l}</FilterChip>
-                ))}
-                <div className="w-px h-4 bg-slate-200 dark:bg-slate-800 mx-1" />
-                {ASSET_TAG_OPTIONS.map((t) => (
-                  <FilterChip key={t} active={tagFilter === t} onClick={() => setTagFilter(tagFilter === t ? null : t)}>{t}</FilterChip>
-                ))}
-                <div className="flex-1" />
+                <LibrarySelect
+                  ariaLabel="分析状态"
+                  value={analysisFilter}
+                  onChange={(value) => setAnalysisFilter(value as LibraryAnalysisFilter)}
+                  options={[
+                    ["all", "全部状态"],
+                    ["needs-analysis", "待分析"],
+                    ["completed", "已分析"],
+                    ["analyzing", "分析中"],
+                    ["interrupted", "已中断"],
+                  ]}
+                />
+                <LibrarySelect
+                  ariaLabel="素材目录"
+                  value={directoryFilter}
+                  onChange={setDirectoryFilter}
+                  options={[
+                    ["", "全部目录"],
+                    ...directoryOptions.map(([path, name]) => [path, name] as [string, string]),
+                  ]}
+                />
+                <LibrarySelect
+                  ariaLabel="素材标签"
+                  value={tagFilter}
+                  onChange={setTagFilter}
+                  options={[
+                    ["", "全部标签"],
+                    ...tagOptions.map((tag) => [tag, tag] as [string, string]),
+                  ]}
+                />
+                <LibrarySelect
+                  ariaLabel="出场人物"
+                  value={personFilter}
+                  onChange={setPersonFilter}
+                  options={[
+                    ["", "全部人物"],
+                    ...personOptions.map((person) => [
+                      person.id,
+                      person.displayName || `人物 ${person.id.slice(-4)}`,
+                    ] as [string, string]),
+                  ]}
+                />
+                <FilterChip active={favoriteOnly} onClick={() => setFavoriteOnly((value) => !value)}>
+                  收藏
+                </FilterChip>
+                <button
+                  onClick={toggleSelectFiltered}
+                  disabled={filtered.length === 0}
+                  className="h-7 px-2.5 rounded-md text-[11.5px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+                >
+                  {filtered.length > 0 && filtered.every((asset) => selectedIds.has(asset.id))
+                    ? "取消当前筛选"
+                    : `选择当前筛选 · ${filtered.length}`}
+                </button>
+                <div className="flex-1 min-w-4" />
                 <div className="relative">
                   <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3 h-3 text-slate-400" strokeWidth={1.5} />
                   <input
@@ -165,6 +404,46 @@ function LibraryListScreen() {
               </>
             )}
           </div>
+          {view === "assets" && selectedAssets.length > 0 && (
+            <div className="mt-3 flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2">
+              <span className="text-[11.5px] font-mono text-slate-600 dark:text-slate-300">
+                已选 {selectedAssets.length} 条
+              </span>
+              <Tags className="w-3.5 h-3.5 text-slate-400" strokeWidth={1.5} />
+              <input
+                value={tagDraft}
+                onChange={(event) => setTagDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") applyTagsToSelection();
+                }}
+                placeholder="输入标签，多个用逗号分隔"
+                className="h-7 flex-1 min-w-44 bg-transparent text-[12px] text-slate-800 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none"
+              />
+              <button
+                onClick={applyTagsToSelection}
+                disabled={!tagDraft.trim()}
+                className="h-7 px-3 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11.5px] text-slate-700 dark:text-slate-200 disabled:opacity-40"
+              >
+                添加标签
+              </button>
+              <button
+                onClick={() => setSelectedIds(new Set())}
+                aria-label="清除选择"
+                className="w-7 h-7 rounded-md grid place-items-center text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700"
+              >
+                <X className="w-3.5 h-3.5" strokeWidth={1.5} />
+              </button>
+            </div>
+          )}
+          {(batchProgress || actionError) && (
+            <div className={`mt-3 text-[11.5px] whitespace-pre-line ${
+              actionError
+                ? "text-red-600 dark:text-red-400"
+                : "text-slate-600 dark:text-slate-300"
+            }`}>
+              {actionError || batchProgress}
+            </div>
+          )}
         </div>
       </header>
 
@@ -186,8 +465,12 @@ function LibraryListScreen() {
                   summary={latestAnalysisSummary(analysesByVideo[a.id])}
                   personCount={personIdsInVideo(
                     a.id,
-                    identityEvidence.data?.appearances || [],
+                    appearances,
                   ).length}
+                  selected={selectedIds.has(a.id)}
+                  analyzing={analyzingIds.has(a.id)}
+                  onToggleSelected={() => toggleSelected(a.id)}
+                  onAnalyze={() => analyzeAssets([a])}
                   onClick={() => {
                     setActiveAssetId(a.id);
                     setLocation(shotListLoc);
@@ -213,6 +496,24 @@ const FilterChip: FunctionComponent<{ active?: boolean; onClick: () => void; chi
   >
     {children}
   </button>
+);
+
+const LibrarySelect: FunctionComponent<{
+  ariaLabel: string;
+  value: string;
+  options: Array<[string, string]>;
+  onChange: (value: string) => void;
+}> = ({ ariaLabel, value, options, onChange }) => (
+  <select
+    aria-label={ariaLabel}
+    value={value}
+    onChange={(event) => onChange(event.target.value)}
+    className="h-7 max-w-40 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-[11.5px] text-slate-700 dark:text-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-200 dark:focus:ring-indigo-900/40"
+  >
+    {options.map(([optionValue, label]) => (
+      <option key={optionValue || "__all__"} value={optionValue}>{label}</option>
+    ))}
+  </select>
 );
 
 function EmptyLibrary({ onUpload }: { onUpload: () => void }) {
@@ -241,71 +542,112 @@ const AssetCard: FunctionComponent<{
   shots: Shot[];
   summary?: string;
   personCount: number;
+  selected: boolean;
+  analyzing: boolean;
+  onToggleSelected: () => void;
+  onAnalyze: () => void;
   onClick: () => void;
-}> = ({ asset, shots, summary, personCount, onClick }) => {
+}> = ({
+  asset,
+  shots,
+  summary,
+  personCount,
+  selected,
+  analyzing,
+  onToggleSelected,
+  onAnalyze,
+  onClick,
+}) => {
   const shotCount = shots.length;
   const displayTitle = assetContentTitle(asset, shots);
   const contentSummary = summary || shots[0]?.description;
-  const analyzed = asset.status === "completed" && shotCount > 0;
+  const analyzed = !needsVideoAnalysis(asset, shots);
   const statusLabel = analyzed
     ? "已分析"
-    : asset.status === "analyzing"
+    : analyzing || asset.status === "analyzing"
       ? "分析中"
       : asset.status === "interrupted"
         ? "已中断"
         : "待分析";
   return (
-    <button
-      onClick={onClick}
+    <article
       className="text-left bg-white dark:bg-slate-900/40 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden hover:border-slate-300 dark:hover:border-slate-700 transition-colors"
     >
-      <div className="aspect-video bg-gradient-to-br from-slate-700 to-slate-900 relative">
-        {asset.thumbnailUrl && (
-          <img src={asset.thumbnailUrl} alt={asset.title} className="absolute inset-0 w-full h-full object-cover" />
-        )}
-        <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/70 text-white font-mono text-[10px]">
-          {formatDuration(asset.durationSec)}
-        </span>
-        <span className={`absolute left-1.5 top-1.5 px-1.5 py-0.5 rounded text-[10px] font-medium ${
-          analyzed
-            ? "bg-emerald-50 text-emerald-700"
-            : asset.status === "analyzing"
-              ? "bg-indigo-50 text-indigo-700"
-              : "bg-amber-50 text-amber-700"
-        }`}>
-          {statusLabel}
-        </span>
-      </div>
-      <div className="px-3 py-3">
-        <div className="text-[13px] font-medium text-slate-900 dark:text-slate-100 line-clamp-2 leading-snug" title={displayTitle}>
-          {displayTitle}
+      <button onClick={onClick} className="w-full text-left">
+        <div className="aspect-video bg-gradient-to-br from-slate-700 to-slate-900 relative">
+          {asset.thumbnailUrl && (
+            <img src={asset.thumbnailUrl} alt={asset.title} className="absolute inset-0 w-full h-full object-cover" />
+          )}
+          <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/70 text-white font-mono text-[10px]">
+            {formatDuration(asset.durationSec)}
+          </span>
+          <span className={`absolute left-1.5 top-1.5 px-1.5 py-0.5 rounded text-[10px] font-medium ${
+            analyzed
+              ? "bg-emerald-50 text-emerald-700"
+              : analyzing || asset.status === "analyzing"
+                ? "bg-indigo-50 text-indigo-700"
+                : "bg-amber-50 text-amber-700"
+          }`}>
+            {statusLabel}
+          </span>
         </div>
-        {displayTitle !== asset.title && (
-          <div className="mt-1 text-[10px] font-mono text-slate-400 dark:text-slate-500 truncate" title={asset.title}>
-            {asset.title}
+        <div className="px-3 py-3">
+          <div className="text-[13px] font-medium text-slate-900 dark:text-slate-100 line-clamp-2 leading-snug" title={displayTitle}>
+            {displayTitle}
           </div>
-        )}
-        {contentSummary && (
-          <p className="mt-2 text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-400 line-clamp-2" title={contentSummary}>
-            {contentSummary}
-          </p>
-        )}
-        <div className="mt-1 flex items-center gap-1.5 text-[10.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">
-          <span>{shotCount} 镜头</span>
-          <span>· {personCount} 人</span>
-          {asset.updatedAt && <span>· {formatDate(asset.updatedAt)}</span>}
+          {displayTitle !== asset.title && (
+            <div className="mt-1 text-[10px] font-mono text-slate-400 dark:text-slate-500 truncate" title={asset.title}>
+              {asset.title}
+            </div>
+          )}
+          {contentSummary && (
+            <p className="mt-2 text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-400 line-clamp-2" title={contentSummary}>
+              {contentSummary}
+            </p>
+          )}
+          <div className="mt-1 flex items-center gap-1.5 text-[10.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">
+            <span>{shotCount} 镜头</span>
+            <span>· {personCount} 人</span>
+            {asset.updatedAt && <span>· {formatDate(asset.updatedAt)}</span>}
+          </div>
+          {(asset.tags?.length ?? 0) > 0 && (
+            <div className="flex flex-wrap gap-1 mt-1.5">
+              {asset.tags!.slice(0, 4).map((t) => (
+                <span key={t} className="text-[10px] font-mono px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+                  {t}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
-        {(asset.tags?.length ?? 0) > 0 && (
-          <div className="flex flex-wrap gap-1 mt-1.5">
-            {asset.tags!.slice(0, 3).map((t) => (
-              <span key={t} className="text-[10px] font-mono px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
-                {t}
-              </span>
-            ))}
-          </div>
+      </button>
+      <div className="h-9 border-t border-slate-200 dark:border-slate-800 px-2 flex items-center gap-2">
+        <button
+          onClick={onToggleSelected}
+          aria-label={selected ? "取消选择素材" : "选择素材"}
+          className={`w-6 h-6 rounded-md border grid place-items-center ${
+            selected
+              ? "bg-indigo-50 border-indigo-300 text-indigo-700"
+              : "border-slate-300 dark:border-slate-700 text-transparent"
+          }`}
+        >
+          {selected && <Check className="w-3.5 h-3.5" strokeWidth={2} />}
+        </button>
+        <span className="text-[10px] font-mono text-slate-400 truncate" title={videoDirectoryPath(asset)}>
+          {videoDirectoryName(asset)}
+        </span>
+        <div className="flex-1" />
+        {!analyzed && (
+          <button
+            onClick={onAnalyze}
+            disabled={analyzing}
+            className="h-7 px-2 rounded-md text-[11.5px] text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 disabled:opacity-50"
+          >
+            {analyzing ? "分析中" : "分析"}
+          </button>
         )}
       </div>
-    </button>
+    </article>
   );
 };
 
@@ -446,15 +788,9 @@ function LibraryUploadScreen() {
       setActiveAssetId(id);
 
       setBusy("分析素材内容...");
-      const analysis = await window.videoAnalyzer.analyzeVideo({
-        videoId: id,
+      await ensureVideoAnalyzed(window.videoAnalyzer, newVideo, {
         pipelineId: "builtin-pipeline",
       });
-      if (analysis.status !== "completed") {
-        throw new Error(
-          analysis.errorMessage || `素材分析状态：${analysis.status}`,
-        );
-      }
       await refreshLibraryAnalysisData();
       setBusy("");
       setLocation({ module: "library", screen: "shot-list" });
@@ -717,13 +1053,9 @@ function ShotListScreen() {
     setAnalyzing(true);
     setAnalysisError("");
     try {
-      const result = await window.videoAnalyzer.analyzeVideo({
-        videoId: asset.id,
+      await ensureVideoAnalyzed(window.videoAnalyzer, asset, {
         pipelineId: "builtin-pipeline",
       });
-      if (result.status !== "completed") {
-        throw new Error(result.errorMessage || `分析状态：${result.status}`);
-      }
       await refreshLibraryAnalysisData();
       setSelectedIdx(0);
     } catch (e) {

@@ -13,6 +13,20 @@ export function isMediaFilename(title: string): boolean {
   return MEDIA_FILENAME_PATTERN.test(title.trim());
 }
 
+export function videoDirectoryPath(video: Video): string {
+  const localPath = String(video.localPath || "").replace(/[\\/]+$/, "");
+  const separatorIndex = Math.max(
+    localPath.lastIndexOf("\\"),
+    localPath.lastIndexOf("/"),
+  );
+  return separatorIndex > 0 ? localPath.slice(0, separatorIndex) : "";
+}
+
+export function videoDirectoryName(video: Video): string {
+  const directoryPath = videoDirectoryPath(video);
+  return directoryPath.split(/[\\/]/).filter(Boolean).at(-1) || "未分目录";
+}
+
 export function assetContentTitle(asset: Video, shots: Shot[]): string {
   if (!isMediaFilename(asset.title)) return asset.title;
   const description = shots

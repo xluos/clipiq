@@ -11,6 +11,9 @@ import type {
   JianyingDraftExportResult,
 } from "../electron-api";
 import { useTaskQueueStore } from "../stores/tasks";
+import { queryClient } from "../queries/client";
+import { IDENTITY_QUERY_KEY } from "../queries/identity";
+import { ensureVideoAnalyzed } from "../lib/video-analysis-service";
 import {
   formatStudioDuration,
   parseStudioDuration,
@@ -332,6 +335,7 @@ function StudioEditorScreen() {
   const [usedAssetIds, setUsedAssetIds] = useState<string[]>(session?.usedAssetIds || []);
   const [generating, setGenerating] = useState(false);
   const [genError, setGenError] = useState("");
+  const [genProgress, setGenProgress] = useState("");
   const [preview, setPreview] = useState<EditPlanPreview | null>(null);
   const [currentPlan, setCurrentPlan] = useState<EditPlan | null>(null);
   const [variantPlans, setVariantPlans] = useState<EditPlan[]>([]);
@@ -436,12 +440,40 @@ function StudioEditorScreen() {
       return;
     }
     setGenError("");
+    setGenProgress("");
     setGenerating(true);
     const totalSec = parseStudioDuration(duration);
     try {
       if (!window.videoAnalyzer?.generateEditPlan) {
         throw new Error("浏览器预览环境不能生成真实粗剪");
       }
+      const selectedAssets = usedAssetIds
+        .map((videoId) => assetProjects.find((asset) => asset.id === videoId))
+        .filter((asset): asset is NonNullable<typeof asset> => Boolean(asset));
+      for (let index = 0; index < selectedAssets.length; index += 1) {
+        const asset = selectedAssets[index];
+        setGenProgress(`准备素材 ${index + 1}/${selectedAssets.length} · ${asset.title}`);
+        await ensureVideoAnalyzed(window.videoAnalyzer, asset, {
+          pipelineId: "builtin-pipeline",
+          onProgress: (event) => {
+            const detail = [event.stage, event.message]
+              .map((value) => String(value || "").trim())
+              .filter(Boolean)
+              .join(" · ");
+            setGenProgress(
+              `准备素材 ${index + 1}/${selectedAssets.length} · ${asset.title}`
+              + (detail ? ` · ${detail}` : ""),
+            );
+          },
+        });
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["videos"] }),
+          queryClient.invalidateQueries({ queryKey: ["shots"] }),
+          queryClient.invalidateQueries({ queryKey: ["analyses"] }),
+          queryClient.invalidateQueries({ queryKey: IDENTITY_QUERY_KEY }),
+        ]);
+      }
+      setGenProgress("正在生成剪辑脚本");
       const result = await window.videoAnalyzer.generateEditPlan({
         sessionId: session.id,
         goal: goalDraft,
@@ -474,6 +506,7 @@ function StudioEditorScreen() {
       setGenError(e instanceof Error ? e.message : String(e));
     } finally {
       setGenerating(false);
+      setGenProgress("");
     }
   };
 
@@ -1090,6 +1123,11 @@ function StudioEditorScreen() {
           {genError && (
             <div className="mb-3 rounded-md border border-amber-200 dark:border-amber-900/50 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-300">
               {genError}
+            </div>
+          )}
+          {genProgress && (
+            <div className="mb-3 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-2 text-[12px] text-slate-600 dark:text-slate-300">
+              {genProgress}
             </div>
           )}
           {session.output?.autoRoughCutRun && (
