@@ -86,7 +86,12 @@ function buildPrototypes(
     ) {
       continue;
     }
-    const key = `${appearance.embeddingModel}\0${appearance.personId}`;
+    const key = [
+      appearance.embeddingModel,
+      appearance.personId,
+      appearance.videoId,
+      appearance.trackId,
+    ].join("\0");
     const group = groups.get(key) || {
       personId: appearance.personId,
       embeddingModel: appearance.embeddingModel,
@@ -108,29 +113,18 @@ function buildPrototypes(
   });
 }
 
-function updatePrototype(
+function addPrototype(
   prototypes: ModelPrototype[],
   personId: string,
   embeddingModel: string,
   vector: number[],
 ): void {
-  const existing = prototypes.find((prototype) =>
-    prototype.personId === personId && prototype.embeddingModel === embeddingModel);
-  if (!existing) {
-    prototypes.push({
-      personId,
-      embeddingModel,
-      embedding: vector,
-      sampleCount: 1,
-    });
-    return;
-  }
-  const averaged = normalizedAverage([
-    existing.embedding.map((value) => value * existing.sampleCount),
-    vector,
-  ]);
-  if (averaged) existing.embedding = averaged;
-  existing.sampleCount += 1;
+  prototypes.push({
+    personId,
+    embeddingModel,
+    embedding: vector,
+    sampleCount: 1,
+  });
 }
 
 /**
@@ -221,7 +215,7 @@ export function assignPersonIdentities(
         prototype.personId === previousPersonId
         && prototype.embeddingModel === embeddingModel)
     ) {
-      updatePrototype(prototypes, previousPersonId, embeddingModel, previous!.embedding!);
+      addPrototype(prototypes, previousPersonId, embeddingModel, previous!.embedding!);
     }
 
     const [match] = matchPersonObservations([{
@@ -255,7 +249,7 @@ export function assignPersonIdentities(
       appearances[index].personId = personId;
       appearances[index].identityConfidence = identityConfidence;
     }
-    updatePrototype(prototypes, personId, embeddingModel, embedding);
+    addPrototype(prototypes, personId, embeddingModel, embedding);
     decisions.push({
       trackId,
       personId,

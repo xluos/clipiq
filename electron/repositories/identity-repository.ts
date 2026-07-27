@@ -564,6 +564,108 @@ export function createIdentityRepository(db: DatabaseSync) {
       }
     },
 
+    mergePeopleAutomatically(
+      merges: Array<{
+        sourcePersonId: string;
+        targetPersonId: string;
+        similarity: number;
+        sourceRunnerUpSimilarity?: number;
+        targetRunnerUpSimilarity?: number;
+      }>,
+    ): number {
+      if (merges.length === 0) return 0;
+      const now = Date.now();
+      let mergedCount = 0;
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const merge of merges) {
+          if (merge.sourcePersonId === merge.targetPersonId) continue;
+          const source = requireActivePerson(merge.sourcePersonId);
+          const target = requireActivePerson(merge.targetPersonId);
+          if (source.status === "confirmed" && target.status === "confirmed") continue;
+          if (source.status === "confirmed" && target.status !== "confirmed") continue;
+          const explicitlyDifferent = db.prepare(`
+            SELECT 1 FROM person_identity_constraints
+            WHERE kind = 'different'
+              AND (
+                (left_person_id = ? AND right_person_id = ?)
+                OR (left_person_id = ? AND right_person_id = ?)
+              )
+          `).get(
+            merge.sourcePersonId,
+            merge.targetPersonId,
+            merge.targetPersonId,
+            merge.sourcePersonId,
+          );
+          if (explicitlyDifferent) continue;
+
+          db.prepare(`
+            UPDATE person_appearances
+            SET person_id = ?, updated_at = ?
+            WHERE person_id = ?
+          `).run(merge.targetPersonId, now, merge.sourcePersonId);
+          db.prepare(`
+            UPDATE speaker_tracks
+            SET person_id = ?, updated_at = ?
+            WHERE person_id = ?
+          `).run(merge.targetPersonId, now, merge.sourcePersonId);
+
+          const constraints = db.prepare(`
+            SELECT kind, left_person_id, right_person_id
+            FROM person_identity_constraints
+            WHERE left_person_id = ? OR right_person_id = ?
+          `).all(merge.sourcePersonId, merge.sourcePersonId) as Row[];
+          for (const constraint of constraints) {
+            const relatedPersonId = constraint.left_person_id === merge.sourcePersonId
+              ? String(constraint.right_person_id)
+              : String(constraint.left_person_id);
+            if (relatedPersonId === merge.targetPersonId) continue;
+            const [leftPersonId, rightPersonId] = [
+              merge.targetPersonId,
+              relatedPersonId,
+            ].sort();
+            db.prepare(`
+              INSERT OR IGNORE INTO person_identity_constraints (
+                kind, left_person_id, right_person_id, created_at
+              ) VALUES (?, ?, ?, ?)
+            `).run(constraint.kind, leftPersonId, rightPersonId, now);
+          }
+          db.prepare(`
+            DELETE FROM person_identity_constraints
+            WHERE left_person_id = ? OR right_person_id = ?
+          `).run(merge.sourcePersonId, merge.sourcePersonId);
+          db.prepare(`
+            UPDATE people
+            SET status = 'merged', merged_into_person_id = ?, updated_at = ?
+            WHERE id = ?
+          `).run(merge.targetPersonId, now, merge.sourcePersonId);
+          db.prepare(`
+            UPDATE people
+            SET representative_thumbnail_url = COALESCE(
+              representative_thumbnail_url,
+              ?
+            ), updated_at = ?
+            WHERE id = ?
+          `).run(source.representative_thumbnail_url || null, now, merge.targetPersonId);
+          recordEvent("auto_merge", {
+            personId: merge.targetPersonId,
+            relatedPersonId: merge.sourcePersonId,
+            payload: {
+              similarity: merge.similarity,
+              sourceRunnerUpSimilarity: merge.sourceRunnerUpSimilarity,
+              targetRunnerUpSimilarity: merge.targetRunnerUpSimilarity,
+            },
+          });
+          mergedCount += 1;
+        }
+        db.exec("COMMIT");
+      } catch (error) {
+        try { db.exec("ROLLBACK"); } catch { /* 保留原始错误。 */ }
+        throw error;
+      }
+      return mergedCount;
+    },
+
     splitAppearance(appearanceId: string, person: Person): Person {
       const appearance = db.prepare(`
         SELECT * FROM person_appearances WHERE id = ?

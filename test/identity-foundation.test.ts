@@ -174,6 +174,71 @@ describe("人物身份 repository", () => {
     expect(repository.listDifferentPersonPairs()).toEqual([]);
   });
 
+  it("自动合并迁移全部脸样本但不伪造人工锁，并保留拆分约束", () => {
+    const repository = createIdentityRepository(createDatabase());
+    repository.upsertPeople([
+      { id: "person-auto", status: "auto" },
+      { id: "person-target", displayName: "小林", status: "confirmed" },
+      { id: "person-different", status: "confirmed" },
+    ]);
+    repository.replaceEvidenceForVideo("video-1", {
+      appearances: [
+        {
+          id: "appearance-1",
+          videoId: "video-1",
+          trackId: "track-1",
+          personId: "person-auto",
+          startSec: 0,
+          endSec: 2,
+          confidence: 0.9,
+          source: "face_track",
+        },
+        {
+          id: "appearance-2",
+          videoId: "video-1",
+          trackId: "track-2",
+          personId: "person-auto",
+          startSec: 3,
+          endSec: 5,
+          confidence: 0.9,
+          source: "face_track",
+        },
+      ],
+    });
+    repository.splitAppearance("appearance-2", {
+      id: "person-different",
+      status: "confirmed",
+    });
+    repository.mergePeopleAutomatically([{
+      sourcePersonId: "person-auto",
+      targetPersonId: "person-target",
+      similarity: 0.96,
+    }]);
+
+    expect(repository.listAppearances("video-1").find(
+      (appearance) => appearance.id === "appearance-1",
+    )).toMatchObject({
+      personId: "person-target",
+      manualLocked: false,
+    });
+    expect(repository.listDifferentPersonPairs()).toEqual([{
+      leftPersonId: "person-different",
+      rightPersonId: "person-target",
+    }]);
+    expect(repository.listPeople()).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        id: "person-auto",
+        status: "merged",
+        mergedIntoPersonId: "person-target",
+      }),
+      expect.objectContaining({
+        id: "person-target",
+        status: "confirmed",
+        appearanceCount: 1,
+      }),
+    ]));
+  });
+
   it("只重跑人物分析时不删除独立的说话人证据", () => {
     const repository = createIdentityRepository(createDatabase());
     repository.replaceEvidenceForVideo("video-1", {

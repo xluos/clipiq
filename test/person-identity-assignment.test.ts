@@ -94,6 +94,38 @@ describe("跨素材人物身份分配", () => {
     ]);
   });
 
+  it("人工合并人物保留多个脸原型，任一原型命中即可复用 personId", () => {
+    const result = assignPersonIdentities({
+      videoId: "video-new",
+      appearances: [
+        appearance("query", "video-new", "track-query", [0, 1, 0]),
+      ],
+      existingEvidence: [
+        appearance("front", "video-front", "track-front", [1, 0, 0], {
+          personId: "person-confirmed",
+          manualLocked: true,
+        }),
+        appearance("side", "video-side", "track-side", [0, 1, 0], {
+          personId: "person-confirmed",
+          manualLocked: true,
+        }),
+      ],
+      people: [{ id: "person-confirmed", status: "confirmed" }],
+      differentPersonPairs: [],
+      policy: {
+        minimumQuality: 0.5,
+        autoMergeThreshold: 0.9,
+        minimumMargin: 0.08,
+      },
+    });
+
+    expect(result.appearances[0]).toMatchObject({
+      personId: "person-confirmed",
+      identityConfidence: 1,
+    });
+    expect(result.people).toEqual([]);
+  });
+
   it("模型不一致、质量不足和人工排除都不会误归并", () => {
     const existing = appearance(
       "existing",

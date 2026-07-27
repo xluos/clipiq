@@ -62,14 +62,23 @@ export function matchPersonObservations(
     }
 
     const blocked = new Set(observation.blockedPersonIds || []);
-    const ranked = prototypes
+    const prototypeScores = prototypes
       .filter((prototype) => !blocked.has(prototype.personId))
       .map((prototype) => ({
         personId: prototype.personId,
         similarity: cosineSimilarity(observation.embedding, prototype.embedding),
       }))
       .filter((candidate): candidate is { personId: string; similarity: number } =>
-        candidate.similarity != null)
+        candidate.similarity != null);
+    const bestScoreByPerson = new Map<string, number>();
+    for (const candidate of prototypeScores) {
+      const previous = bestScoreByPerson.get(candidate.personId);
+      if (previous == null || candidate.similarity > previous) {
+        bestScoreByPerson.set(candidate.personId, candidate.similarity);
+      }
+    }
+    const ranked = [...bestScoreByPerson]
+      .map(([personId, similarity]) => ({ personId, similarity }))
       .sort((a, b) => b.similarity - a.similarity || a.personId.localeCompare(b.personId));
 
     const best = ranked[0];

@@ -18,6 +18,10 @@ import {
   assignPersonIdentities,
   SFACE_AUTO_IDENTITY_POLICY,
 } from "./person-identity-assignment";
+import {
+  planAutomaticPersonMerges,
+  SFACE_AUTO_CLUSTER_POLICY,
+} from "./person-auto-clustering";
 import type { PersonMatchPolicy } from "./person-clusterer";
 import {
   linkSpeakerTracksToPeople,
@@ -30,6 +34,13 @@ export type PersonAnalysisRepository = {
   listPeople?(): import("../../src/types").Person[];
   listDifferentPersonPairs?(): Array<{ leftPersonId: string; rightPersonId: string }>;
   listSpeakerTracks?(videoId?: string): SpeakerTrack[];
+  mergePeopleAutomatically?(merges: Array<{
+    sourcePersonId: string;
+    targetPersonId: string;
+    similarity: number;
+    sourceRunnerUpSimilarity?: number;
+    targetRunnerUpSimilarity?: number;
+  }>): number;
 };
 
 export type PersonAnalysisResult = {
@@ -41,6 +52,7 @@ export type PersonAnalysisResult = {
   embeddingTrackCount: number;
   assignedTrackCount: number;
   matchedExistingPersonCount: number;
+  automaticallyMergedPersonCount: number;
   linkedSpeakerTrackCount: number;
   speakerLinkDecisions: SpeakerPersonLinkDecision[];
   reason?: string;
@@ -108,6 +120,7 @@ export async function runPersonAppearanceAnalysis(
       embeddingTrackCount: 0,
       assignedTrackCount: 0,
       matchedExistingPersonCount: 0,
+      automaticallyMergedPersonCount: 0,
       linkedSpeakerTrackCount: 0,
       speakerLinkDecisions: [],
       reason: readiness.reason,
@@ -167,6 +180,30 @@ export async function runPersonAppearanceAnalysis(
       : {}),
   };
   repository.replaceEvidenceForVideo(videoId, batch);
+  let automaticallyMergedPersonCount = 0;
+  const clusterPolicy = {
+    ...SFACE_AUTO_CLUSTER_POLICY,
+    ...identityPolicy,
+  };
+  if (
+    repository.mergePeopleAutomatically
+    && repository.listAppearanceEvidence
+    && repository.listPeople
+    && repository.listDifferentPersonPairs
+  ) {
+    for (let round = 0; round < 4; round += 1) {
+      const merges = planAutomaticPersonMerges({
+        people: repository.listPeople(),
+        appearances: repository.listAppearanceEvidence(),
+        differentPersonPairs: repository.listDifferentPersonPairs(),
+        policy: clusterPolicy,
+      });
+      if (merges.length === 0) break;
+      const merged = repository.mergePeopleAutomatically(merges);
+      automaticallyMergedPersonCount += merged;
+      if (merged === 0) break;
+    }
+  }
   return {
     status: "completed",
     videoId,
@@ -178,6 +215,7 @@ export async function runPersonAppearanceAnalysis(
     matchedExistingPersonCount: identity.decisions.filter(
       (decision) => decision.reason === "matched",
     ).length,
+    automaticallyMergedPersonCount,
     linkedSpeakerTrackCount: linkedSpeakers.linkedTrackCount,
     speakerLinkDecisions: linkedSpeakers.decisions,
   };

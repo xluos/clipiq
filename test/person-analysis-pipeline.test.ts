@@ -91,6 +91,7 @@ describe("人物分析编排", () => {
       embeddingTrackCount: 0,
       assignedTrackCount: 0,
       matchedExistingPersonCount: 0,
+      automaticallyMergedPersonCount: 0,
       linkedSpeakerTrackCount: 0,
       speakerLinkDecisions: [],
     });
@@ -280,6 +281,65 @@ describe("人物分析编排", () => {
         id: expect.stringMatching(/^person-auto-/),
       })],
     });
+  });
+
+  it("分析落库后自动整理完整人物库并返回合并数量", async () => {
+    const mergePeopleAutomatically = vi.fn()
+      .mockReturnValueOnce(1)
+      .mockReturnValue(0);
+    const repository = {
+      replaceEvidenceForVideo: vi.fn(),
+      listPeople: () => [
+        { id: "person-a", status: "auto" as const },
+        { id: "person-b", status: "auto" as const },
+      ],
+      listAppearanceEvidence: () => [
+        {
+          id: "appearance-a",
+          personId: "person-a",
+          videoId: "video-old-a",
+          trackId: "track-a",
+          startSec: 0,
+          endSec: 1,
+          confidence: 0.9,
+          source: "face_track" as const,
+          embeddingModel: "face-v1",
+          embeddingQuality: 0.9,
+          embedding: [1, 0],
+        },
+        {
+          id: "appearance-b",
+          personId: "person-b",
+          videoId: "video-old-b",
+          trackId: "track-b",
+          startSec: 0,
+          endSec: 1,
+          confidence: 0.9,
+          source: "face_track" as const,
+          embeddingModel: "face-v1",
+          embeddingQuality: 0.9,
+          embedding: [0.8, 0.6],
+        },
+      ],
+      listDifferentPersonPairs: () => [],
+      mergePeopleAutomatically,
+    };
+    const result = await runPersonAppearanceAnalysis({
+      videoId: "video-a",
+      frames: [inputFrame],
+      provider: provider([{ frame: inputFrame, detections: [] }]),
+      repository,
+      usePolicy: { environment: "production" },
+    });
+
+    expect(result.automaticallyMergedPersonCount).toBe(1);
+    expect(mergePeopleAutomatically).toHaveBeenCalledWith([
+      expect.objectContaining({
+        sourcePersonId: expect.any(String),
+        targetPersonId: expect.any(String),
+        similarity: 0.8,
+      }),
+    ]);
   });
 
   it("Provider 返回请求范围外的帧时拒绝写入", async () => {
