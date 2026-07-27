@@ -17,6 +17,12 @@ import {
   Sparkles,
 } from "lucide-react";
 import { PeopleManager } from "../components/PeopleManager";
+import {
+  runAutoRoughCutWorkflow,
+  type AutoRoughCutApi,
+  type AutoRoughCutProgress,
+} from "../lib/auto-rough-cut-workflow";
+import type { SelectedVideoDirectory } from "../electron-api";
 
 export function LibraryScreen() {
   const { currentLocation } = useApp();
@@ -237,10 +243,105 @@ const AssetCard: FunctionComponent<{ asset: Video; shots: Shot[]; onClick: () =>
 // upload (composer 简化版,接入主进程后会复用 HomeScreen 的 inspectVideoPath / openVideoFile)
 
 function LibraryUploadScreen() {
-  const { setLocation, setProjects, setActiveProjectId, setShotsForAsset } = useApp();
+  const {
+    setLocation,
+    setProjects,
+    setActiveProjectId,
+    setShotsForAsset,
+    upsertSession,
+  } = useApp();
   const backToList: AppLocation = { module: "library", screen: "list" };
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<string>("");
+  const [goal, setGoal] = useState("从全部素材中剪出一条有起承转合、人物与环境兼顾的旅行短片");
+  const [directoryPath, setDirectoryPath] = useState("");
+  const [inputMode, setInputMode] = useState<"auto" | "advanced">("auto");
+  const [targetDurationSec, setTargetDurationSec] = useState(90);
+  const [canvasMode, setCanvasMode] = useState<"landscape" | "portrait">("landscape");
+  const [variantCount, setVariantCount] = useState<2 | 3>(2);
+  const [autoProgress, setAutoProgress] = useState<AutoRoughCutProgress | null>(null);
+
+  const canvas = canvasMode === "portrait"
+    ? { width: 1080, height: 1920, fps: 25 }
+    : { width: 1920, height: 1080, fps: 25 };
+
+  const runAutomaticCut = async (selection: SelectedVideoDirectory) => {
+      setBusy("自动剪片运行中");
+      const result = await runAutoRoughCutWorkflow(
+        window.videoAnalyzer as unknown as AutoRoughCutApi,
+        selection,
+        {
+          mode: inputMode,
+          goal,
+          targetDurationSec,
+          canvas,
+          variantCount,
+          maxRounds: 3,
+          targetScore: 85,
+        },
+        { onProgress: setAutoProgress },
+      );
+      setProjects((current) => {
+        return [...result.videos, ...current.filter((video) =>
+          !result.videos.some((next) => next.id === video.id)
+        )];
+      });
+      upsertSession(result.session);
+      try {
+        window.sessionStorage.setItem(
+          "clipiq-active-session-id",
+          result.session.id,
+        );
+      } catch { /* noop */ }
+      setBusy("");
+      setLocation({ module: "studio", screen: "editor" });
+  };
+
+  const handlePickDirectory = async () => {
+    setError("");
+    setAutoProgress(null);
+    if (!window.videoAnalyzer) {
+      setError("当前为浏览器预览模式，主进程不可用");
+      return;
+    }
+    try {
+      setBusy("选择素材目录");
+      const selection = await window.videoAnalyzer.openVideoDirectory();
+      if (selection) setDirectoryPath(selection.directoryPath);
+      setBusy("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setBusy("");
+    }
+  };
+
+  const handleStartAutomaticCut = async () => {
+    setError("");
+    setAutoProgress(null);
+    if (!window.videoAnalyzer?.inspectVideoDirectory) {
+      setError("当前环境不能读取素材目录");
+      return;
+    }
+    if (!directoryPath.trim()) {
+      setError("请选择素材目录");
+      return;
+    }
+    if (inputMode === "advanced" && !goal.trim()) {
+      setError("请填写剪辑目标");
+      return;
+    }
+    try {
+      setBusy("读取素材目录");
+      const selection = await window.videoAnalyzer.inspectVideoDirectory(
+        directoryPath,
+      );
+      setDirectoryPath(selection.directoryPath);
+      await runAutomaticCut(selection);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setBusy("");
+    }
+  };
 
   const handlePickFile = async () => {
     setError("");
@@ -310,21 +411,195 @@ function LibraryUploadScreen() {
         <h1 className="text-[14px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">导入素材</h1>
       </header>
       <main className="flex-1 overflow-y-auto">
-        <div className="max-w-3xl mx-auto px-8 py-12">
-          <button
-            onClick={handlePickFile}
-            disabled={!!busy}
-            className="w-full border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-900/30 px-8 py-16 text-center hover:border-indigo-400 dark:hover:border-indigo-700 hover:bg-indigo-50/30 dark:hover:bg-indigo-950/20 transition-colors disabled:opacity-60"
-          >
-            <UploadIcon className="w-8 h-8 mx-auto text-slate-400 dark:text-slate-500 mb-3" strokeWidth={1.5} />
-            <p className="text-[14px] font-medium text-slate-700 dark:text-slate-200">{busy || "点击选择视频文件"}</p>
-            <p className="mt-1.5 text-[12.5px] text-slate-500 dark:text-slate-400">MP4 · MOV · MKV · WEBM · AVI · M4V</p>
-            <p className="mt-6 text-[10.5px] font-mono tracking-wider uppercase text-slate-400 dark:text-slate-500">
-              入库后会用 ffmpeg scenedetect 自动分镜
-            </p>
-          </button>
+        <div className="max-w-4xl mx-auto px-8 py-10 space-y-6">
+          <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/40 p-6">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 flex items-center justify-center shrink-0">
+                <Sparkles className="w-4 h-4 text-slate-600 dark:text-slate-300" strokeWidth={1.5} />
+              </div>
+              <div>
+                <h2 className="text-[17px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">从目录自动剪片</h2>
+                <p className="mt-1 text-[12.5px] text-slate-500 dark:text-slate-400">分析全部素材，生成并渲染多个粗剪方案。</p>
+              </div>
+            </div>
+
+            <label className="block mt-6">
+              <span className="block mb-2 text-[11.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">素材目录</span>
+              <div className="flex gap-2">
+                <input
+                  value={directoryPath}
+                  onChange={(event) => setDirectoryPath(event.target.value)}
+                  disabled={!!busy}
+                  placeholder="输入或选择目录"
+                  className="min-w-0 flex-1 h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 font-mono text-[12px] text-slate-900 dark:text-slate-100 outline-none focus:border-indigo-500 disabled:opacity-60"
+                />
+                <button
+                  type="button"
+                  onClick={handlePickDirectory}
+                  disabled={!!busy}
+                  className="h-10 px-4 rounded-lg border border-slate-300 dark:border-slate-700 text-[13px] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60"
+                >
+                  选择
+                </button>
+              </div>
+            </label>
+
+            <div className="mt-5 flex items-center justify-between gap-4">
+              <span className="text-[11.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">剪辑设置</span>
+              <div className="inline-flex rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-1">
+                <button
+                  type="button"
+                  onClick={() => setInputMode("auto")}
+                  disabled={!!busy}
+                  className={`h-7 rounded-md px-3 text-[12.5px] transition-colors disabled:opacity-60 ${
+                    inputMode === "auto"
+                      ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
+                      : "text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  自动
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInputMode("advanced")}
+                  disabled={!!busy}
+                  className={`h-7 rounded-md px-3 text-[12.5px] transition-colors disabled:opacity-60 ${
+                    inputMode === "advanced"
+                      ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
+                      : "text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  高级
+                </button>
+              </div>
+            </div>
+
+            {inputMode === "auto" ? (
+              <div className="mt-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-4 py-3 flex items-center justify-between gap-4">
+                <span className="text-[13px] text-slate-700 dark:text-slate-300">自动确定</span>
+                <span className="text-[11.5px] font-mono text-slate-500 dark:text-slate-400">主题 · 片长 · 画幅 · 方案数</span>
+              </div>
+            ) : (
+              <div className="mt-3 rounded-xl border border-slate-200 dark:border-slate-800 p-4">
+                <label className="block">
+                  <span className="block mb-2 text-[11.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">剪辑目标</span>
+                  <textarea
+                    value={goal}
+                    onChange={(event) => setGoal(event.target.value)}
+                    disabled={!!busy}
+                    rows={3}
+                    className="w-full resize-none rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2.5 text-[14px] leading-relaxed text-slate-900 dark:text-slate-100 outline-none focus:border-indigo-500 disabled:opacity-60"
+                  />
+                </label>
+
+                <div className="mt-4 grid grid-cols-3 gap-4">
+                  <label>
+                    <span className="block mb-2 text-[11.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">目标时长</span>
+                    <div className="relative">
+                      <input
+                        type="number"
+                        min={15}
+                        step={15}
+                        value={targetDurationSec}
+                        onChange={(event) => setTargetDurationSec(
+                          Math.max(0, Number(event.target.value) || 0),
+                        )}
+                        disabled={!!busy}
+                        className="w-full h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-3 pr-10 font-mono text-[12px] text-slate-900 dark:text-slate-100"
+                      />
+                      <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11.5px] text-slate-500 dark:text-slate-400">秒</span>
+                    </div>
+                  </label>
+                  <label>
+                    <span className="block mb-2 text-[11.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">画幅</span>
+                    <select
+                      value={canvasMode}
+                      onChange={(event) => setCanvasMode(event.target.value as "landscape" | "portrait")}
+                      disabled={!!busy}
+                      className="w-full h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-[13px] text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="landscape">横屏 16:9</option>
+                      <option value="portrait">竖屏 9:16</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span className="block mb-2 text-[11.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">粗剪方案</span>
+                    <select
+                      value={variantCount}
+                      onChange={(event) => setVariantCount(Number(event.target.value) as 2 | 3)}
+                      disabled={!!busy}
+                      className="w-full h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-[13px] text-slate-900 dark:text-slate-100"
+                    >
+                      <option value={2}>2 个方案</option>
+                      <option value={3}>3 个方案</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+            )}
+
+            <button
+              onClick={handleStartAutomaticCut}
+              disabled={!!busy}
+              className="mt-6 w-full h-10 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[14px] font-medium inline-flex items-center justify-center gap-2 disabled:opacity-60"
+            >
+              <Folder className="w-4 h-4" strokeWidth={1.5} />
+              {busy || "开始自动剪片"}
+            </button>
+
+            {autoProgress && (
+              <div className="mt-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-4 py-3">
+                <div className="flex items-center justify-between gap-4">
+                  <span className="text-[12.5px] text-slate-700 dark:text-slate-300 truncate">{autoProgress.message}</span>
+                  <span className="font-mono text-[11.5px] text-slate-500 dark:text-slate-400 shrink-0">
+                    {autoProgress.total > 0
+                      ? `${autoProgress.current}/${autoProgress.total}`
+                        + (autoProgress.itemProgress == null
+                          ? ""
+                          : ` · ${Math.round(autoProgress.itemProgress)}%`)
+                      : autoProgress.stage}
+                  </span>
+                </div>
+                <div className="mt-2 h-1 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                  <div
+                    className="h-full bg-indigo-600 transition-[width]"
+                    style={{
+                      width: `${autoProgress.total > 0
+                        ? Math.max(
+                            4,
+                            (
+                              autoProgress.current
+                              - (autoProgress.itemProgress == null ? 0 : 1)
+                              + (autoProgress.itemProgress || 0) / 100
+                            )
+                              / autoProgress.total
+                              * 100,
+                          )
+                        : 4}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+          </section>
+
+          <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/40 p-5 flex items-center gap-4">
+            <UploadIcon className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" strokeWidth={1.5} />
+            <div className="min-w-0">
+              <h2 className="text-[14px] font-medium text-slate-900 dark:text-slate-100">只导入一条素材</h2>
+              <p className="mt-1 text-[12.5px] text-slate-500 dark:text-slate-400">MP4 · MOV · MKV · WEBM · AVI · M4V</p>
+            </div>
+            <div className="flex-1" />
+            <button
+              onClick={handlePickFile}
+              disabled={!!busy}
+              className="h-8 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 shrink-0"
+            >
+              选择文件
+            </button>
+          </section>
           {error && (
-            <div className="mt-4 rounded-md border border-rose-200 dark:border-rose-900/50 bg-rose-50 dark:bg-rose-950/30 px-3 py-2.5 text-[13px] text-rose-700 dark:text-rose-300">
+            <div className="rounded-md border border-rose-200 dark:border-rose-900/50 bg-rose-50 dark:bg-rose-950/30 px-3 py-2.5 text-[13px] text-rose-700 dark:text-rose-300">
               {error}
             </div>
           )}

@@ -21,6 +21,8 @@ const CHANNELS = [
 
   // ── 视频文件 ──
   { method: "openVideoFile", channel: "video:openFile", kind: "invoke" },
+  { method: "openVideoDirectory", channel: "video:openDirectory", kind: "invoke" },
+  { method: "inspectVideoDirectory", channel: "video:inspectDirectory", kind: "invoke" },
   { method: "inspectVideoPath", channel: "video:inspectPath", kind: "invoke" },
   { method: "getPathForFile", channel: null, kind: "special" }, // webUtils,见 OVERRIDES
   { method: "downloadVideo", channel: "video:downloadUrl", kind: "invoke" },

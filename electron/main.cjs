@@ -94,6 +94,9 @@ const {
   USEFUL_CONTENT_INVENTORY_SCHEMA,
 } = require("./editing/useful-content-retention");
 const {
+  recommendAutomaticTargetDurationUs,
+} = require("./editing/automatic-edit-settings");
+const {
   buildRenderedPreviewAnalysisPrompt,
   buildVlogReviewPrompt,
   parseRenderedPreviewAnalysis,
@@ -105,6 +108,7 @@ const {
 const {
   buildEditScriptArtifact,
   buildEditScriptReviewPrompt,
+  createEditScriptCriticExecutionIdentity,
   parseEditScriptReview,
   shouldPromoteScriptReview,
   EDIT_SCRIPT_REVIEW_SCHEMA,
@@ -114,6 +118,13 @@ const {
   generateDistinctVlogVariants,
   vlogVariantSpecs,
 } = require("./editing/vlog-variants");
+const {
+  buildVideoDirectorySelection,
+} = require("./editing/video-directory-selection");
+const {
+  buildManagedVideoEditingRoot,
+  buildManagedVideoExportPath,
+} = require("./editing/managed-video-export");
 const { listOverlayTemplates } = require("./editing/overlay-templates");
 const { applyEditPlanFeedback } = require("./editing/edit-plan-feedback");
 const { renderEditPlanProxy } = require("./editing/proxy-renderer");
@@ -462,6 +473,9 @@ if (REMOTE_DEBUG_PORT) {
 }
 if (process.env.CLIPIQ_DISABLE_GPU === "1") {
   app.disableHardwareAcceleration();
+  app.commandLine.appendSwitch("disable-gpu");
+  app.commandLine.appendSwitch("disable-gpu-compositing");
+  app.commandLine.appendSwitch("no-sandbox");
 }
 
 protocol.registerSchemesAsPrivileged([
@@ -3674,6 +3688,7 @@ async function runLocalPersonAppearanceAnalysis({
         `face-${String(ordinal).padStart(4, "0")}.jpg`,
       );
       await extractFrame(ffmpeg, inputPath, framePath, sample.timeSec, 640, handle, 4);
+      if (!fsSync.existsSync(framePath)) return null;
       return {
         videoId,
         frameId: `${videoId}-person-frame-${ordinal}`,
@@ -3685,7 +3700,7 @@ async function runLocalPersonAppearanceAnalysis({
         thumbnailUrl: createVideoMediaUrl(videoId, framePath),
       };
     }));
-    analysisFrames.push(...extracted);
+    analysisFrames.push(...extracted.filter(Boolean));
     const done = Math.min(offset + batch.length, samplePlan.samples.length);
     send(
       97,
@@ -7138,12 +7153,15 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
           const speakerLinkText = personAnalysis.linkedSpeakerTrackCount > 0
             ? ` · ${personAnalysis.linkedSpeakerTrackCount} 段说话人已关联人物`
             : "";
+          const autoMergeText = personAnalysis.automaticallyMergedPersonCount > 0
+            ? ` · 自动合并 ${personAnalysis.automaticallyMergedPersonCount} 个人物`
+            : "";
           send(
             98,
             "人物分析完成",
             `${personAnalysis.trackCount} 条人物轨迹 · `
               + `${personAnalysis.appearanceCount} 个出镜区间`
-              + `${identityText}${speakerLinkText}`,
+              + `${identityText}${autoMergeText}${speakerLinkText}`,
           );
         } else {
           send(98, "人物分析不可用", personAnalysis.reason || "本次未生成人物证据");
@@ -8100,6 +8118,35 @@ app.whenReady().then(async () => {
     return inspectVideo(result.filePaths[0]);
   });
 
+  const inspectVideoDirectory = async (directoryPathInput) => {
+    const requestedPath = String(directoryPathInput || "").trim();
+    if (!requestedPath) throw new Error("请选择有效的素材目录");
+    const directoryPath = await fs.realpath(requestedPath);
+    const entries = await fs.readdir(directoryPath, { withFileTypes: true });
+    return buildVideoDirectorySelection({
+      directoryPath,
+      supportedExtensions: VIDEO_EXTENSIONS,
+      entries: entries.map((entry) => ({
+        name: entry.name,
+        isFile: entry.isFile(),
+        isSymbolicLink: entry.isSymbolicLink(),
+      })),
+    });
+  };
+
+  ipcMain.handle("video:openDirectory", async () => {
+    const result = await dialog.showOpenDialog({
+      title: "选择自动剪片素材目录",
+      properties: ["openDirectory"],
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+    return inspectVideoDirectory(result.filePaths[0]);
+  });
+
+  ipcMain.handle("video:inspectDirectory", async (_event, directoryPath) => {
+    return inspectVideoDirectory(directoryPath);
+  });
+
   ipcMain.handle("video:inspectPath", async (_event, filePath) => {
     if (!filePath || typeof filePath !== "string") {
       throw new Error("无效的文件路径");
@@ -8477,7 +8524,8 @@ app.whenReady().then(async () => {
   });
 
   // --- edit plans ---
-  const getEditPreviewRoot = () => path.join(app.getPath("userData"), "editing");
+  const getEditPreviewRoot = () =>
+    buildManagedVideoEditingRoot(app.getPath("userData"));
   const getEditVoiceoverRoot = () => path.join(getEditPreviewRoot(), "voiceovers");
   const safeEditPreviewPlanId = (planId) => {
     const value = String(planId || "").trim();
@@ -8570,9 +8618,7 @@ app.whenReady().then(async () => {
       throw new Error("未配置 complex_text 任务槽位，无法复审剪辑脚本");
     }
     const prompt = buildEditScriptReviewPrompt({ artifact: script });
-    const completion = await callJsonCompletionWithRetry(
-      reviewerProvider,
-      {
+    const reviewRequest = {
         ...prompt,
         temperature: 0.1,
         responseFormat: {
@@ -8583,16 +8629,42 @@ app.whenReady().then(async () => {
             schema: EDIT_SCRIPT_REVIEW_SCHEMA,
           },
         },
-      },
-    );
-    const review = parseEditScriptReview(completion.parsed, {
-      artifact: script,
-      inventory,
-      metrics,
-      provider: reviewerProvider.id,
-      model: completion.model || reviewerProvider.model,
-      createdAt: Date.now(),
-    });
+      };
+    let completion = null;
+    let review = null;
+    let reviewParseError = null;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      completion = await callJsonCompletionWithRetry(
+        reviewerProvider,
+        reviewRequest,
+      );
+      try {
+        review = parseEditScriptReview(completion.parsed, {
+          artifact: script,
+          inventory,
+          metrics,
+          criticIdentity: createEditScriptCriticExecutionIdentity({
+            provider: reviewerProvider.id,
+            model: reviewerProvider.model,
+            revision: completion.model || reviewerProvider.model,
+          }),
+          createdAt: Date.now(),
+        });
+        break;
+      } catch (error) {
+        reviewParseError = error;
+        if (attempt < 2) {
+          log.warn(
+            "editPlans:evaluate",
+            "Critic 输出未通过领域校验，重试一次",
+            error?.message || error,
+          );
+        }
+      }
+    }
+    if (!completion || !review) {
+      throw reviewParseError || new Error("Critic 没有返回有效复审报告");
+    }
     const targetScore = Math.max(
       0,
       Math.min(100, Number(options.targetScore) || 85),
@@ -9061,6 +9133,9 @@ app.whenReady().then(async () => {
       generatedAt: Date.now(),
       plannerProvider: provider.id,
       plannerModel: completion.model || provider.model,
+      ...(basePlan.provenance.variant
+        ? { variant: basePlan.provenance.variant }
+        : {}),
       ...(basePlan.provenance.storyOutline
         ? { storyOutline: basePlan.provenance.storyOutline }
         : {}),
@@ -9442,38 +9517,18 @@ app.whenReady().then(async () => {
     if (!rendered?.outputPath || !fsSync.existsSync(rendered.outputPath)) {
       throw new Error("最终成片没有成功生成");
     }
-    let destinationPath = String(payload.destinationPath || "").trim();
-    let selectedByDialog = false;
-    if (!destinationPath) {
-      const safeGoal = String(plan.provenance.goal || "ClipIQ")
-        .replace(/[<>:"/\\|?*\u0000-\u001F]/g, "-")
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, 80) || "ClipIQ";
-      const result = await dialog.showSaveDialog({
-        title: "导出最终成片",
-        defaultPath: path.join(
-          app.getPath("videos"),
-          `${safeGoal}-${plan.id.slice(-8)}.mp4`,
-        ),
-        filters: [{ name: "MP4 视频", extensions: ["mp4"] }],
-      });
-      if (result.canceled || !result.filePath) return { cancelled: true };
-      destinationPath = result.filePath;
-      selectedByDialog = true;
-    }
-    destinationPath = path.resolve(destinationPath);
-    if (path.extname(destinationPath).toLowerCase() !== ".mp4") {
-      destinationPath += ".mp4";
-    }
-    if (!selectedByDialog && fsSync.existsSync(destinationPath)) {
-      throw new Error("导出目标文件已存在");
-    }
+    const destinationPath = buildManagedVideoExportPath({
+      userDataPath: app.getPath("userData"),
+      sessionId: plan.sessionId,
+      goal: plan.provenance.goal,
+      planId: plan.id,
+      renderDigest: rendered.renderDigest,
+    });
     await fs.mkdir(path.dirname(destinationPath), { recursive: true });
     const tempPath = `${destinationPath}.clipiq-${process.pid}-${Date.now()}.tmp`;
     try {
       await fs.copyFile(rendered.outputPath, tempPath);
-      if (selectedByDialog) await fs.rm(destinationPath, { force: true });
+      await fs.rm(destinationPath, { force: true });
       await fs.rename(tempPath, destinationPath);
     } catch (error) {
       await fs.rm(tempPath, { force: true });
@@ -9708,11 +9763,19 @@ app.whenReady().then(async () => {
 
     const goal = String(payload.goal || session.goal || "").trim();
     if (!goal) throw new Error("生成粗剪需要剪辑目标");
-    const targetDurationSec = Number(payload.targetDurationSec ?? session.targetDurationSec);
-    if (!(Number.isFinite(targetDurationSec) && targetDurationSec > 0)) {
+    const durationMode = payload.durationMode === "auto" ? "auto" : "manual";
+    const requestedTargetDurationSec = Number(
+      payload.targetDurationSec ?? session.targetDurationSec,
+    );
+    if (
+      durationMode === "manual"
+      && !(Number.isFinite(requestedTargetDurationSec) && requestedTargetDurationSec > 0)
+    ) {
       throw new Error("生成粗剪需要有效目标时长");
     }
-    let targetDurationUs = Math.round(targetDurationSec * 1_000_000);
+    let targetDurationUs = durationMode === "auto"
+      ? 30_000_000
+      : Math.round(requestedTargetDurationSec * 1_000_000);
     const identityConfidence = payload.minimumIdentityConfidence == null
       ? undefined
       : Number(payload.minimumIdentityConfidence);
@@ -9731,7 +9794,7 @@ app.whenReady().then(async () => {
     )];
     if (videoIds.length === 0) throw new Error("Studio 会话没有选择素材");
     const minimumUsefulContentRecall = payload.minimumUsefulContentRecall == null
-      ? 0
+      ? (durationMode === "auto" ? 0.8 : 0)
       : Number(payload.minimumUsefulContentRecall);
     if (
       !Number.isFinite(minimumUsefulContentRecall)
@@ -9872,27 +9935,42 @@ app.whenReady().then(async () => {
     for (let offset = 0; offset < candidateResult.candidates.length; offset += curatorChunkSize) {
       const chunk = candidateResult.candidates.slice(offset, offset + curatorChunkSize);
       const curatorPrompt = buildUsefulContentCuratorPrompt({ goal, candidates: chunk });
-      const completion = await callJsonCompletionWithRetry(provider, {
-        ...curatorPrompt,
-        temperature: 0.1,
-        responseFormat: {
-          type: "json_schema",
-          json_schema: {
-            name: "useful_content_inventory",
-            strict: false,
-            schema: USEFUL_CONTENT_INVENTORY_SCHEMA,
+      let parsedInventory = { inventory: null, errors: [] };
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const completion = await callJsonCompletionWithRetry(provider, {
+          ...curatorPrompt,
+          ...(attempt === 0
+            ? {}
+            : {
+              userText: [
+                curatorPrompt.userText,
+                "",
+                "# 上次输出校验失败",
+                parsedInventory.errors.slice(0, 12).join("；"),
+                "请重新返回本批全部 candidateId，每个恰好一次。",
+              ].join("\n"),
+            }),
+          temperature: 0.1,
+          responseFormat: {
+            type: "json_schema",
+            json_schema: {
+              name: "useful_content_inventory",
+              strict: false,
+              schema: USEFUL_CONTENT_INVENTORY_SCHEMA,
+            },
           },
-        },
-      });
-      const parsedInventory = parseUsefulContentInventory(
-        completion.parsed,
-        chunk,
-        {
-          goal,
-          assessedAt: evidenceGeneratedAt,
-          minimumConfidence: 0.55,
-        },
-      );
+        });
+        parsedInventory = parseUsefulContentInventory(
+          completion.parsed,
+          chunk,
+          {
+            goal,
+            assessedAt: evidenceGeneratedAt,
+            minimumConfidence: 0.55,
+          },
+        );
+        if (parsedInventory.inventory) break;
+      }
       if (!parsedInventory.inventory) {
         throw new Error(
           `源素材内容裁判输出无效: ${parsedInventory.errors.slice(0, 8).join("；")}`,
@@ -9940,7 +10018,12 @@ app.whenReady().then(async () => {
       },
       validation: { valid: true, warnings: [], errors: [] },
     }, usefulContentInventory, minimumUsefulContentRecall);
-    if (!feasibility.feasibleAtTargetDuration) {
+    if (durationMode === "auto") {
+      targetDurationUs = recommendAutomaticTargetDurationUs({
+        uniqueUsefulDurationUs: feasibility.uniqueUsefulDurationUs,
+        minimumUsefulContentRecall,
+      });
+    } else if (!feasibility.feasibleAtTargetDuration) {
       if (payload.autoExtendTargetDuration === false) {
         const error = new Error(
           `USEFUL_RETENTION_INFEASIBLE: 目标时长 ${(targetDurationUs / 1_000_000).toFixed(1)} 秒`
@@ -10293,7 +10376,12 @@ app.whenReady().then(async () => {
       usefulContentInventory,
       usefulRetention: plans[0]?.provenance?.usefulContent?.retention,
       materialAudit: plans[0]?.provenance?.materialAudit,
-      targetDurationAdjusted: targetDurationUs !== Math.round(targetDurationSec * 1_000_000),
+      targetDurationAdjusted: durationMode === "auto"
+        || targetDurationUs !== Math.round(requestedTargetDurationSec * 1_000_000),
+      durationMode,
+      ...(durationMode === "auto"
+        ? { recommendedTargetDurationSec: targetDurationUs / 1_000_000 }
+        : {}),
       evidenceQuality,
     };
   });
@@ -12053,9 +12141,25 @@ app.whenReady().then(async () => {
 
   // analysis:start → 入队 analysis kind,await 任务跑完(保持原本"await 拿分析结果"的 IPC 语义,
   // useStartAnalysis 依赖 .then(analysis => analysis.id/result))。排队期间这个 promise 挂起。
-  ipcMain.handle("analysis:start", (event, args) => {
+  const canonicalAnalysisStartResult = (result) => {
+    const analysisId = String(result?.analysisId || result?.id || "").trim();
+    if (!analysisId) {
+      throw new Error("分析任务已结束，但没有返回 analysisId");
+    }
+    const row = getDb().prepare("SELECT * FROM analyses WHERE id = ?").get(
+      analysisId,
+    );
+    if (!row) {
+      throw new Error(`分析任务已结束，但找不到分析记录: ${analysisId}`);
+    }
+    return rowToAnalysis(row);
+  };
+
+  ipcMain.handle("analysis:start", async (event, args) => {
     const videoId = args?.videoId || args?.project?.id;
-    if (!videoId || !taskScheduler) return runAnalysisStart(event, args); // 兜底
+    if (!videoId || !taskScheduler) {
+      return canonicalAnalysisStartResult(await runAnalysisStart(event, args));
+    }
     let title = args?.project?.videoName || args?.project?.title || "结构拆解";
     if (title === "结构拆解") {
       try {
@@ -12070,7 +12174,9 @@ app.whenReady().then(async () => {
       resumeAnalysisId: args?.resumeAnalysisId,
       title,
     }, { refId: videoId, title });
-    return taskScheduler.whenSettled(task.id);
+    return canonicalAnalysisStartResult(
+      await taskScheduler.whenSettled(task.id),
+    );
   });
 
   // 续跑被中断的分析:复用同一 analysisId + 磁盘 checkpoint,从上次停的阶段接着跑。

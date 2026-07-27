@@ -206,6 +206,20 @@ export type InspectedVideo = {
   bitRate?: number;
 };
 
+export type SelectedVideoDirectory = {
+  directoryPath: string;
+  files: Array<{
+    videoId: string;
+    filePath: string;
+    filename: string;
+  }>;
+  excludedHoldoutFiles: Array<{
+    filename: string;
+    reason: "frozen_holdout";
+  }>;
+  skippedEntryCount: number;
+};
+
 export type DownloadedVideo = InspectedVideo & {
   videoId: string;
   platform: "douyin" | "xiaohongshu" | "bilibili" | "tiktok" | "unknown";
@@ -477,6 +491,10 @@ declare global {
       getSystemStats: () => Promise<SystemStats>;
       getProcessList: () => Promise<ProcessEntry[]>;
       openVideoFile: () => Promise<InspectedVideo | null>;
+      openVideoDirectory: () => Promise<SelectedVideoDirectory | null>;
+      inspectVideoDirectory: (
+        directoryPath: string,
+      ) => Promise<SelectedVideoDirectory>;
       inspectVideoPath: (filePath: string) => Promise<InspectedVideo>;
       getPathForFile: (file: File) => string;
       downloadVideo: (url: string) => Promise<DownloadedVideo>;
@@ -585,6 +603,7 @@ declare global {
         minimumUsefulContentRecall?: number;
         preferredSourceCoverage?: number;
         autoExtendTargetDuration?: boolean;
+        durationMode?: "auto" | "manual";
         reviewFeedback?: string[];
         minimumIdentityConfidence?: number;
         personIds?: string[];
@@ -612,6 +631,8 @@ declare global {
         usefulRetention?: UsefulRetentionMetrics;
         materialAudit?: MaterialAudit;
         targetDurationAdjusted: boolean;
+        durationMode?: "auto" | "manual";
+        recommendedTargetDurationSec?: number;
         evidenceQuality: AnalysisEvidenceQualityReport;
       }>;
       getEditPlanPreview: (planId: string) => Promise<EditPlanPreview | null>;
@@ -625,7 +646,6 @@ declare global {
       }>;
       exportEditPlanVideo: (payload: {
         planId: string;
-        destinationPath?: string;
       }) => Promise<
         | { cancelled: true }
         | {

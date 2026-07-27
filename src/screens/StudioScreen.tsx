@@ -17,6 +17,7 @@ import {
 } from "./studio-duration";
 import type {
   AppLocation,
+  AutoRoughCutRunSummary,
   EditFeedbackAction,
   EditPlan,
   EditScriptReviewReport,
@@ -466,7 +467,7 @@ function StudioEditorScreen() {
         steps,
         missingShots: collectMissingShots(steps),
         currentEditPlanId: result.plan.id,
-        output: { kind: "draft" },
+        output: { ...session.output, kind: "draft" },
         updatedAt: new Date().toISOString(),
       });
     } catch (e) {
@@ -504,7 +505,7 @@ function StudioEditorScreen() {
         steps,
         missingShots: collectMissingShots(steps),
         currentEditPlanId: result.plan.id,
-        output: { kind: "draft" },
+        output: { ...session.output, kind: "draft" },
         updatedAt: new Date().toISOString(),
       });
     } catch (error) {
@@ -586,12 +587,48 @@ function StudioEditorScreen() {
       setPreviewError("");
       setReplacingClipId("");
       setReplacementCandidates({});
+      const latestReview = nextPlan.provenance.scriptReview?.review;
+      const latestVariant = nextPlan.provenance.variant;
+      const autoRoughCutRun = session.output?.autoRoughCutRun;
+      const updatedAutoRoughCutRun = autoRoughCutRun && latestReview
+        ? {
+          ...autoRoughCutRun,
+          variants: autoRoughCutRun.variants.map((entry) => {
+            const matches = entry.finalPlanId === planId
+              || entry.finalPlanId === nextPlan.id
+              || (
+                latestVariant?.key
+                && entry.variantKey === latestVariant.key
+              );
+            if (!matches) return entry;
+            const updated = {
+              ...entry,
+              finalPlanId: nextPlan.id,
+              criticScore: latestReview.overallScore,
+              rounds: Math.max(
+                entry.rounds,
+                nextPlan.provenance.scriptReview?.round || 1,
+              ),
+            };
+            if (entry.finalPlanId !== nextPlan.id) {
+              delete updated.preview;
+            }
+            return updated;
+          }),
+        }
+        : autoRoughCutRun;
       upsertSession({
         ...session,
         steps,
         missingShots: collectMissingShots(steps),
         currentEditPlanId: nextPlan.id,
-        output: { kind: "draft" },
+        output: {
+          ...session.output,
+          kind: "draft",
+          ...(updatedAutoRoughCutRun
+            ? { autoRoughCutRun: updatedAutoRoughCutRun }
+            : {}),
+        },
         updatedAt: new Date().toISOString(),
       });
     } catch (error) {
@@ -625,7 +662,7 @@ function StudioEditorScreen() {
         steps,
         missingShots: collectMissingShots(steps),
         currentEditPlanId: result.plan.id,
-        output: { kind: "draft" },
+        output: { ...session.output, kind: "draft" },
         updatedAt: new Date().toISOString(),
       });
       return true;
@@ -744,7 +781,7 @@ function StudioEditorScreen() {
         steps,
         missingShots: collectMissingShots(steps),
         currentEditPlanId: result.plan.id,
-        output: { kind: "draft" },
+        output: { ...session.output, kind: "draft" },
         updatedAt: new Date().toISOString(),
       });
     } catch (error) {
@@ -774,7 +811,7 @@ function StudioEditorScreen() {
         steps: nextSteps,
         missingShots: collectMissingShots(nextSteps),
         currentEditPlanId: result.plan.id,
-        output: { kind: "draft" },
+        output: { ...session.output, kind: "draft" },
         updatedAt: new Date().toISOString(),
       });
     } catch (error) {
@@ -812,7 +849,7 @@ function StudioEditorScreen() {
         steps,
         missingShots: collectMissingShots(steps),
         currentEditPlanId: result.plan.id,
-        output: { kind: "draft" },
+        output: { ...session.output, kind: "draft" },
         updatedAt: new Date().toISOString(),
       });
       return true;
@@ -1055,6 +1092,9 @@ function StudioEditorScreen() {
               {genError}
             </div>
           )}
+          {session.output?.autoRoughCutRun && (
+            <AutoRoughCutRunPanel summary={session.output.autoRoughCutRun} />
+          )}
           {variantPlans.length > 1 && (
             <section className="mb-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-3">
               <div className="flex items-center justify-between gap-3">
@@ -1075,6 +1115,14 @@ function StudioEditorScreen() {
                   const variant = plan.provenance.variant;
                   const facts = editPlanComparisonFacts(plan);
                   const active = currentPlan?.id === plan.id;
+                  const runVariant = session.output?.autoRoughCutRun?.variants
+                    .find((entry) =>
+                      entry.finalPlanId === plan.id
+                      || entry.variantKey === variant?.key
+                    );
+                  const criticScore =
+                    plan.provenance.scriptReview?.review?.overallScore
+                    ?? runVariant?.criticScore;
                   return (
                     <button
                       key={plan.id}
@@ -1104,6 +1152,17 @@ function StudioEditorScreen() {
                       <div className="mt-1.5 text-[10px] font-mono text-slate-500 dark:text-slate-400">
                         {facts.clipCount} 镜头 · {facts.videoCount} 素材 · {formatTimeShort(plan.actualDurationUs / 1_000_000)}
                       </div>
+                      {runVariant && (
+                        <div className="mt-1 text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                          {runVariant.preview ? "可播放" : "渲染失败"}
+                          {criticScore != null
+                            ? ` · Critic ${criticScore.toFixed(0)}`
+                            : ""}
+                          {runVariant.rounds > 0
+                            ? ` · ${runVariant.rounds} 轮`
+                            : ""}
+                        </div>
+                      )}
                       {facts.emotionLabels && (
                         <div className="mt-0.5 truncate text-[10px] text-slate-500 dark:text-slate-400">
                           {facts.emotionLabels}
@@ -1872,6 +1931,83 @@ function StudioEditorScreen() {
         </aside>
       </div>
     </div>
+  );
+}
+
+function formatRunDuration(durationMs: number): string {
+  if (durationMs < 60_000) return `${(durationMs / 1_000).toFixed(1)}s`;
+  const minutes = Math.floor(durationMs / 60_000);
+  const seconds = Math.round((durationMs % 60_000) / 1_000);
+  return `${minutes}m ${seconds}s`;
+}
+
+function AutoRoughCutRunPanel({
+  summary,
+}: {
+  summary: AutoRoughCutRunSummary;
+}) {
+  const stageFacts = [
+    ["导入", summary.stageDurationMs.import],
+    ["分析", summary.stageDurationMs.analysis],
+    ["规划", summary.stageDurationMs.planning],
+    ["复审", summary.stageDurationMs.critic],
+    ["渲染", summary.stageDurationMs.render],
+  ] as const;
+  const playableCount = summary.variants.filter((variant) =>
+    variant.preview
+  ).length;
+  return (
+    <section className="mb-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-4">
+      <div className="flex items-start gap-3">
+        <div className="h-8 w-8 shrink-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 flex items-center justify-center">
+          <Sparkles className="h-4 w-4 text-slate-600 dark:text-slate-300" strokeWidth={1.5} />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <h3 className="text-[14px] font-semibold text-slate-900 dark:text-slate-100">
+              自动粗剪运行
+            </h3>
+            <span className="rounded-sm bg-emerald-50 dark:bg-emerald-950/40 px-1.5 py-0.5 text-[10px] font-mono text-emerald-700 dark:text-emerald-300">
+              {playableCount}/{summary.variants.length} 可播放
+            </span>
+          </div>
+          <div className="mt-1 truncate text-[10.5px] font-mono text-slate-500 dark:text-slate-400" title={summary.directoryPath}>
+            {summary.directoryPath}
+          </div>
+        </div>
+        <div className="text-right">
+          <div className="text-[20px] leading-none font-mono font-medium text-slate-900 dark:text-slate-100">
+            {formatRunDuration(summary.totalDurationMs)}
+          </div>
+          <div className="mt-1 text-[10px] font-mono text-slate-500">
+            总耗时
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-3 grid grid-cols-5 gap-2">
+        {stageFacts.map(([label, durationMs]) => (
+          <div
+            key={label}
+            className="rounded-md bg-slate-50 dark:bg-slate-800/60 px-2 py-1.5"
+          >
+            <div className="text-[10px] text-slate-500">{label}</div>
+            <div className="mt-0.5 text-[11.5px] font-mono text-slate-800 dark:text-slate-200">
+              {formatRunDuration(durationMs)}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
+        <span>{summary.mode === "auto" ? "Auto" : "高级"}</span>
+        <span>目标 {formatTimeShort(summary.targetDurationSec)}</span>
+        <span>素材 {summary.selectedFileCount}</span>
+        <span>新分析 {summary.analyzedFileCount}</span>
+        <span>复用 {summary.reusedAnalysisCount}</span>
+        <span>Holdout 隔离 {summary.excludedHoldoutFiles.length}</span>
+      </div>
+    </section>
   );
 }
 

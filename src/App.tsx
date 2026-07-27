@@ -29,7 +29,7 @@ export default function App() {
         <div className="flex-1 min-h-0 flex">
           <Sidebar />
           <div className="flex-1 min-w-0 relative">
-            <AnimatePresence mode="wait">
+            <AnimatePresence mode="sync">
               <motion.div
                 key={routeKey}
                 initial={{ opacity: 0, y: 10 }}
