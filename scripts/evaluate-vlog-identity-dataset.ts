@@ -491,6 +491,9 @@ async function main(): Promise<void> {
       throw new Error("--provider 必须是 sface 或 auraface");
     }
     const embeddingProviderKey = providerText as EmbeddingProviderKey;
+    if (embeddingProviderKey === "auraface" && threshold == null) {
+      throw new Error("AuraFace 尚无生产阈值，评测必须显式提供 --threshold");
+    }
     const legacySfacePath = optionValue(args, "--sface-model");
     if (legacySfacePath && embeddingProviderKey !== "sface") {
       throw new Error("--sface-model 不能与 --provider auraface 同时使用");

@@ -112,4 +112,30 @@ describe("人物库自动聚类", () => {
       policy,
     })).toEqual([]);
   });
+
+  it("可把写入范围限制为本次新建人物，存量人物之间只做 dry-run", () => {
+    const input = {
+      people: [
+        { id: "person-existing", status: "auto" as const },
+        { id: "person-new", status: "auto" as const },
+      ],
+      appearances: [
+        appearance("existing", "person-existing", "track-existing", [1, 0]),
+        appearance("new", "person-new", "track-new", [1, 0]),
+      ],
+      differentPersonPairs: [],
+      policy,
+    };
+    expect(planAutomaticPersonMerges({
+      ...input,
+      mergeableSourcePersonIds: [],
+    })).toEqual([]);
+    expect(planAutomaticPersonMerges({
+      ...input,
+      mergeableSourcePersonIds: ["person-new"],
+    })).toEqual([expect.objectContaining({
+      sourcePersonId: "person-new",
+      targetPersonId: "person-existing",
+    })]);
+  });
 });

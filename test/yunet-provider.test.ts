@@ -128,4 +128,38 @@ describe("YuNet Provider", () => {
       }),
     ]));
   });
+
+  it("接受独立 embedding provider，并按该模型隔离 descriptor", () => {
+    const provider = new YuNetFaceAnalysisProvider({
+      modelPath: "/tmp/yunet.onnx",
+      embeddingProvider: {
+        descriptor: {
+          id: "test-arcface-512",
+          role: "embedding",
+          version: "1",
+          licenseName: "Apache-2.0",
+          productionUse: "allowed",
+        },
+        getReadiness: async () => ({ ready: true }),
+        embed: async () => [1, 0],
+      },
+    });
+    expect(provider.descriptor.id).toContain("test-arcface-512");
+    expect(provider.descriptor.models).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "test-arcface-512" }),
+    ]));
+    expect(() => new YuNetFaceAnalysisProvider({
+      modelPath: "/tmp/yunet.onnx",
+      embeddingModelPath: "/tmp/sface.onnx",
+      embeddingProvider: {
+        descriptor: {
+          id: "duplicate",
+          role: "embedding",
+          productionUse: "allowed",
+        },
+        getReadiness: async () => ({ ready: true }),
+        embed: async () => [1],
+      },
+    })).toThrow(/不能同时配置/);
+  });
 });

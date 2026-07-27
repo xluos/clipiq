@@ -72,9 +72,22 @@ npm run vlog:validate-dataset -- /absolute/path/to/dataset/manifest.json \
 
 ```bash
 npm run vlog:evaluate-identity-dataset -- /absolute/path/to/dataset/manifest.json
+
+npm run vlog:evaluate-identity-dataset -- /absolute/path/to/dataset/manifest.json \
+  --provider auraface \
+  --embedding-model /absolute/path/to/glintr100.onnx \
+  --threshold 0.5
 ```
 
-该命令只抽人物真值窄窗的中间帧，使用临时 SQLite，不写业务数据库；阈值对比时可传 `--threshold <number>`。
+该命令只抽人物真值窄窗的中间帧，使用临时 SQLite，不写业务数据库；阈值对比时可传 `--threshold <number>`。报告包含 pair precision/recall、错误合并、B-Cubed precision/recall/F1、singleton、人物碎片率、每脸/P95 推理耗时、单素材耗时、峰值 RSS 和模型体积。SFace 与 AuraFace 必须分别标定阈值，不能跨模型复用。
+
+存量人物合并只允许先运行只读预演：
+
+```bash
+npm run identity:merge-dry-run -- --json
+```
+
+该命令输出预计合并轮次、相似度、runner-up、出镜数量和受影响素材，不写数据库。
 
 命令通过项目内 `ffprobe-static` 读取真实文件，不修改素材，检查：
 
