@@ -149,7 +149,10 @@ async function findDaemonBinary() {
   // 4. PATH
   return new Promise((resolve) => {
     const which = process.platform === "win32" ? "where" : "which";
-    const child = spawn(which, ["ai-model-daemon"], { stdio: ["ignore", "pipe", "ignore"] });
+    const child = spawn(which, ["ai-model-daemon"], {
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
     let out = "";
     child.stdout.on("data", (c) => { out += c.toString(); });
     child.on("close", () => {
@@ -241,6 +244,7 @@ async function ensureDaemon() {
   const child = spawn(binary, ["serve", "--http", `:${port}`], {
     stdio: ["ignore", "pipe", "pipe"],
     detached: true,
+    windowsHide: true,
   });
 
   await new Promise((resolve, reject) => {

@@ -162,7 +162,10 @@ async function resolveLlamaServerPath() {
 
   return new Promise((resolve) => {
     const which = process.platform === "win32" ? "where" : "which";
-    const child = spawn(which, ["llama-server"], { stdio: ["ignore", "pipe", "ignore"] });
+    const child = spawn(which, ["llama-server"], {
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
     let out = "";
     child.stdout.on("data", (c) => {
       out += c.toString();
@@ -233,7 +236,10 @@ async function ensureLlamaServer(onProgress = () => {}) {
       const args = asset.format === "tar.gz"
         ? ["-xzf", archivePath, "-C", tmpExtract]
         : ["-xf", archivePath, "-C", tmpExtract];
-      const child = spawn("tar", args, { stdio: ["ignore", "pipe", "pipe"] });
+      const child = spawn("tar", args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
       let stderr = "";
       child.stderr.on("data", (c) => {
         stderr += c.toString();
@@ -264,6 +270,7 @@ async function ensureLlamaServer(onProgress = () => {}) {
     await new Promise((resolve) => {
       const child = spawn("xattr", ["-dr", "com.apple.quarantine", llamaCppInstallDir()], {
         stdio: "ignore",
+        windowsHide: true,
       });
       child.on("error", () => resolve(undefined));
       child.on("exit", () => resolve(undefined));
@@ -587,6 +594,7 @@ async function start(modelKey, { onLog, contextSize } = {}) {
     cwd: path.dirname(llmPath),
     env: { ...process.env },
     stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
   });
   state.process = child;
   // 落盘 PID 文件: 下次 electron 启动能识别这个 sidecar (即便我们这次被强杀)
