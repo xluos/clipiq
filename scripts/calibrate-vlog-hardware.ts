@@ -397,8 +397,8 @@ function detectEnvironment(
   const dirtyOutput = gitValue(["status", "--porcelain"]);
   const dependencies = Object.fromEntries(
     [
-      "@ffmpeg-installer/ffmpeg",
-      "ffprobe-static",
+      "ffmpeg-static",
+      "@derhuerst/ffprobe-static",
       "tsx",
       "electron",
     ].flatMap((name) => {
@@ -931,11 +931,11 @@ function main(): void {
 
   const ffmpegExecutable = options.ffmpegOverride
     || process.env.FFMPEG_PATH
-    || bundledToolPath("@ffmpeg-installer/ffmpeg")
+    || bundledToolPath("ffmpeg-static")
     || "ffmpeg";
   const ffprobeExecutable = options.ffprobeOverride
     || process.env.FFPROBE_PATH
-    || bundledToolPath("ffprobe-static")
+    || bundledToolPath("@derhuerst/ffprobe-static")
     || "ffprobe";
   const detected = detectEnvironment(ffmpegExecutable, ffprobeExecutable);
   const warnings = [...detected.warnings];

@@ -1037,7 +1037,13 @@ function VideosTab({
 
         {/* 视频信息 */}
         <div className="flex gap-4 items-start">
-          <VideoThumbnail localVideoPath={sv.localVideoPath || sv.localPath} thumbnailUrl={sv.thumbnailUrl} title={sv.title} />
+          <VideoThumbnail
+            videoId={sv.id}
+            localVideoPath={sv.localVideoPath || sv.localPath}
+            playUrl={sv.playUrl}
+            thumbnailUrl={sv.thumbnailUrl}
+            title={sv.title}
+          />
           <div className="flex-1 min-w-0">
             <h3 className="text-[16px] font-semibold text-slate-900 dark:text-slate-100">{sv.title}</h3>
             <div className="text-[11px] font-mono tracking-wider text-slate-500 dark:text-slate-400 mt-1.5 flex items-center gap-2 flex-wrap">

@@ -48,7 +48,7 @@ import {
   ensureVideoAnalyzed,
   needsVideoAnalysis,
 } from "../lib/video-analysis-service";
-import { ClipIQVideoPlayer } from "../components/ClipIQVideoPlayer";
+import { PlayableVideoPlayer } from "../components/PlayableVideoPlayer";
 
 export function LibraryScreen() {
   const { currentLocation } = useApp();
@@ -84,6 +84,21 @@ async function refreshLibraryAnalysisData() {
     queryClient.invalidateQueries({ queryKey: ["analyses"] }),
     queryClient.invalidateQueries({ queryKey: IDENTITY_QUERY_KEY }),
   ]);
+}
+
+function automaticCutErrorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (
+    message.includes("Vlog Planner 输出无效")
+    || message.includes("Planner 没有返回任何有效候选窗口")
+    || message.includes("sourceDecisions")
+  ) {
+    return "粗剪方案生成失败，素材分析结果已保留。请重试。";
+  }
+  return message.replace(
+    /^Error invoking remote method '[^']+': Error:\s*/,
+    "",
+  );
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -829,7 +844,7 @@ function LibraryUploadScreen() {
       setDirectoryPath(selection.directoryPath);
       await runAutomaticCut(selection);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(automaticCutErrorMessage(e));
       setBusy("");
     }
   };
@@ -1204,9 +1219,11 @@ function ShotListScreen() {
           <div className="flex w-full items-start justify-center">
             <div className="relative flex aspect-video w-full items-center justify-center overflow-hidden rounded-xl border border-slate-200/50 bg-black dark:border-slate-800/50">
               {videoPlaybackUrl(asset) ? (
-                <ClipIQVideoPlayer
+                <PlayableVideoPlayer
                   key={asset.id}
-                  src={videoPlaybackUrl(asset)}
+                  videoId={asset.id}
+                  sourceUrl={videoPlaybackUrl(asset)}
+                  playUrl={asset.playUrl}
                   preload="metadata"
                   poster={asset.thumbnailUrl || shots[0]?.thumbnailUrl}
                   title={displayTitle}

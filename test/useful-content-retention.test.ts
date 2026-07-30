@@ -2,11 +2,23 @@ import { describe, expect, it } from "vitest";
 import type { EditPlan } from "../src/types";
 import type { VlogCandidate } from "../electron/editing/candidate-builder";
 import {
+  buildUsefulContentCuratorPrompt,
   calculateUsefulRetention,
   parseUsefulContentInventory,
   summarizeUsefulInventoryBySource,
   usefulCandidatesFromInventory,
 } from "../electron/editing/useful-content-retention";
+
+it("明确把开拍准备、碎碎念和收机话语排除在有用内容之外", () => {
+  const prompt = buildUsefulContentCuratorPrompt({
+    goal: "旅行短片",
+    candidates: [candidate("a", 0, 5_000_000)],
+  });
+
+  expect(prompt.systemText).toContain("与主题无关的碎碎念");
+  expect(prompt.systemText).toContain("收机话语");
+  expect(prompt.systemText).toContain("必须收紧 usefulRangesUs");
+});
 
 function candidate(
   candidateId: string,

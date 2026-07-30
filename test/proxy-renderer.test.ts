@@ -35,11 +35,11 @@ import {
 const execFileAsync = promisify(execFile);
 const moduleRequire = createRequire(import.meta.url);
 const ffmpegPath = (
-  moduleRequire("@ffmpeg-installer/ffmpeg") as { path: string }
-).path;
+  moduleRequire("ffmpeg-static") as string
+);
 const ffprobePath = (
-  moduleRequire("ffprobe-static") as { path: string }
-).path;
+  moduleRequire("@derhuerst/ffprobe-static") as string
+);
 
 function clip(patch: Partial<VideoClip> = {}): VideoClip {
   return {

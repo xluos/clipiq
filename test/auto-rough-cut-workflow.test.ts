@@ -275,10 +275,12 @@ describe("auto rough cut workflow", () => {
     expect(fixture.generateEditPlan).toHaveBeenCalledWith(
       expect.objectContaining({
         durationMode: "auto",
-        minimumUsefulContentRecall: 0.8,
         canvas: { width: 1080, height: 1920, fps: 25 },
         variantCount: 2,
       }),
+    );
+    expect(fixture.generateEditPlan.mock.calls[0][0]).not.toHaveProperty(
+      "minimumUsefulContentRecall",
     );
     expect(fixture.generateEditPlan.mock.calls[0][0]).not.toHaveProperty(
       "targetDurationSec",
@@ -365,5 +367,84 @@ describe("auto rough cut workflow", () => {
       && entry.error === "Critic unavailable"
       && entry.preview
     )).toBe(true);
+  });
+
+  it("analyzes two independent source files concurrently", async () => {
+    const fixture = fakeApi({ criticFails: true });
+    const files = ["a.mp4", "b.mp4", "c.mp4"].map((filename) => ({
+      videoId: `video-${filename[0]}`,
+      filePath: `C:\\素材\\${filename}`,
+      filename,
+    }));
+    const completedIds = new Set<string>();
+    let listCallCount = 0;
+    let inFlight = 0;
+    let maximumInFlight = 0;
+    fixture.api.listVideos = async () => {
+      listCallCount += 1;
+      if (listCallCount === 1) return [];
+      return files.map((entry) => ({
+        id: entry.videoId,
+        title: entry.filename,
+        sourceType: "local" as const,
+        localPath: entry.filePath,
+        durationSec: 10,
+        width: 1920,
+        height: 1080,
+        orientation: "landscape" as const,
+        videoRole: "asset" as const,
+        status: completedIds.has(entry.videoId)
+          ? "completed" as const
+          : "ready" as const,
+        tags: [],
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:01.000Z",
+      }));
+    };
+    fixture.api.inspectVideoPath = async (filePath) => ({
+      filePath,
+      mediaUrl: filePath,
+      filename: filePath.split("\\").at(-1) || filePath,
+      durationSec: 10,
+      width: 1920,
+      height: 1080,
+      orientation: "landscape",
+      hasAudio: true,
+    });
+    fixture.api.listShots = async () => [];
+    fixture.api.analyzeVideo = async ({ videoId }) => {
+      inFlight += 1;
+      maximumInFlight = Math.max(maximumInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      completedIds.add(videoId);
+      inFlight -= 1;
+      return {
+        id: `analysis-${videoId}`,
+        videoId,
+        pipelineId: "builtin-pipeline",
+        status: "completed",
+        startedAt: "2026-01-01T00:00:00.000Z",
+        completedAt: "2026-01-01T00:00:01.000Z",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      };
+    };
+
+    await runAutoRoughCutWorkflow(
+      fixture.api,
+      {
+        directoryPath: "C:\\素材",
+        files,
+        excludedHoldoutFiles: [],
+        skippedEntryCount: 0,
+      },
+      {
+        goal: "旅行短片",
+        targetDurationSec: 60,
+        canvas: { width: 1920, height: 1080, fps: 25 },
+        variantCount: 2,
+      },
+    );
+
+    expect(maximumInFlight).toBe(2);
   });
 });

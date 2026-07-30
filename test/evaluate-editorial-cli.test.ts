@@ -129,8 +129,8 @@ import type {
 const temporaryDirectories: string[] = [];
 const testRequire = createRequire(import.meta.url);
 const ffmpegPath = (
-  testRequire("@ffmpeg-installer/ffmpeg") as { path: string }
-).path;
+  testRequire("ffmpeg-static") as string
+);
 
 function formalExecutionTrace(input: {
   stage: "curator" | "planner" | "critic";
@@ -1962,8 +1962,8 @@ describe("editorial evaluation CLI identity documents", () => {
       vramBytes: 8 * 1_024 ** 3,
       clipiqVersion: "0.2.1",
       dependencies: {
-        "@ffmpeg-installer/ffmpeg": "1.1.0",
-        "ffprobe-static": "3.1.0",
+        "ffmpeg-static": "5.3.0",
+        "@derhuerst/ffprobe-static": "5.3.0",
         tsx: "4.20.3",
         electron: "36.9.3",
       },
@@ -1997,14 +1997,14 @@ describe("editorial evaluation CLI identity documents", () => {
     const stale = structuredClone(report);
     stale.environment.osRelease = "10.0.22631";
     stale.environment.nodeVersion = "v20.0.0";
-    stale.environment.dependencies["ffprobe-static"] = "2.0.0";
+    stale.environment.dependencies["@derhuerst/ffprobe-static"] = "5.2.0";
     stale.environment.tools.ffmpeg = "ffmpeg version 6.0";
     stale.hardwareProfile.gpuModel = "Another GPU";
     stale.hardwareProfile.vramBytes = 12 * 1_024 ** 3;
     expect(() =>
       assertHardwareCalibrationRuntimeBinding(stale, current)
     ).toThrow(
-      /osRelease.*nodeVersion.*GPU.*VRAM.*dependency:ffprobe-static.*tool:ffmpeg/,
+      /osRelease.*nodeVersion.*GPU.*VRAM.*dependency:.*ffprobe-static.*tool:ffmpeg/,
     );
   });
 

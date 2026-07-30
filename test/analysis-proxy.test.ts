@@ -50,6 +50,31 @@ describe("分析代理", () => {
     ]));
   });
 
+  it("优先使用 NVENC 时保留相同的分析代理画面规格", () => {
+    const descriptor = createAnalysisProxyDescriptor({
+      sourcePath: "C:\\素材\\a.mp4",
+      source: { width: 3840, height: 2160, durationSec: 60 },
+      fingerprint: { size: 100, mtimeMs: 200 },
+      cacheRoot: "C:\\cache",
+    });
+    const args = buildAnalysisProxyArgs(
+      descriptor,
+      "C:\\cache\\temp.mp4",
+      "h264_nvenc",
+    );
+    expect(args).toEqual(expect.arrayContaining([
+      "-hwaccel", "cuda",
+      "-hwaccel_output_format", "cuda",
+      "-c:v", "h264_nvenc",
+      "-cq", "28",
+      "-b:v", "0",
+    ]));
+    expect(args[args.indexOf("-vf") + 1]).toContain(
+      "scale_cuda=960:540:format=yuv420p,fps=12",
+    );
+    expect(args).not.toContain("-crf");
+  });
+
   it("源文件大小或修改时间变化会使 manifest 失效", () => {
     const descriptor = createAnalysisProxyDescriptor({
       sourcePath: "C:\\素材\\a.mp4",

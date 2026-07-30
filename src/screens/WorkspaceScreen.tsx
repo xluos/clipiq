@@ -8,7 +8,7 @@ import { FileText, ArrowLeft, Folder, Search, Star, ExternalLink, Copy, Check, R
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { AnalysisNode, AnalysisNodeType, DanmakuEmotionAxis, Video } from "../types";
 import { formatTime } from "@/lib/utils";
-import { ClipIQVideoPlayer } from "../components/ClipIQVideoPlayer";
+import { PlayableVideoPlayer } from "../components/PlayableVideoPlayer";
 
 // 弹幕情绪 → 颜色 / 中文标签 (用于时间轴情绪带 + 节点卡片小标签)
 const EMOTION_COLORS: Record<DanmakuEmotionAxis | "neutral", string> = {
@@ -307,9 +307,11 @@ export function WorkspaceScreen() {
         <div className={`flex flex-col relative shrink-0 ${leftWidthClass} min-h-0 bg-slate-100/50 dark:bg-black/20`}>
           <div className="flex-1 relative flex items-center justify-center p-4 min-h-0">
             <div className="relative w-full h-full max-w-full max-h-full flex items-center justify-center rounded-xl overflow-hidden bg-black shadow-xl border border-slate-200/50 dark:border-slate-800/50">
-              <ClipIQVideoPlayer
+              <PlayableVideoPlayer
                 ref={videoRef}
-                src={project.localVideoPath}
+                videoId={project.id}
+                sourceUrl={project.localVideoPath}
+                playUrl={project.playUrl}
                 poster={project.thumbnailUrl}
                 title={project.title}
                 controllerClassName="h-full w-full"

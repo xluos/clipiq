@@ -2,7 +2,7 @@ import { type ReactNode, useEffect, useState } from "react";
 import { PhotoProvider, PhotoView } from "react-photo-view";
 import "react-photo-view/dist/react-photo-view.css";
 import { X, Play } from "lucide-react";
-import { ClipIQVideoPlayer } from "./ClipIQVideoPlayer";
+import { PlayableVideoPlayer } from "./PlayableVideoPlayer";
 
 // ── 图片查看器 ──
 // 单张: <ImageView src={url}><img .../></ImageView>
@@ -18,8 +18,10 @@ export function ImageView({ src, children }: { src: string; children: ReactNode 
 
 // ── 视频播放器弹窗 ──
 
-export function VideoPlayerModal({ src, poster, open, onClose }: {
+export function VideoPlayerModal({ videoId, src, playUrl, poster, open, onClose }: {
+  videoId?: string;
   src: string;
+  playUrl?: string;
   poster?: string;
   open: boolean;
   onClose: () => void;
@@ -45,8 +47,10 @@ export function VideoPlayerModal({ src, poster, open, onClose }: {
         >
           <X className="w-4 h-4" strokeWidth={2} />
         </button>
-        <ClipIQVideoPlayer
-          src={src}
+        <PlayableVideoPlayer
+          videoId={videoId}
+          sourceUrl={src}
+          playUrl={playUrl}
           poster={poster}
           autoPlay
           preload="auto"
@@ -65,8 +69,10 @@ function toMediaUrl(p: string | undefined): string | undefined {
   return `media://external/${encodeURIComponent(p)}`;
 }
 
-export function VideoThumbnail({ localVideoPath, thumbnailUrl, title, className }: {
+export function VideoThumbnail({ videoId, localVideoPath, playUrl, thumbnailUrl, title, className }: {
+  videoId?: string;
   localVideoPath?: string;
+  playUrl?: string;
   thumbnailUrl?: string;
   title?: string;
   className?: string;
@@ -89,7 +95,16 @@ export function VideoThumbnail({ localVideoPath, thumbnailUrl, title, className 
           </div>
         )}
       </div>
-      {src && <VideoPlayerModal src={src} poster={thumbnailUrl} open={open} onClose={() => setOpen(false)} />}
+      {src && (
+        <VideoPlayerModal
+          videoId={videoId}
+          src={src}
+          playUrl={playUrl}
+          poster={thumbnailUrl}
+          open={open}
+          onClose={() => setOpen(false)}
+        />
+      )}
     </>
   );
 }

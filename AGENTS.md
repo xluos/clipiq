@@ -25,6 +25,18 @@ ClipIQ 是一个 Electron 桌面视频分析工具。看视频 → 抽帧 + 字�
 
 `electron:dev` 改 renderer 走 HMR;**改 `electron/*.cjs`(main / preload / runtime)必须 kill concurrently 重启,Vite HMR 不重载 main 进程**。
 
+## WSL 源码与 Windows Electron 启动模式
+
+本仓库在 Windows 桌面开发时采用“源码位于 WSL 文件系统、进程运行在 Windows”模式，不是通过 WSLg 启动 Linux Electron：
+
+- 工作区可以通过 `Z:\home\...` 或 `\\wsl.localhost\Ubuntu-24.04\home\...` 访问，但 `node` / `npm` / `electron` 必须来自 Windows。
+- 启动前用 `node -p "process.platform + ' ' + process.execPath"` 确认输出为 `win32` 和 Windows Node 路径。
+- `node_modules/electron/path.txt` 在 Windows 安装中必须指向 `electron.exe`；出现 `electron`、`.so` 或 Linux 平台可选包，说明依赖由 WSL npm 安装，不能用于 Windows 窗口。
+- **同一份 `node_modules` 不得在 Windows npm 与 WSL npm 之间复用。** Electron、esbuild、Rollup 等包含平台相关二进制，混用会造成无法启动、找不到可选包或无窗口。
+- 需要 Windows 窗口时，从 Windows PowerShell 运行 `npm ci` / `npm run electron:dev`。如果还需要 Linux 工具链，使用独立 checkout/worktree 和独立 `node_modules`。
+- 改 main/preload 后必须重启完整 Electron 主进程；仅有 renderer HMR 会出现“按钮已显示但 IPC handler 未注册”。
+- 真正的 WSL Linux Electron + WSLg 是另一套运行模式，需要 Linux Electron、Wayland/X11 和系统依赖；不要与本仓库默认 Windows-native 模式混为一谈。
+
 ## 设计系统
 
 **做 UI 改动前必须先读 `DESIGN.md`。**

@@ -94,7 +94,7 @@ export const VLOG_PLANNER_OUTPUT_SCHEMA = {
       },
     },
   },
-  required: ["selections", "voiceover", "sourceDecisions"],
+  required: ["selections", "voiceover"],
 };
 
 export const VLOG_OUTLINE_OUTPUT_SCHEMA = {
@@ -363,17 +363,18 @@ export function buildVlogPlannerPrompt(input: {
       "每个选择必须根据该候选真实事件、字幕和剪辑作用标注 emotion：tone 只能是 neutral/calm/warm/upbeat/tense/reflective，intensity 与 confidence 均为 0-1，reason 不超过 40 个字符。",
       "emotion 表示成片这一镜头需要承载的情绪，不得把素材中没有证据的具体情感或人物心理当成事实。",
       ...((input.sourceVideoIds || []).length > 0 ? [
-        "必须审阅给出的全部连续源文件，并为每个 videoId 返回一条 sourceDecisions。不能只解释已选择的少数文件。",
-        "included 表示该文件至少有一个候选进入 selections；excluded 表示没有候选进入成片，reason 必须写清具体内容或质量原因，不能只写“未选择”“时长限制”。",
+        "必须审阅给出的全部连续源文件，但只选择对当前叙事真正有用的候选；程序会根据 selections 自动生成逐文件去留审计。",
         "源文件按拍摄时间排列，默认保持一天出行的时间推进；只有明确的叙事理由才能打乱顺序。",
-        `尽量让不同源文件中的有效片段进入成片，期望覆盖约 ${Math.round((input.preferredSourceCoverage ?? 0.8) * 100)}%，但不得为覆盖率加入 filler/reject。`,
+        ...((input.preferredSourceCoverage || 0) > 0
+          ? [`在不加入 filler/reject 的前提下，期望覆盖约 ${Math.round((input.preferredSourceCoverage || 0) * 100)}% 的源文件。`]
+          : ["没有源文件覆盖率配额；不得为了使用更多文件而加入准备话语、收尾废话、重复内容或无信息过场。"]),
       ] : []),
       ...(longForm ? [
         "这是长篇粗剪：必须覆盖叙事大纲的主要章节，保留事件起因、行动过程、变化和结果，不能只是精彩镜头集锦。",
         "优先保留对后文有解释作用的对白和动作上下文；不得为了节奏删除理解事件所必需的镜头。",
         "避免连续使用语义重复的候选。选择片段总时长应接近目标时长，素材不足时宁可短于目标也不要重复。",
       ] : []),
-      ...(input.minimumUsefulContentRecall != null ? [
+      ...((input.minimumUsefulContentRecall || 0) > 0 ? [
         `程序将按真实源时间区间验证：最终成片至少覆盖独立内容裁判冻结的 ${Math.round(input.minimumUsefulContentRecall * 100)}% 去重有用内容时长。不要用 filler、重复镜头或增加源文件数量凑数。`,
       ] : []),
       ...((input.reviewFeedback || []).length > 0 ? [
@@ -423,7 +424,7 @@ export function buildVlogPlannerPrompt(input: {
       ...((input.sourceAssessmentSummaries || []).length > 0 ? [
         "",
         "# 全素材独立裁判摘要",
-        "这些摘要覆盖全部源文件；sourceDecisions 的理由必须引用对应摘要中的具体内容判断。",
+        "这些摘要覆盖全部源文件；只从其中判定为 essential/useful 的真实时间窗口选择。",
         ...(input.sourceAssessmentSummaries || []),
       ] : []),
       "",
@@ -431,7 +432,7 @@ export function buildVlogPlannerPrompt(input: {
       candidates,
       "",
       "# 输出",
-      '{"selections":[{"candidateId":"真实候选 candidateId","intent":"该时间窗口在叙事中的作用","confidence":0.9,"emotion":{"tone":"upbeat","intensity":0.7,"confidence":0.8,"reason":"动作推进，节奏轻快"}}],"voiceover":[{"afterCandidateId":"已选择且非末尾的 candidateId","text":"下一镜头开始播放的必要补充旁白"}],"sourceDecisions":[{"videoId":"真实源文件 videoId","decision":"included|excluded","reason":"具体入选价值或淘汰原因"}]}',
+      '{"selections":[{"candidateId":"真实候选 candidateId","intent":"该时间窗口在叙事中的作用","confidence":0.9,"emotion":{"tone":"upbeat","intensity":0.7,"confidence":0.8,"reason":"动作推进，节奏轻快"}}],"voiceover":[{"afterCandidateId":"已选择且非末尾的 candidateId","text":"下一镜头开始播放的必要补充旁白"}]}',
       "按最终播放顺序排列。不得返回候选集之外的 candidateId，不得重复 candidateId。",
     ].join("\n"),
   };
@@ -587,11 +588,6 @@ export function parseVlogPlannerOutput(
       }
       seenVideoIds.add(videoId);
       sourceDecisions.push({ videoId, decision, reason: reason.slice(0, 240) });
-    }
-    for (const videoId of sourceVideoIds) {
-      if (!seenVideoIds.has(videoId)) {
-        errors.push(`sourceDecisions 遗漏源文件: ${videoId}`);
-      }
     }
   }
   return { selections, voiceovers, sourceDecisions, errors };

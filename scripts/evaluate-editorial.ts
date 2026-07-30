@@ -27,7 +27,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import ffprobeStatic from "ffprobe-static";
+import ffprobeStatic from "@derhuerst/ffprobe-static";
 import {
   editorialMediaProbeAttestationDigest,
   editorialMaterialSourceBindingDigest,
@@ -223,8 +223,8 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..");
 const moduleRequire = createRequire(import.meta.url);
 const CALIBRATION_RUNTIME_DEPENDENCIES = [
-  "@ffmpeg-installer/ffmpeg",
-  "ffprobe-static",
+  "ffmpeg-static",
+  "@derhuerst/ffprobe-static",
   "tsx",
   "electron",
 ] as const;
@@ -2889,10 +2889,8 @@ function ffprobeExecutable(): string {
 }
 
 function ffmpegExecutable(): string {
-  const value = moduleRequire("@ffmpeg-installer/ffmpeg") as unknown;
-  const bundled = value && typeof value === "object" && "path" in value
-    ? String(value.path || "")
-    : "";
+  const value = moduleRequire("ffmpeg-static") as unknown;
+  const bundled = typeof value === "string" ? value : "";
   return process.env.FFMPEG_PATH || bundled || "ffmpeg";
 }
 
@@ -6751,8 +6749,8 @@ async function dependencySnapshot(): Promise<
       "typescript",
       "vite",
       "vitest",
-      "@ffmpeg-installer/ffmpeg",
-      "ffprobe-static",
+      "ffmpeg-static",
+      "@derhuerst/ffprobe-static",
     ];
     for (const name of dependencyNames) {
       const version = lock.packages?.[`node_modules/${name}`]?.version;

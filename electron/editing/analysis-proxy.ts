@@ -1,7 +1,13 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 
-export const ANALYSIS_PROXY_VERSION = 1;
+export const ANALYSIS_PROXY_VERSION = 2;
+
+export type AnalysisVideoEncoder =
+  | "libx264"
+  | "h264_nvenc"
+  | "h264_qsv"
+  | "h264_videotoolbox";
 
 export type AnalysisSourceInfo = {
   width: number;
@@ -30,6 +36,7 @@ export type AnalysisProxyDescriptor = {
   version: number;
   required: boolean;
   reasons: string[];
+  source: AnalysisSourceInfo;
   cacheKey: string;
   sourcePath: string;
   sourceFingerprint: AnalysisSourceFingerprint;
@@ -45,6 +52,7 @@ export type AnalysisProxyManifest = {
   sourceFingerprint: AnalysisSourceFingerprint;
   outputPath: string;
   spec: AnalysisProxySpec;
+  encoder?: AnalysisVideoEncoder;
   createdAt: string;
 };
 
@@ -101,6 +109,7 @@ export function createAnalysisProxyDescriptor(input: {
     version: ANALYSIS_PROXY_VERSION,
     required: reasons.length > 0,
     reasons,
+    source: input.source,
     cacheKey,
     sourcePath: path.resolve(input.sourcePath),
     sourceFingerprint: input.fingerprint,
@@ -113,23 +122,48 @@ export function createAnalysisProxyDescriptor(input: {
 export function buildAnalysisProxyArgs(
   descriptor: AnalysisProxyDescriptor,
   outputPath: string,
+  encoder: AnalysisVideoEncoder = descriptor.spec.videoCodec,
 ): string[] {
   const { spec } = descriptor;
   const fit = `min(1\\,${spec.longEdge}/max(iw\\,ih))`;
   const keyframeInterval = Math.max(1, Math.round(spec.fps * 2));
+  const useCudaPipeline = encoder === "h264_nvenc";
+  const sourceLongEdge = Math.max(descriptor.source.width, descriptor.source.height);
+  const scale = sourceLongEdge > 0
+    ? Math.min(1, spec.longEdge / sourceLongEdge)
+    : 1;
+  const cudaWidth = Math.max(2, Math.floor((descriptor.source.width * scale) / 2) * 2);
+  const cudaHeight = Math.max(2, Math.floor((descriptor.source.height * scale) / 2) * 2);
+  const encoderArgs = encoder === "h264_nvenc"
+    ? ["-c:v", encoder, "-preset", "fast", "-cq", String(spec.crf), "-b:v", "0"]
+    : encoder === "h264_qsv"
+      ? ["-c:v", encoder, "-global_quality", String(spec.crf)]
+      : encoder === "h264_videotoolbox"
+        ? ["-c:v", encoder, "-q:v", "65"]
+        : [
+            "-c:v", spec.videoCodec,
+            "-preset", spec.preset,
+            "-crf", String(spec.crf),
+          ];
   return [
     "-y",
+    ...(useCudaPipeline
+      ? ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+      : []),
     "-i", descriptor.sourcePath,
     "-map", "0:v:0",
     "-an",
-    "-vf", [
-      `scale=trunc(iw*${fit}/2)*2:trunc(ih*${fit}/2)*2`,
-      `fps=${spec.fps}`,
-      `format=${spec.pixelFormat}`,
-    ].join(","),
-    "-c:v", spec.videoCodec,
-    "-preset", spec.preset,
-    "-crf", String(spec.crf),
+    "-vf", useCudaPipeline
+      ? [
+          `scale_cuda=${cudaWidth}:${cudaHeight}:format=${spec.pixelFormat}`,
+          `fps=${spec.fps}`,
+        ].join(",")
+      : [
+          `scale=trunc(iw*${fit}/2)*2:trunc(ih*${fit}/2)*2`,
+          `fps=${spec.fps}`,
+          `format=${spec.pixelFormat}`,
+        ].join(","),
+    ...encoderArgs,
     "-g", String(keyframeInterval),
     "-keyint_min", String(keyframeInterval),
     "-sc_threshold", "0",

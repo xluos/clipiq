@@ -4,13 +4,13 @@ const MINIMUM_AUTO_DURATION_US = 30 * SECOND_US;
 
 export type AutomaticDurationRecommendationInput = {
   uniqueUsefulDurationUs: number;
-  minimumUsefulContentRecall?: number;
 };
 
 /**
- * Auto mode follows the amount of independent useful content rather than raw
- * footage duration. Duplicate and rejected ranges have already been removed by
- * the useful-content inventory before this function runs.
+ * Auto mode grows with independent useful content, but it is not a retention
+ * quota. Longer source sets produce longer edits while progressively stronger
+ * compression keeps setup chatter and low-value tails from being used merely
+ * to hit a percentage.
  */
 export function recommendAutomaticTargetDurationUs(
   input: AutomaticDurationRecommendationInput,
@@ -19,15 +19,19 @@ export function recommendAutomaticTargetDurationUs(
     0,
     Math.round(Number(input.uniqueUsefulDurationUs) || 0),
   );
-  const minimumUsefulContentRecall = input.minimumUsefulContentRecall == null
-    ? 0.8
-    : Math.max(0, Math.min(1, Number(input.minimumUsefulContentRecall) || 0));
-  const requiredUsefulDurationUs = Math.ceil(
-    uniqueUsefulDurationUs * minimumUsefulContentRecall,
-  );
+  const usefulSeconds = uniqueUsefulDurationUs / SECOND_US;
+  const firstTwoMinutes = Math.min(usefulSeconds, 120);
+  const nextEightMinutes = Math.min(Math.max(0, usefulSeconds - 120), 480);
+  const longTail = Math.max(0, usefulSeconds - 600);
+  const editorialTargetSeconds = usefulSeconds <= 0
+    ? 0
+    : 20
+      + firstTwoMinutes * 0.45
+      + nextEightMinutes * 0.3
+      + longTail * 0.2;
   const unroundedTargetUs = Math.max(
     MINIMUM_AUTO_DURATION_US,
-    requiredUsefulDurationUs,
+    Math.round(editorialTargetSeconds * SECOND_US),
   );
   return Math.ceil(unroundedTargetUs / ROUNDING_STEP_US) * ROUNDING_STEP_US;
 }

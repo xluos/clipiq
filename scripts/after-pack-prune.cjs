@@ -52,19 +52,6 @@ function archName(context) {
   return process.arch;
 }
 
-function ffprobeDirsToRemove(arch) {
-  const dirs = [
-    path.join("node_modules", "ffprobe-static", "bin", "linux"),
-    path.join("node_modules", "ffprobe-static", "bin", "win32"),
-  ];
-  if (arch === "arm64") {
-    dirs.push(path.join("node_modules", "ffprobe-static", "bin", "darwin", "x64"));
-  } else if (arch === "x64") {
-    dirs.push(path.join("node_modules", "ffprobe-static", "bin", "darwin", "arm64"));
-  }
-  return dirs;
-}
-
 async function pruneOnnxRuntime(rootDir, platform, arch) {
   const binRoot = path.join(
     rootDir,
@@ -100,14 +87,7 @@ async function pruneAsar(resourcesDir, platform, arch) {
   try {
     await asar.extractAll(asarPath, tmpDir);
     await pruneOnnxRuntime(tmpDir, platform, arch);
-    if (platform === "darwin") {
-      await patchBinaryWrappers(tmpDir, arch);
-      for (const rel of ffprobeDirsToRemove(arch)) {
-        await removePath(path.join(tmpDir, rel));
-      }
-      await removePath(path.join(tmpDir, "node_modules", "ffprobe-static", "bin"));
-      await removePath(path.join(tmpDir, "node_modules", "@ffmpeg-installer", `darwin-${arch}`, "ffmpeg"));
-    }
+    await patchBinaryWrappers(tmpDir, arch);
     await fs.rm(nextAsar, { force: true });
     await asar.createPackage(tmpDir, nextAsar);
     await fs.rename(nextAsar, asarPath);
@@ -120,7 +100,13 @@ async function pruneAsar(resourcesDir, platform, arch) {
 }
 
 async function patchBinaryWrappers(rootDir, arch) {
-  const ffprobeIndex = path.join(rootDir, "node_modules", "ffprobe-static", "index.js");
+  const ffprobeIndex = path.join(
+    rootDir,
+    "node_modules",
+    "@derhuerst",
+    "ffprobe-static",
+    "index.js",
+  );
   if (await pathExists(ffprobeIndex)) {
     await fs.writeFile(ffprobeIndex, `\
 //
@@ -136,14 +122,13 @@ const baseDir = __dirname.includes("app.asar")
   ? __dirname.replace("app.asar", "app.asar.unpacked")
   : __dirname;
 
-exports.path = path.join(baseDir, "bin", platform, arch, binary);
+module.exports = path.join(baseDir, binary);
 `, "utf8");
     console.log(`[after-pack-prune] patched ${ffprobeIndex}`);
   }
 
-  const ffmpegIndex = path.join(rootDir, "node_modules", "@ffmpeg-installer", "ffmpeg", "index.js");
-  const ffmpegPackage = path.join(rootDir, "node_modules", "@ffmpeg-installer", `darwin-${arch}`, "package.json");
-  if ((await pathExists(ffmpegIndex)) && (await pathExists(ffmpegPackage))) {
+  const ffmpegIndex = path.join(rootDir, "node_modules", "ffmpeg-static", "index.js");
+  if (await pathExists(ffmpegIndex)) {
     await fs.writeFile(ffmpegIndex, `\
 //
 // Patched by ClipIQ packaging: binaries live in app.asar.unpacked.
@@ -151,20 +136,11 @@ exports.path = path.join(baseDir, "bin", platform, arch, binary);
 const os = require("os");
 const path = require("path");
 
-const platform = os.platform() + "-" + os.arch();
 const binary = os.platform() === "win32" ? "ffmpeg.exe" : "ffmpeg";
-const packageDir = path.resolve(__dirname, "..", platform);
-const unpackedPackageDir = packageDir.includes("app.asar")
-  ? packageDir.replace("app.asar", "app.asar.unpacked")
-  : packageDir;
-const ffmpegPath = path.join(unpackedPackageDir, binary);
-const packageJson = require(path.join(packageDir, "package.json"));
-
-module.exports = {
-  path: ffmpegPath,
-  version: packageJson.ffmpeg || packageJson.version,
-  url: packageJson.homepage,
-};
+const baseDir = __dirname.includes("app.asar")
+  ? __dirname.replace("app.asar", "app.asar.unpacked")
+  : __dirname;
+module.exports = path.join(baseDir, binary);
 `, "utf8");
     console.log(`[after-pack-prune] patched ${ffmpegIndex}`);
   }
@@ -174,11 +150,14 @@ async function pruneUnpacked(resourcesDir, platform, arch) {
   const unpackedDir = path.join(resourcesDir, "app.asar.unpacked");
   await pruneOnnxRuntime(unpackedDir, platform, arch);
   if (platform !== "darwin") return;
-  for (const rel of ffprobeDirsToRemove(arch)) {
-    await removePath(path.join(unpackedDir, rel));
-  }
-  await gzipAndRemove(path.join(unpackedDir, "node_modules", "ffprobe-static", "bin", "darwin", arch, "ffprobe"));
-  await gzipAndRemove(path.join(unpackedDir, "node_modules", "@ffmpeg-installer", `darwin-${arch}`, "ffmpeg"));
+  await gzipAndRemove(path.join(
+    unpackedDir,
+    "node_modules",
+    "@derhuerst",
+    "ffprobe-static",
+    "ffprobe",
+  ));
+  await gzipAndRemove(path.join(unpackedDir, "node_modules", "ffmpeg-static", "ffmpeg"));
 }
 
 async function removeMatching(dir, predicate) {

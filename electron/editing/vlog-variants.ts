@@ -52,6 +52,7 @@ export async function generateDistinctVlogVariants<T>(input: {
     spec: VlogVariantSpec | null,
     avoidCandidateSequences: string[][],
     attempt: number,
+    previousErrors: string[],
   ) => Promise<{
     selections: PlannerCandidateSelection[];
     errors: string[];
@@ -81,6 +82,7 @@ export async function generateDistinctVlogVariants<T>(input: {
         spec,
         priorCandidateSequences.map((sequence) => [...sequence]),
         attempt,
+        [...lastErrors],
       );
       lastErrors = result.errors;
       if (result.errors.length > 0) continue;

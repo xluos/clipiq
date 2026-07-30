@@ -89,7 +89,7 @@ npm run identity:merge-dry-run -- --json
 
 该命令输出预计合并轮次、相似度、runner-up、出镜数量和受影响素材，不写数据库。
 
-命令通过项目内 `ffprobe-static` 读取真实文件，不修改素材，检查：
+命令通过项目内 `@derhuerst/ffprobe-static` 读取真实文件，不修改素材，检查：
 
 - 10～20 条素材、总时长 10～30 分钟。
 - 所有路径均相对 manifest，不能越出数据集目录。

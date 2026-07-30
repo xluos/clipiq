@@ -47,11 +47,11 @@ import {
 const execFileAsync = promisify(execFile);
 const moduleRequire = createRequire(import.meta.url);
 const ffmpegPath = (
-  moduleRequire("@ffmpeg-installer/ffmpeg") as { path: string }
-).path;
+  moduleRequire("ffmpeg-static") as string
+);
 const ffprobePath = (
-  moduleRequire("ffprobe-static") as { path: string }
-).path;
+  moduleRequire("@derhuerst/ffprobe-static") as string
+);
 const NOW = Date.parse("2026-07-26T04:00:01.000Z");
 const REQUESTED_AT = "2026-07-26T04:00:00.000Z";
 const SIGNING_KEY_ID = "editorial-local-render-test-key-v1";

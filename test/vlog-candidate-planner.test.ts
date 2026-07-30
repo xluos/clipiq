@@ -721,7 +721,7 @@ describe("Vlog Planner 契约", () => {
     ]));
   });
 
-  it("要求对全部源文件给出与实际选择一致的去留理由", () => {
+  it("接受可选的逐文件理由，但不再因模型遗漏整批 sourceDecisions 而失败", () => {
     const result = parseVlogPlannerOutput({
       selections: [{
         candidateId: candidate.candidateId,
@@ -761,8 +761,21 @@ describe("Vlog Planner 契约", () => {
 
     expect(incomplete.errors).toEqual(expect.arrayContaining([
       expect.stringContaining("与 selections 不一致"),
-      "sourceDecisions 遗漏源文件: video-1",
-      "sourceDecisions 遗漏源文件: video-2",
     ]));
+    expect(incomplete.errors).not.toEqual(expect.arrayContaining([
+      expect.stringContaining("sourceDecisions 遗漏源文件"),
+    ]));
+
+    const omitted = parseVlogPlannerOutput({
+      selections: [{
+        candidateId: candidate.candidateId,
+        intent: "保留当天出发动作",
+        confidence: 0.9,
+        emotion: emotion(),
+      }],
+      voiceover: [],
+    }, [candidate], ["video-1", "video-2"]);
+    expect(omitted.errors).toEqual([]);
+    expect(omitted.sourceDecisions).toEqual([]);
   });
 });

@@ -342,6 +342,26 @@ export type ProcessEntry = {
   memoryBytes: number;
 };
 
+export type PlaybackProxyProgress = {
+  videoId: string;
+  cacheKey: string;
+  stage: "probing" | "transcoding" | "ready" | "cancelled" | "failed";
+  progress: number;
+  message: string;
+};
+
+export type PlaybackProxyResult = {
+  status: "direct" | "ready" | "failed";
+  sourceUrl: string | null;
+  playUrl: string | null;
+  proxyPath: string | null;
+  cacheKey: string | null;
+  fromCache?: boolean;
+  reasons?: string[];
+  errorCode?: string;
+  error?: string;
+};
+
 export type CacheScopeStats = {
   count: number;
   bytes: number;
@@ -497,6 +517,29 @@ declare global {
       ) => Promise<SelectedVideoDirectory>;
       inspectVideoPath: (filePath: string) => Promise<InspectedVideo>;
       ensureVideoThumbnail: (videoId: string) => Promise<string | null>;
+      ensurePlaybackProxy: (payload: { videoId: string }) => Promise<PlaybackProxyResult>;
+      cancelPlaybackProxy: (payload: { videoId: string }) => Promise<{
+        ok: true;
+        cancelled: boolean;
+      }>;
+      preparePlaybackProxies: (payload?: { videoIds?: string[] }) => Promise<{
+        ok: true;
+        queued: number;
+        pending: number;
+        running: boolean;
+      }>;
+      getPlaybackProxyStats: (payload?: { videoId?: string }) => Promise<{
+        bytes: number;
+        files: number;
+        videosWithProxy: number;
+      }>;
+      clearPlaybackProxies: (payload?: { videoId?: string }) => Promise<{
+        ok: true;
+        clearedVideos: number;
+      }>;
+      onPlaybackProxyProgress: (
+        callback: (payload: PlaybackProxyProgress) => void,
+      ) => () => void;
       getPathForFile: (file: File) => string;
       downloadVideo: (url: string) => Promise<DownloadedVideo>;
       downloadVideoAsync: (url: string) => Promise<{

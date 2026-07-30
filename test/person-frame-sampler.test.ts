@@ -16,7 +16,7 @@ function shot(id: string, startSec: number, endSec: number): Shot {
 }
 
 describe("人物分析抽帧计划", () => {
-  it("按 Shot 生成一秒证据窗口，抽帧点位于窗口中点", () => {
+  it("短素材按一秒证据窗口采样，且每个短镜头至少保留一帧", () => {
     const plan = buildPersonFrameSamplePlan([
       shot("shot-a", 0, 2.4),
       shot("shot-b", 2.4, 3),
@@ -53,6 +53,15 @@ describe("人物分析抽帧计划", () => {
       },
     ]);
     expect(plan.downsampled).toBe(false);
+  });
+
+  it("四分钟长镜头自适应到两秒，并限制为 120 帧", () => {
+    const plan = buildPersonFrameSamplePlan([shot("shot-long", 0, 240)]);
+
+    expect(plan.intervalSec).toBe(2);
+    expect(plan.samples).toHaveLength(120);
+    expect(plan.samples[0].timeSec).toBe(1);
+    expect(plan.samples.at(-1)?.timeSec).toBe(239);
   });
 
   it("长素材自适应增大间隔并遵守帧数上限", () => {

@@ -23,6 +23,7 @@
 // decodeTps 是关键: completion tokens / decodeTps 主导一切长输出 stage 的耗时。
 const LOCAL_MODEL_TPS = {
   qwen3_5_0_8b_q4km: { decode: 200, prefill: 1500 },
+  qwen3_5_2b_q4km: { decode: 75, prefill: 700 },
   qwen3_5_4b_q4km: { decode: 30, prefill: 400 },
   qwen3_5_9b_q4km: { decode: 20, prefill: 300 },
 };
@@ -30,6 +31,7 @@ const LOCAL_MODEL_TPS = {
 // per-frame image encode (vision LLM 加载 jpeg → token 的额外开销, 不算在 prompt prefill 里)
 const PER_FRAME_IMAGE_ENCODE_MS = {
   qwen3_5_0_8b_q4km: 300,
+  qwen3_5_2b_q4km: 450,
   qwen3_5_4b_q4km: 800,
   qwen3_5_9b_q4km: 1200,
 };
@@ -163,26 +165,13 @@ function estimateShotsCount(durationSec) {
   return Math.max(1, Math.round(durationSec / 7.5));
 }
 
-// candidateFrames: 与 main.cjs targetFrameCount + candidateFrameCount 对齐
-function estimateTargetFrameCount(durationSec, options) {
-  const density = options?.density || "standard";
-  const mode = options?.mode || "standard";
-  const base = density === "dense" ? 6 : density === "sparse" ? 2 : 4;
-  const detailBoost = mode === "detailed" ? 1 : mode === "quick" ? -1 : 0;
-  const durationMin = Math.max(0.5, durationSec / 60);
-  const target = Math.round(durationMin * (base + detailBoost));
-  const upper = Math.max(32, Math.round(durationMin * 4));
-  return Math.max(6, Math.min(upper, target));
-}
+const {
+  candidateFrameCount,
+} = require("./analysis-frame-budget.cjs");
 
 function estimateCandidateFrames(durationSec, options, hasPrefilter, scenesCount) {
-  const target = estimateTargetFrameCount(durationSec, options);
-  if (!hasPrefilter) return target;
   const sc = scenesCount || estimateShotsCount(durationSec);
-  const perSecFloor = Math.ceil(durationSec);
-  const floor = Math.max(target, sc, perSecFloor);
-  const desired = Math.max(Math.round(floor * 1.5), floor + 8);
-  return Math.max(floor, desired);
+  return candidateFrameCount(durationSec, options, hasPrefilter, sc);
 }
 
 // keptFrames: prefilter 之后留给主分析的帧数 (经验保留率 ~40%)

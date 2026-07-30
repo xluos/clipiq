@@ -14,7 +14,7 @@ import { useTaskQueueStore } from "../stores/tasks";
 import { queryClient } from "../queries/client";
 import { IDENTITY_QUERY_KEY } from "../queries/identity";
 import { ensureVideoAnalyzed } from "../lib/video-analysis-service";
-import { ClipIQVideoPlayer } from "../components/ClipIQVideoPlayer";
+import { PlayableVideoPlayer } from "../components/PlayableVideoPlayer";
 import {
   formatStudioDuration,
   parseStudioDuration,
@@ -1232,10 +1232,10 @@ function StudioEditorScreen() {
           {session.currentEditPlanId && (
             <section className="mb-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/40 overflow-hidden">
               {preview ? (
-                <ClipIQVideoPlayer
+                <PlayableVideoPlayer
                   key={preview.mediaUrl}
                   preload="metadata"
-                  src={preview.mediaUrl}
+                  sourceUrl={preview.mediaUrl}
                   title="低清代理预览"
                   controllerClassName="h-[360px] w-full"
                 />

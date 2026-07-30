@@ -25,6 +25,12 @@ const CHANNELS = [
   { method: "inspectVideoDirectory", channel: "video:inspectDirectory", kind: "invoke" },
   { method: "inspectVideoPath", channel: "video:inspectPath", kind: "invoke" },
   { method: "ensureVideoThumbnail", channel: "video:ensureThumbnail", kind: "invoke" },
+  { method: "ensurePlaybackProxy", channel: "video:ensurePlaybackProxy", kind: "invoke" },
+  { method: "cancelPlaybackProxy", channel: "video:cancelPlaybackProxy", kind: "invoke" },
+  { method: "preparePlaybackProxies", channel: "video:preparePlaybackProxies", kind: "invoke" },
+  { method: "getPlaybackProxyStats", channel: "video:getPlaybackProxyStats", kind: "invoke" },
+  { method: "clearPlaybackProxies", channel: "video:clearPlaybackProxies", kind: "invoke" },
+  { method: "onPlaybackProxyProgress", channel: "video:playbackProxyProgress", kind: "event" },
   { method: "getPathForFile", channel: null, kind: "special" }, // webUtils,见 OVERRIDES
   { method: "downloadVideo", channel: "video:downloadUrl", kind: "invoke" },
   { method: "downloadVideoAsync", channel: "video:downloadUrlAsync", kind: "invoke" },

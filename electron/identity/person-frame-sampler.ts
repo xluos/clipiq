@@ -23,7 +23,7 @@ export type PersonFrameSamplePolicy = {
 
 export const DEFAULT_PERSON_FRAME_SAMPLE_POLICY: PersonFrameSamplePolicy = {
   baseIntervalSec: 1,
-  maxFrames: 900,
+  maxFrames: 120,
   minimumWindowSec: 0.04,
 };
 

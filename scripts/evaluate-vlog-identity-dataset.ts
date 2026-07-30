@@ -121,9 +121,7 @@ class MeasuredEmbeddingProvider implements FaceEmbeddingProvider {
 }
 
 const require = createRequire(import.meta.url);
-const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg") as {
-  path?: string;
-};
+const ffmpegStatic = require("ffmpeg-static") as string | null;
 
 function usage(): string {
   return [
@@ -310,9 +308,9 @@ async function evaluate(
     requireModelFile(options.yunetModelPath, "YuNet"),
     requireModelFile(options.embeddingModelPath, options.embeddingProviderKey),
   ]);
-  const ffmpegPath = ffmpegInstaller.path;
+  const ffmpegPath = ffmpegStatic;
   if (!ffmpegPath || !existsSync(ffmpegPath)) {
-    throw new Error("未找到 @ffmpeg-installer/ffmpeg");
+    throw new Error("未找到 ffmpeg-static");
   }
 
   const ownsFrameDir = !options.frameCacheDir;

@@ -110,6 +110,8 @@ type RunOptions = {
   createId?: () => string;
 };
 
+const ANALYSIS_CONCURRENCY = 2;
+
 function normalizedLocalPath(value: string | undefined): string {
   return String(value || "")
     .normalize("NFKC")
@@ -289,50 +291,61 @@ export async function runAutoRoughCutWorkflow(
   stageStartedAt = now();
   let analyzedFileCount = 0;
   let reusedAnalysisCount = 0;
-  for (let index = 0; index < importedVideos.length; index += 1) {
-    let video = importedVideos[index];
-    const ensured = await ensureVideoAnalyzed(api, video, {
-      pipelineId: settings.pipelineId || "builtin-pipeline",
-      onProgress: (event) => {
-        const detail = [event.stage, event.message]
-          .map((value) => String(value || "").trim())
-          .filter(Boolean)
-          .join(" · ");
-        options.onProgress?.({
-          stage: "analysis",
-          current: index + 1,
-          total: importedVideos.length,
-          message: `完整分析 ${index + 1}/${importedVideos.length} · ${video.title}`
-            + (detail ? ` · ${detail}` : ""),
-          itemProgress: Math.max(0, Math.min(100, Number(event.progress) || 0)),
-        });
-      },
-    });
-    if (ensured.reused) {
-      reusedAnalysisCount += 1;
+  let nextAnalysisIndex = 0;
+  const analyzeNext = async (): Promise<void> => {
+    while (nextAnalysisIndex < importedVideos.length) {
+      const index = nextAnalysisIndex;
+      nextAnalysisIndex += 1;
+      let video = importedVideos[index];
+      const ensured = await ensureVideoAnalyzed(api, video, {
+        pipelineId: settings.pipelineId || "builtin-pipeline",
+        onProgress: (event) => {
+          const detail = [event.stage, event.message]
+            .map((value) => String(value || "").trim())
+            .filter(Boolean)
+            .join(" · ");
+          options.onProgress?.({
+            stage: "analysis",
+            current: index + 1,
+            total: importedVideos.length,
+            message: `完整分析 ${index + 1}/${importedVideos.length} · ${video.title}`
+              + (detail ? ` · ${detail}` : ""),
+            itemProgress: Math.max(0, Math.min(100, Number(event.progress) || 0)),
+          });
+        },
+      });
+      if (ensured.reused) {
+        reusedAnalysisCount += 1;
+        progress(
+          "analysis",
+          analyzedFileCount + reusedAnalysisCount,
+          importedVideos.length,
+          `复用分析 · ${video.title}`,
+        );
+        continue;
+      }
+      analyzedFileCount += 1;
       progress(
         "analysis",
-        index + 1,
+        analyzedFileCount + reusedAnalysisCount,
         importedVideos.length,
-        `复用分析 ${index + 1}/${importedVideos.length} · ${video.title}`,
+        `分析完成 · ${video.title}`,
       );
-      continue;
+      video = {
+        ...video,
+        status: "completed",
+        currentAnalysisId: ensured.analysis?.id,
+        updatedAt: new Date(now()).toISOString(),
+      };
+      importedVideos[index] = video;
     }
-    progress(
-      "analysis",
-      index + 1,
-      importedVideos.length,
-      `分析完成 ${index + 1}/${importedVideos.length} · ${video.title}`,
-    );
-    analyzedFileCount += 1;
-    video = {
-      ...video,
-      status: "completed",
-      currentAnalysisId: ensured.analysis?.id,
-      updatedAt: new Date(now()).toISOString(),
-    };
-    importedVideos[index] = video;
-  }
+  };
+  await Promise.all(
+    Array.from(
+      { length: Math.min(ANALYSIS_CONCURRENCY, importedVideos.length) },
+      () => analyzeNext(),
+    ),
+  );
   // analyzeVideo persists the canonical video row, including the semantic title,
   // thumbnail and analysis status produced by the main process. Re-read that row
   // instead of writing the pre-analysis import object back over it.
@@ -378,7 +391,6 @@ export async function runAutoRoughCutWorkflow(
     durationMode: resolved.mode === "auto" ? "auto" : "manual",
     ...(resolved.mode === "auto"
       ? {
-        minimumUsefulContentRecall: 0.8,
         maximumCandidates: selection.files.length >= 40 ? 400 : 200,
       }
       : {}),
@@ -419,9 +431,6 @@ export async function runAutoRoughCutWorkflow(
         planId: sourcePlan.id,
         maxRounds: settings.maxRounds || 3,
         targetScore: settings.targetScore || 85,
-        ...(resolved.mode === "auto"
-          ? { minimumUsefulContentRecall: 0.8 }
-          : {}),
       });
       finalPlan = iteration.bestPlan;
       criticStatus = iteration.run.status;

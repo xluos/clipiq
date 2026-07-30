@@ -2965,11 +2965,20 @@ function DataSection() {
     dbBytes: number;
   } | null>(null);
   const [purging, setPurging] = useState(false);
+  const [proxyBusy, setProxyBusy] = useState<"prepare" | "clear" | "">("");
+  const [proxyStats, setProxyStats] = useState<{
+    bytes: number;
+    files: number;
+    videosWithProxy: number;
+  } | null>(null);
   const [statusMessage, setStatusMessage] = useState("");
 
   const refresh = useCallback(() => {
     if (!window.videoAnalyzer) return;
     window.videoAnalyzer.getDataInfo().then(setInfo).catch(() => setInfo(null));
+    window.videoAnalyzer.getPlaybackProxyStats?.()
+      .then(setProxyStats)
+      .catch(() => setProxyStats(null));
   }, []);
 
   useEffect(() => {
@@ -3001,6 +3010,36 @@ function DataSection() {
       refresh();
     } finally {
       setPurging(false);
+    }
+  };
+
+  const handlePreparePlayback = async () => {
+    if (!window.videoAnalyzer?.preparePlaybackProxies) return;
+    setProxyBusy("prepare");
+    try {
+      const result = await window.videoAnalyzer.preparePlaybackProxies();
+      setStatusMessage(`已加入后台队列：${result.queued} 条素材`);
+    } finally {
+      setProxyBusy("");
+    }
+  };
+
+  const handleClearPlayback = async () => {
+    if (!window.videoAnalyzer?.clearPlaybackProxies) return;
+    const ok = await confirm({
+      title: "清理播放代理",
+      description: `将删除 ${formatBytes(proxyStats?.bytes || 0)} 可重新生成的播放文件，不会删除原始素材。`,
+      confirmLabel: "清理",
+      destructive: true,
+    });
+    if (!ok) return;
+    setProxyBusy("clear");
+    try {
+      const result = await window.videoAnalyzer.clearPlaybackProxies();
+      setStatusMessage(`已清理 ${result.clearedVideos} 条素材的播放代理`);
+      refresh();
+    } finally {
+      setProxyBusy("");
     }
   };
 
@@ -3044,6 +3083,41 @@ function DataSection() {
           </Button>
         </div>
         {statusMessage && <p className="text-xs text-slate-500">{statusMessage}</p>}
+      </section>
+      <section className="rounded-xl border border-slate-200 bg-white p-6 text-sm dark:border-slate-800 dark:bg-[#0E0E10]">
+        <div className="flex items-start justify-between gap-6">
+          <div>
+            <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              播放代理
+            </h3>
+            <p className="mt-1 text-[12.5px] text-slate-500 dark:text-slate-400">
+              {proxyStats
+                ? `${proxyStats.videosWithProxy} 条素材 · ${formatBytes(proxyStats.bytes)}`
+                : "正在统计"}
+            </p>
+          </div>
+          <div className="flex gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={Boolean(proxyBusy) || !window.videoAnalyzer?.preparePlaybackProxies}
+              onClick={handlePreparePlayback}
+              className="border-slate-200 dark:border-slate-800"
+            >
+              准备现有素材
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={Boolean(proxyBusy) || !proxyStats?.bytes}
+              onClick={handleClearPlayback}
+              className="text-red-600 hover:bg-red-50 hover:text-red-700 dark:hover:bg-red-500/10"
+            >
+              <Trash2 className="mr-1.5 h-4 w-4" />
+              清理
+            </Button>
+          </div>
+        </div>
       </section>
       <CacheSection />
     </>

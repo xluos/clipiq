@@ -9,7 +9,7 @@ import {
   statSync,
 } from "node:fs";
 import path from "node:path";
-import ffprobeStatic from "ffprobe-static";
+import ffprobeStatic from "@derhuerst/ffprobe-static";
 import {
   frameRateFromFfprobe,
   inferFfprobeBitDepth,

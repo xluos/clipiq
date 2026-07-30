@@ -673,6 +673,10 @@ async function selfTest({ imageDataUrl, prompt, port, modelKey } = {}) {
       messages,
       max_tokens: 200,
       temperature: 0.3,
+      // Qwen3.5 默认会进入 thinking。自检只需要验证服务与可见输出，
+      // 若不显式关闭，200 token 可能全部消耗在 reasoning_content，
+      // UI 最终看到空字符串并误判模型不可用。
+      chat_template_kwargs: { enable_thinking: false },
     }),
   });
   const latencyMs = Date.now() - t0;

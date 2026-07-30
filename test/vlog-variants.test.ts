@@ -96,6 +96,35 @@ describe("Vlog 多版本契约", () => {
     })).rejects.toThrow("镜头选择完全相同");
   });
 
+  it("语义校验失败后把错误交给下一次修复请求", async () => {
+    const observedPreviousErrors: string[][] = [];
+    const result = await generateDistinctVlogVariants({
+      specs: [null],
+      maximumAttempts: 2,
+      generate: async (_spec, _avoid, attempt, previousErrors) => {
+        observedPreviousErrors.push(previousErrors);
+        return {
+          selections: attempt === 0
+            ? []
+            : [{
+              candidateId: "candidate-a",
+              shotId: "shot-a",
+              intent: "开场",
+              confidence: 1,
+            }],
+          errors: attempt === 0 ? ["模型没有返回可解析的 JSON"] : [],
+          value: attempt,
+        };
+      },
+    });
+
+    expect(result[0].value).toBe(1);
+    expect(observedPreviousErrors).toEqual([
+      [],
+      ["模型没有返回可解析的 JSON"],
+    ]);
+  });
+
   it("从真实时间线汇总可比较指标", () => {
     const current = {
       actualDurationUs: 8_000_000,

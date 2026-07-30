@@ -86,11 +86,11 @@ vi.mock(
 const execFileAsync = promisify(execFile);
 const moduleRequire = createRequire(import.meta.url);
 const ffmpegPath = (
-  moduleRequire("@ffmpeg-installer/ffmpeg") as { path: string }
-).path;
+  moduleRequire("ffmpeg-static") as string
+);
 const ffprobePath = (
-  moduleRequire("ffprobe-static") as { path: string }
-).path;
+  moduleRequire("@derhuerst/ffprobe-static") as string
+);
 
 function sha256(value: Buffer | string): string {
   return createHash("sha256").update(value).digest("hex");

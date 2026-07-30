@@ -20,10 +20,10 @@ import { validateEditPlan } from "../electron/editing/edit-plan-validator";
 const run = promisify(execFile);
 const require = createRequire(import.meta.url);
 const ffmpegPath = String(
-  (require("@ffmpeg-installer/ffmpeg") as { path: string }).path,
+  require("ffmpeg-static") as string,
 );
 const ffprobePath = String(
-  (require("ffprobe-static") as { path: string }).path,
+  require("@derhuerst/ffprobe-static") as string,
 );
 
 async function main(): Promise<void> {

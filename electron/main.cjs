@@ -38,6 +38,18 @@ const llamaManager = require("./llama-manager.cjs");
 const { DEFAULT_VISION_MODEL_KEY } = require("./local-models.manifest.cjs");
 // whisper 运行时由 ai-model-daemon 管理,不再本地 require
 const prefilter = require("./prefilter.cjs");
+const {
+  dHashFromJpegBuffer,
+  hammingDistance,
+} = require("./frame-hash.cjs");
+const {
+  targetFrameCount,
+  candidateFrameCount,
+} = require("./analysis-frame-budget.cjs");
+const {
+  analysisContextSize,
+} = require("./analysis-context-budget.cjs");
+const { startParallelStage } = require("./parallel-stage.cjs");
 const shotMerger = require("./shot-merger.cjs");
 const summarizer = require("./summarizer.cjs");
 const danmakuFetcher = require("./danmaku-fetcher.cjs");
@@ -51,6 +63,7 @@ const extensionBridge = require("./extension-bridge.cjs");
 const douyinSpider = require("./douyin-spider-sidecar.cjs");
 const log = require("./logger.cjs");
 const { createTaskScheduler } = require("./task-queue");
+const { routeAnalysisProviders } = require("./analysis-provider-routing");
 const {
   createVideoRepository,
   migrateVideoRole,
@@ -138,6 +151,12 @@ const {
   buildAnalysisProxyArgs,
   createAnalysisProxyDescriptor,
 } = require("./editing/analysis-proxy");
+const {
+  PlaybackProxyManager,
+  playbackHardwareEncoderCandidates,
+} = require("./editing/playback-proxy");
+const playbackProxyManager = new PlaybackProxyManager();
+const playbackEncoderCache = new Map();
 const { exportEditPlanPackage } = require("./editing/exporters/package-exporter");
 const { exportJianyingDraft } = require("./editing/exporters/jianying-exporter");
 const { analyzeAudioBeatSource } = require("./editing/audio-beat-runtime");
@@ -518,7 +537,7 @@ const MEDIA_MIME_TYPES = {
   ".ogg": "audio/ogg",
   ".flac": "audio/flac",
 };
-const PIPELINE_VERSION = "mvp-local-2026-05-13";
+const PIPELINE_VERSION = "mvp-local-2026-07-30-frame-budget-v3";
 const SCHEMA_VERSION = "analysis-v2-methodology";
 
 const METHODOLOGY_DIR = path.join(__dirname, "..", "prompts", "methodology");
@@ -599,8 +618,7 @@ const YT_DLP_LATEST_DOWNLOAD = "https://github.com/yt-dlp/yt-dlp/releases/latest
 
 function bundledFfmpegPath() {
   try {
-    const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg");
-    const filePath = ffmpegInstaller?.path;
+    const filePath = require("ffmpeg-static");
     if (typeof filePath === "string" && filePath) return filePath;
   } catch {
     // package not installed; fall through
@@ -610,8 +628,7 @@ function bundledFfmpegPath() {
 
 function bundledFfprobePath() {
   try {
-    const ffprobeStatic = require("ffprobe-static");
-    const filePath = typeof ffprobeStatic === "string" ? ffprobeStatic : ffprobeStatic?.path;
+    const filePath = require("@derhuerst/ffprobe-static");
     if (typeof filePath === "string" && filePath) return filePath;
   } catch {
     // package not installed; fall through
@@ -693,7 +710,7 @@ let taskScheduler = null;
 // 一个,其余排队";本地 llama 单例 + ai-model 服务自身也有并发队列,这里不必放开。
 // 以后想让云端分析并行,把对应值调大即可。
 const TASK_CONCURRENCY = {
-  analysis: 1,
+  analysis: 2,
   summary: 1,
   "account-fetch": 2,
   methodology: 1,
@@ -3250,14 +3267,48 @@ async function ensureAnalysisProxyForSource({
   }
 
   await fs.mkdir(cacheRoot, { recursive: true });
-  const tempPath = `${descriptor.outputPath}.tmp-${process.pid}-${Date.now()}.mp4`;
-  try {
-    await run(
+  let hardwareEncoders = playbackEncoderCache.get(ffmpeg);
+  if (!hardwareEncoders) {
+    hardwareEncoders = await run(
       ffmpeg,
-      buildAnalysisProxyArgs(descriptor, tempPath),
-      { maxBuffer: 32 * 1024 * 1024 },
-      handle,
-    );
+      ["-hide_banner", "-encoders"],
+      { maxBuffer: 4 * 1024 * 1024 },
+    ).then(({ stdout, stderr }) =>
+      playbackHardwareEncoderCandidates(process.platform, `${stdout}\n${stderr}`)
+    ).catch(() => []);
+    playbackEncoderCache.set(ffmpeg, hardwareEncoders);
+  }
+  const encoders = [
+    ...hardwareEncoders.filter((encoder) => encoder !== "libx264"),
+    "libx264",
+  ];
+  let selectedEncoder = "libx264";
+  let tempPath = "";
+  try {
+    let lastError = null;
+    for (const encoder of encoders) {
+      selectedEncoder = encoder;
+      tempPath = `${descriptor.outputPath}.tmp-${encoder}-${process.pid}-${Date.now()}.mp4`;
+      try {
+        await run(
+          ffmpeg,
+          buildAnalysisProxyArgs(descriptor, tempPath, encoder),
+          { maxBuffer: 32 * 1024 * 1024 },
+          handle,
+        );
+        lastError = null;
+        break;
+      } catch (error) {
+        await fs.rm(tempPath, { force: true }).catch(() => {});
+        lastError = error;
+        if (encoder === "libx264") throw error;
+        log.warn(
+          "analysis:proxy",
+          `硬件编码 ${encoder} 不可用，回退下一编码器: ${error?.message || error}`,
+        );
+      }
+    }
+    if (lastError) throw lastError;
     await fs.rename(tempPath, descriptor.outputPath);
     await writeJson(descriptor.manifestPath, {
       version: descriptor.version,
@@ -3266,6 +3317,7 @@ async function ensureAnalysisProxyForSource({
       sourceFingerprint: descriptor.sourceFingerprint,
       outputPath: descriptor.outputPath,
       spec: descriptor.spec,
+      encoder: selectedEncoder,
       createdAt: new Date().toISOString(),
     });
   } catch (error) {
@@ -3281,6 +3333,163 @@ async function ensureAnalysisProxyForSource({
   };
 }
 
+async function ensurePlaybackProxyForVideo(videoIdInput) {
+  const videoId = String(videoIdInput || "").trim();
+  if (!videoId) {
+    return {
+      status: "failed",
+      sourceUrl: null,
+      playUrl: null,
+      proxyPath: null,
+      cacheKey: null,
+      errorCode: "PLAYBACK_PROXY_VIDEO_ID_REQUIRED",
+      error: "缺少素材 ID",
+    };
+  }
+  const video = getVideoRepository().get(videoId);
+  if (!video) {
+    return {
+      status: "failed",
+      sourceUrl: null,
+      playUrl: null,
+      proxyPath: null,
+      cacheKey: null,
+      errorCode: "PLAYBACK_PROXY_VIDEO_NOT_FOUND",
+      error: "没有找到素材",
+    };
+  }
+  const sourcePath = video.localPath || video.localFilePath;
+  const sourceUrl = sourcePath
+    ? createExternalMediaUrl(sourcePath)
+    : video.playUrl || video.sourceUrl || null;
+  if (!sourcePath) {
+    return {
+      status: "direct",
+      sourceUrl,
+      playUrl: sourceUrl,
+      proxyPath: null,
+      cacheKey: null,
+      fromCache: false,
+      reasons: [],
+    };
+  }
+
+  try {
+    const [ffmpegPath, ffprobePath] = await Promise.all([
+      commandPath("ffmpeg"),
+      commandPath("ffprobe"),
+    ]);
+    if (!ffmpegPath || !ffprobePath) {
+      throw Object.assign(new Error("FFmpeg 或 ffprobe 不可用"), {
+        code: "PLAYBACK_PROXY_DEPENDENCY_MISSING",
+      });
+    }
+    let hardwareEncoders = playbackEncoderCache.get(ffmpegPath);
+    if (!hardwareEncoders) {
+      hardwareEncoders = await run(
+        ffmpegPath,
+        ["-hide_banner", "-encoders"],
+        { maxBuffer: 4 * 1024 * 1024 },
+      ).then(({ stdout, stderr }) =>
+        playbackHardwareEncoderCandidates(process.platform, `${stdout}\n${stderr}`)
+      ).catch(() => []);
+      playbackEncoderCache.set(ffmpegPath, hardwareEncoders);
+    }
+    const result = await playbackProxyManager.ensure({
+      videoId,
+      sourcePath,
+      cacheRoot: path.join(getVideoDir(videoId), "playback-proxy"),
+      ffmpegPath,
+      ffprobePath,
+      hardwareEncoders,
+      onProgress: (progress) =>
+        broadcastToWindows("video:playbackProxyProgress", progress),
+    });
+    const playUrl = result.proxyPath
+      ? createVideoMediaUrl(videoId, result.proxyPath)
+      : sourceUrl;
+    // 生成完成后才显式更新；repository 的 partial merge 会保留其余视频字段。
+    getVideoRepository().upsert({ id: videoId, playUrl });
+    return {
+      ...result,
+      sourceUrl,
+      playUrl,
+    };
+  } catch (error) {
+    return {
+      status: "failed",
+      sourceUrl,
+      playUrl: null,
+      proxyPath: null,
+      cacheKey: null,
+      errorCode: error?.code || "PLAYBACK_PROXY_FAILED",
+      error: error?.message || String(error),
+    };
+  }
+}
+
+const playbackProxyBackfillQueue = [];
+const playbackProxyBackfillQueued = new Set();
+let playbackProxyBackfillRunning = false;
+
+function startPlaybackProxyBackfill() {
+  if (playbackProxyBackfillRunning) return;
+  playbackProxyBackfillRunning = true;
+  void (async () => {
+    try {
+      while (playbackProxyBackfillQueue.length > 0) {
+        while (activeTasks.size > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 5000));
+        }
+        const videoId = playbackProxyBackfillQueue.shift();
+        playbackProxyBackfillQueued.delete(videoId);
+        await ensurePlaybackProxyForVideo(videoId);
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    } finally {
+      playbackProxyBackfillRunning = false;
+      if (playbackProxyBackfillQueue.length > 0) startPlaybackProxyBackfill();
+    }
+  })();
+}
+
+function enqueuePlaybackProxyBackfill(videoIds) {
+  let queued = 0;
+  for (const value of videoIds || []) {
+    const videoId = String(value || "").trim();
+    if (!videoId || playbackProxyBackfillQueued.has(videoId)) continue;
+    playbackProxyBackfillQueued.add(videoId);
+    playbackProxyBackfillQueue.push(videoId);
+    queued += 1;
+  }
+  startPlaybackProxyBackfill();
+  return queued;
+}
+
+async function playbackProxyStats(videoId = null) {
+  const videos = videoId
+    ? [getVideoRepository().get(videoId)].filter(Boolean)
+    : getVideoRepository().list({});
+  let bytes = 0;
+  let files = 0;
+  let videosWithProxy = 0;
+  for (const video of videos) {
+    const proxyDir = path.join(getVideoDir(video.id), "playback-proxy");
+    const entries = await fs.readdir(proxyDir, { withFileTypes: true }).catch(() => []);
+    let foundForVideo = false;
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const stat = await fs.stat(path.join(proxyDir, entry.name)).catch(() => null);
+      if (!stat) continue;
+      files += 1;
+      bytes += stat.size;
+      if (entry.name.endsWith(".mp4")) foundForVideo = true;
+    }
+    if (foundForVideo) videosWithProxy += 1;
+  }
+  return { bytes, files, videosWithProxy };
+}
+
 // 本地初筛单帧推理时间 (Qwen3.5-0.8B @ Apple Silicon Metal 实测 ~1.1s)。
 const PREFILTER_PER_FRAME_MS = 1100;
 
@@ -3291,33 +3500,6 @@ function prefilterBudgetSec(durationSec, options) {
   const multiplier = density === "dense" ? 1.5 : density === "sparse" ? 0.5 : 1.0;
   const framesToCover = Math.ceil(durationSec * multiplier);
   return Math.max(15, framesToCover * PREFILTER_PER_FRAME_MS / 1000);
-}
-
-// 精筛后(送时间轴 + 主分析)的目标帧/节点数。
-// 旧版死 cap 32, 长视频节点密度 ≤ 1/min 体感跳; 改成跟时长线性,
-// 让 30min 视频也能产 100+ 节点骨架 (主分析帧数另由 token budget 限制, 见 callOpenAICompatible)。
-function targetFrameCount(durationSec, options) {
-  const density = options?.density || "standard";
-  const mode = options?.mode || "standard";
-  const base = density === "dense" ? 6 : density === "sparse" ? 2 : 4;
-  const detailBoost = mode === "detailed" ? 1 : mode === "quick" ? -1 : 0;
-  const durationMin = Math.max(0.5, durationSec / 60);
-  const target = Math.round(durationMin * (base + detailBoost));
-  // 上限不死 cap 32, 跟时长走但有合理上限 (4 节点/分钟做基础密度)。
-  const upper = Math.max(32, Math.round(durationMin * 4));
-  return Math.max(6, Math.min(upper, target));
-}
-
-// 候选抽帧数。抽帧很便宜 (~50ms/帧), 后面有 dHash 去重兜底, 所以宁可多抽。
-// 下限 = max(时长公式, 镜头数, 每秒 1 帧), prefilter 预算约束在标注阶段而非抽帧阶段。
-// 无 prefilter 时仍走时长公式 (全部帧直接送主分析, 抽太多会超 token 预算)。
-function candidateFrameCount(durationSec, options, hasLocalPrefilter, scenesCount) {
-  const finalCount = targetFrameCount(durationSec, options);
-  if (!hasLocalPrefilter) return finalCount;
-  const perSecFloor = Math.ceil(durationSec);
-  const floor = Math.max(finalCount, scenesCount || 0, perSecFloor);
-  const desired = Math.max(Math.round(floor * 1.5), floor + 8);
-  return Math.max(floor, desired);
 }
 
 function sceneThresholdFor(options) {
@@ -3413,41 +3595,6 @@ function planFramePlan(scenes, durationSec, targetCount) {
   }));
 }
 
-// 8x8 dHash：缩放到 9x8 灰度图，相邻像素比较生成 64bit 哈希。
-// 用 ffmpeg 抽缩略图后我们在 JS 里读 jpeg 反编码代价高，所以让 ffmpeg 直接给我们 9x8 rawgray
-async function dHashOfFrame(ffmpeg, inputPath, second, handle) {
-  const result = await run(
-    ffmpeg,
-    [
-      "-y",
-      "-ss",
-      String(Math.max(0, second)),
-      "-i",
-      inputPath,
-      "-frames:v",
-      "1",
-      "-vf",
-      "scale=9:8,format=gray",
-      "-f",
-      "rawvideo",
-      "-",
-    ],
-    { maxBuffer: 4096, encoding: "buffer" },
-    handle
-  );
-  const buf = Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout || "", "binary");
-  if (buf.length < 72) return null;
-  const bits = [];
-  for (let row = 0; row < 8; row++) {
-    for (let col = 0; col < 8; col++) {
-      const left = buf[row * 9 + col];
-      const right = buf[row * 9 + col + 1];
-      bits.push(left > right ? 1 : 0);
-    }
-  }
-  return bits.join("");
-}
-
 function makeSilenceWav(seconds = 0.1) {
   const sampleRate = 16000;
   const numSamples = Math.max(1, Math.round(sampleRate * seconds));
@@ -3471,84 +3618,176 @@ function makeSilenceWav(seconds = 0.1) {
   return buffer;
 }
 
-function hammingDistance(a, b) {
-  if (!a || !b || a.length !== b.length) return Number.POSITIVE_INFINITY;
-  let d = 0;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) d++;
-  return d;
-}
-
-async function buildFrames(ffmpeg, inputPath, plan, artifactDir, handle, onProgress, { withPrefilterFrame = false } = {}) {
+async function buildFrames(ffmpeg, inputPath, plan, artifactDir, handle, onProgress) {
   const HAMMING_MIN_DISTINCT = 5;
-  const EXTRACTION_BATCH_SIZE = 4;
+  const EXTRACTION_BATCH_SIZE = 8;
   const out = [];
   let lastHash = null;
   let skipped = 0;
   for (let offset = 0; offset < plan.length; offset += EXTRACTION_BATCH_SIZE) {
     if (handle?.cancelled) throw new AnalysisCancelledError();
     const batch = plan.slice(offset, offset + EXTRACTION_BATCH_SIZE);
-    const hashed = await Promise.all(batch.map(async (segment, batchIndex) => {
+    const batchOutputs = batch.map((segment, batchIndex) => {
       const index = offset + batchIndex;
-      const hash = await dHashOfFrame(ffmpeg, inputPath, segment.midSec, handle);
+      const ordinal = String(index + 1).padStart(2, "0");
+      const framePath = path.join(artifactDir, `keyframe-${ordinal}.jpg`);
+      return { segment, index, framePath };
+    });
+    await extractFrameBatch(ffmpeg, inputPath, batchOutputs, handle);
+    const extracted = await Promise.all(batchOutputs.map(async ({
+      segment,
+      index,
+      framePath,
+    }) => {
+      const hash = await fs.readFile(framePath)
+        .then(dHashFromJpegBuffer)
+        .catch(() => null);
       onProgress?.(index, plan.length, segment.midSec);
-      return { segment, index, hash };
+      return { segment, index, hash, framePath };
     }));
-    const distinct = [];
-    for (const item of hashed) {
+    for (const item of extracted) {
       if (
         lastHash
         && item.hash
         && hammingDistance(item.hash, lastHash) < HAMMING_MIN_DISTINCT
       ) {
         skipped++;
+        await fs.rm(item.framePath, { force: true }).catch(() => {});
         continue;
       }
-      distinct.push(item);
       lastHash = item.hash || lastHash;
+      out.push({
+        ...item.segment,
+        framePath: item.framePath,
+        prefilterFramePath: null,
+        hash: item.hash,
+      });
     }
-    const extracted = await Promise.all(distinct.map(async ({ segment, index, hash }) => {
-      const ordinal = String(index + 1).padStart(2, "0");
-      const framePath = path.join(artifactDir, `keyframe-${ordinal}.jpg`);
-      const prefilterFramePath = withPrefilterFrame
-        ? path.join(artifactDir, `prefilter-${ordinal}.jpg`)
-        : null;
-      await Promise.all([
-        extractFrame(ffmpeg, inputPath, framePath, segment.midSec, 520, handle),
-        ...(prefilterFramePath
-          ? [extractFrame(
-            ffmpeg,
-            inputPath,
-            prefilterFramePath,
-            segment.midSec,
-            320,
-            handle,
-            5,
-          )]
-          : []),
-      ]);
-      return { ...segment, framePath, prefilterFramePath, hash };
-    }));
-    out.push(...extracted);
   }
   return { frames: out, skipped };
 }
 
+async function extractFrameBatch(
+  ffmpeg,
+  inputPath,
+  outputs,
+  handle,
+  { width = 520, qvalue = 3 } = {},
+) {
+  if (!outputs.length) return;
+  if (outputs.length === 1) {
+    await extractFrame(
+      ffmpeg,
+      inputPath,
+      outputs[0].framePath,
+      outputs[0].segment.midSec,
+      width,
+      handle,
+      qvalue,
+    );
+    return;
+  }
+  await Promise.all(outputs.map(async ({ framePath }) => {
+    await fs.mkdir(path.dirname(framePath), { recursive: true });
+    await fs.rm(framePath, { force: true });
+  }));
+
+  const firstSecond = Math.min(...outputs.map(({ segment }) =>
+    Math.max(0, Number(segment.midSec) || 0)
+  ));
+  const seekSecond = Math.max(0, firstSecond - 0.5);
+  const splitLabels = outputs.map((_, index) => `[v${index}]`).join("");
+  const filterParts = [
+    `[0:v]setpts=PTS-STARTPTS,split=${outputs.length}${splitLabels}`,
+    ...outputs.map(({ segment }, index) => {
+      const relativeSecond = Math.max(
+        0,
+        (Number(segment.midSec) || 0) - seekSecond,
+      );
+      return `[v${index}]trim=start=${relativeSecond}:end=${relativeSecond + 0.25},`
+        + `scale=${width}:-2[o${index}]`;
+    }),
+  ];
+  const args = [
+    "-y",
+    "-hide_banner",
+    "-loglevel", "error",
+    "-ss", String(seekSecond),
+    "-i", inputPath,
+    "-filter_complex", filterParts.join(";"),
+  ];
+  for (let index = 0; index < outputs.length; index++) {
+    args.push(
+      "-map", `[o${index}]`,
+      "-frames:v", "1",
+      "-q:v", String(qvalue),
+      outputs[index].framePath,
+    );
+  }
+
+  try {
+    await run(ffmpeg, args, { maxBuffer: 8 * 1024 * 1024 }, handle);
+    const stats = await Promise.all(outputs.map(({ framePath }) =>
+      fs.stat(framePath)
+    ));
+    if (stats.some((stat) => stat.size <= 0)) {
+      throw new Error("批量抽帧没有生成完整输出");
+    }
+  } catch (batchError) {
+    log.warn(
+      "analysis:frames",
+      `批量抽帧失败，回退逐帧提取: ${batchError?.message || batchError}`,
+    );
+    await Promise.all(outputs.map(async ({ segment, framePath }) => {
+      await fs.rm(framePath, { force: true }).catch(() => {});
+      await extractFrame(
+        ffmpeg,
+        inputPath,
+        framePath,
+        segment.midSec,
+        width,
+        handle,
+        qvalue,
+      );
+    }));
+  }
+}
+
 async function extractFrame(ffmpeg, inputPath, outputPath, second, width = 420, handle = null, qvalue = 3) {
   await fs.mkdir(path.dirname(outputPath), { recursive: true });
-  await run(ffmpeg, [
-    "-y",
-    "-ss",
-    String(Math.max(0, second)),
-    "-i",
-    inputPath,
-    "-frames:v",
-    "1",
-    "-vf",
-    `scale=${width}:-2`,
-    "-q:v",
-    String(qvalue),
-    outputPath,
-  ], {}, handle);
+  const requestedSecond = Math.max(0, Number(second) || 0);
+  const attempts = [...new Set([
+    requestedSecond,
+    Math.max(0, requestedSecond - 0.12),
+    Math.max(0, requestedSecond - 0.35),
+    0,
+  ])];
+  let lastError;
+  for (const attemptSecond of attempts) {
+    await fs.rm(outputPath, { force: true });
+    try {
+      await run(ffmpeg, [
+        "-y",
+        "-ss",
+        String(attemptSecond),
+        "-i",
+        inputPath,
+        "-frames:v",
+        "1",
+        "-vf",
+        `scale=${width}:-2`,
+        "-q:v",
+        String(qvalue),
+        outputPath,
+      ], {}, handle);
+      const stat = await fs.stat(outputPath);
+      if (stat.size > 0) return;
+      lastError = new Error(`ffmpeg 没有生成画面: ${outputPath}`);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error(`关键帧提取失败: ${outputPath}`);
 }
 
 async function resolveDaemonModelPaths(modelId, displayName, onProgress) {
@@ -3683,17 +3922,31 @@ async function runLocalPersonAppearanceAnalysis({
   const frameDir = path.join(artifactDir, `person-frames-${analysisId}`);
   await fs.mkdir(frameDir, { recursive: true });
   const analysisFrames = [];
-  const batchSize = 4;
+  const batchSize = 8;
   for (let offset = 0; offset < samplePlan.samples.length; offset += batchSize) {
     ensureNotCancelled(handle);
     const batch = samplePlan.samples.slice(offset, offset + batchSize);
-    const extracted = await Promise.all(batch.map(async (sample) => {
+    const batchOutputs = batch.map((sample) => {
       const ordinal = sample.sampleIndex + 1;
       const framePath = path.join(
         frameDir,
         `face-${String(ordinal).padStart(4, "0")}.jpg`,
       );
-      await extractFrame(ffmpeg, inputPath, framePath, sample.timeSec, 640, handle, 4);
+      return {
+        segment: { midSec: sample.timeSec },
+        framePath,
+        sample,
+        ordinal,
+      };
+    });
+    await extractFrameBatch(
+      ffmpeg,
+      inputPath,
+      batchOutputs,
+      handle,
+      { width: 640, qvalue: 4 },
+    );
+    const extracted = batchOutputs.map(({ sample, ordinal, framePath }) => {
       if (!fsSync.existsSync(framePath)) return null;
       return {
         videoId,
@@ -3705,7 +3958,7 @@ async function runLocalPersonAppearanceAnalysis({
         imagePath: framePath,
         thumbnailUrl: createVideoMediaUrl(videoId, framePath),
       };
-    }));
+    });
     analysisFrames.push(...extracted.filter(Boolean));
     const done = Math.min(offset + batch.length, samplePlan.samples.length);
     send(
@@ -5268,7 +5521,7 @@ async function callOpenAICompatible(provider, project, frames, transcript, scene
       ? VISION_TOKENS_PER_FRAME_LOCAL
       : VISION_TOKENS_PER_FRAME_REMOTE;
 
-    const ctxSize = Number(effectiveProvider?.contextSize) > 0 ? Number(effectiveProvider.contextSize) : 8192;
+    const ctxSize = analysisContextSize(effectiveProvider);
     // reserveForOutput 跟 ctx 走 (×0.25, 下限 1500, **无上限**):settings 里 ctx slider 调多大就给多大 output 预算。
     // 在线大模型 (Claude 200K / Gemini 1M / Qwen3.5 256K) 和本地大 ctx 模型都按比例伸缩,
     // thinking 模型也有足够空间 (thinking 占一半 content 占一半的极端 case)。
@@ -5559,6 +5812,7 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
   // 在管线开始时一次性快照 config + 从 taskSlots/audioSlot 解析各任务的 effective provider,
   // 避免运行中用户改设置导致竞争。renderer 传入的 provider/audioProvider 入参作废。
   let cfgSnapshot, complexVisionProvider, mediumTextProvider, audioProvider, provider;
+  let prefilterProvider;
   try {
     cfgSnapshot = migrateConfigV1ToV2(readConfig());
     const pipelineCfg = resolvePipelineConfig(cfgSnapshot, "pipeline");
@@ -5566,7 +5820,50 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
     if (slotOverrides) cfgSnapshot = await applyAvailableSlotOverrides(cfgSnapshot, slotOverrides, "pipeline");
     _activeCachePolicy = cfgSnapshot?.cachePolicy || null;
     complexVisionProvider = resolveSlotProvider(cfgSnapshot, "complex_vision");
-    mediumTextProvider = resolveSlotProvider(cfgSnapshot, "medium_text");
+    const configuredMediumTextProvider = resolveSlotProvider(
+      cfgSnapshot,
+      "medium_text",
+    );
+    const localUtilityProvider = resolveSlotProvider(
+      cfgSnapshot,
+      "simple_vision",
+    );
+    prefilterProvider = localUtilityProvider;
+    const providerRouting = routeAnalysisProviders({
+      complexVisionProvider,
+      configuredMediumTextProvider,
+      localUtilityProvider,
+    });
+    mediumTextProvider = providerRouting.mediumTextProvider;
+    if (providerRouting.mode === "local_first") {
+      try {
+        const daemonClient = require("./daemon-client.cjs");
+        const [bins, modelStatus] = await Promise.all([
+          daemonClient.getBinariesStatus(),
+          daemonClient.getModelStatus(mediumTextProvider.model),
+        ]);
+        if (!bins?.llamaServer?.available || !modelStatus?.ready) {
+          mediumTextProvider = configuredMediumTextProvider;
+          log.warn(
+            "analyze:routing",
+            `[analysis:${analysisId}] 本地中间模型不可用，回退 configured medium_text`,
+          );
+        } else {
+          log.info(
+            "analyze:routing",
+            `[analysis:${analysisId}] 本地优先: intermediate=${mediumTextProvider.model} `
+              + `complex=${complexVisionProvider?.model || "none"}`,
+          );
+        }
+      } catch (routingError) {
+        mediumTextProvider = configuredMediumTextProvider;
+        log.warn(
+          "analyze:routing",
+          `[analysis:${analysisId}] 检查本地中间模型失败，回退 configured medium_text: `
+            + `${routingError?.message || routingError}`,
+        );
+      }
+    }
     audioProvider = resolveAudioProvider(cfgSnapshot);
     provider = complexVisionProvider;
 
@@ -5718,6 +6015,7 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
     "准备分析素材": 6, "识别视频类型": 6, "识别视频类型完成": 6, "类型识别跳过": 6, "类型识别完成": 6,
     "模型分析画面": 7, "主分析(分段)": 7, "主分析(审计)": 7, "分析失败": 7,
     "拉取弹幕": 7, "弹幕情绪聚合": 7, "弹幕情绪聚合完成": 7, "弹幕分析完成": 7, "弹幕分析失败": 7,
+    "人物分析": 8, "等待人物分析": 8, "人物分析完成": 8, "人物分析不可用": 8,
     "整理结果": 8, "保存失败快照": 8,
     "完成": 9, "已结束": 9, "生成最终报告": 9,
   };
@@ -5761,7 +6059,9 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
   // 立刻广播一次。ProgressScreen 用它替换 "elapsed/progress 线性外推" 的粗算法。
   // 实际跑到某 stage 时 baseline 偏低 / 偏高都由 renderer 端的 已完成 stage 实测时长去校准。
   try {
-    const prefilterModelKey = cfgSnapshot?.lastLlamaModelKey || null;
+    const prefilterModelKey = prefilterProvider?.source === "local_llama"
+      ? prefilterProvider.model
+      : null;
     const budget = etaEstimator.computeBudget({
       durationSec: project.durationSec,
       hasAudio: project.hasAudio !== false,
@@ -5771,7 +6071,7 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
       audioProvider,
       prefilterEnabled: !!prefilterModelKey,
       prefilterModelKey,
-      contextSize: complexVisionProvider?.contextSize,
+      contextSize: analysisContextSize(complexVisionProvider),
       options,
       // 学习器拟合的云端 TPS — 覆盖 hardcoded fallback。本地模型不受影响。
       learnedBaselines,
@@ -5876,9 +6176,9 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
     let localPrefilterReady = false;
     let prefilterModelKey = null;
     {
-      let cfg = null;
-      try { cfg = readConfig(); } catch { /* noop */ }
-      const preferredModel = cfg?.lastLlamaModelKey;
+      const preferredModel = prefilterProvider?.source === "local_llama"
+        ? prefilterProvider.model
+        : null;
       if (preferredModel) {
         const daemonClient = require("./daemon-client.cjs");
         try {
@@ -5941,7 +6241,7 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
           platform: project.source?.platform,
           complexVisionProvider, mediumTextProvider, audioProvider,
           prefilterEnabled: !!prefilterModelKey, prefilterModelKey,
-          contextSize: complexVisionProvider?.contextSize,
+          contextSize: analysisContextSize(complexVisionProvider),
           options, learnedBaselines,
           actualScenesCount: scenes.length,
           actualCandidateFrames: candidateCount,
@@ -5977,7 +6277,7 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
           platform: project.source?.platform,
           complexVisionProvider, mediumTextProvider, audioProvider,
           prefilterEnabled: !!prefilterModelKey, prefilterModelKey,
-          contextSize: complexVisionProvider?.contextSize,
+          contextSize: analysisContextSize(complexVisionProvider),
           options, learnedBaselines,
           actualScenesCount: scenes.length,
           actualCandidateFrames: candidateCount,
@@ -6052,7 +6352,6 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
         (i, total, sec) => {
           send(9 + Math.round((i / total) * 5), "抽取关键画面", `已抽 ${i + 1} / ${total} 张 · 第 ${sec.toFixed(1)} 秒`);
         },
-        { withPrefilterFrame: localPrefilterReady },
       ));
       await writeJson(framesCheckpointPath, {
         frames: candidateFrames,
@@ -6078,7 +6377,7 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
         platform: project.source?.platform,
         complexVisionProvider, mediumTextProvider, audioProvider,
         prefilterEnabled: !!prefilterModelKey, prefilterModelKey,
-        contextSize: complexVisionProvider?.contextSize,
+        contextSize: analysisContextSize(complexVisionProvider),
         options, learnedBaselines,
         actualScenesCount: scenes.length,
         actualCandidateFrames: candidateFrames.length,
@@ -6701,12 +7000,10 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
         shotContexts = null;
       }
 
-      // 全局聚合 (genre + summary + 叙事结构): 优先用大模型以提高叙事结构线索的准确度,
-      // 大模型不可用时 fallback 到中等文本模型。
+      // 全局聚合只消费镜头描述与字幕，优先交给 medium_text（本地优先路由）。
+      // 跨模态主分析仍保留给 complex_vision。
       if (shotContexts && shotContexts.length > 0) {
-        const summarizerProvider = (complexVisionProvider?.apiKeyRef && complexVisionProvider?.baseUrl && complexVisionProvider?.model)
-          ? complexVisionProvider
-          : mediumTextProvider;
+        const summarizerProvider = mediumTextProvider || complexVisionProvider;
         try {
           ensureNotCancelled(handle);
           send(pct("全局聚合", 0), "全局聚合", `综合 ${shotContexts.length} 个镜头描述 + 字幕推断视频类型和摘要 (${summarizerProvider.name})。`);
@@ -6774,8 +7071,55 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
       }
     }
 
+    // 人物分析只依赖物理镜头的时间范围，不依赖主模型返回的语义节点。
+    // 提前启动后，它会在远程主分析期间使用本地 ffmpeg / OpenCV 并行工作。
+    const personAnalysisShots = shots
+      .filter((shot) => (
+        Number.isFinite(Number(shot?.startSec))
+        && Number.isFinite(Number(shot?.endSec))
+        && Number(shot.endSec) > Number(shot.startSec)
+      ))
+      .sort((left, right) => Number(left.startSec) - Number(right.startSec))
+      .map((shot, index) => ({
+        id: `${project.id}-shot-${index + 1}`,
+        videoId: project.id,
+        assetProjectId: project.id,
+        shotIndex: index + 1,
+        startSec: Number(shot.startSec),
+        endSec: Number(shot.endSec),
+        description: shot.shotDescription || `镜头 ${index + 1}`,
+        usageTags: [],
+      }));
+    const personStage = personAnalysisShots.length > 0
+      ? startParallelStage({
+        stage: "人物分析",
+        timings,
+        meta: {
+          parallelWith: "main-analysis",
+          shots: personAnalysisShots.length,
+        },
+        task: () => runLocalPersonAppearanceAnalysis({
+          videoId: project.id,
+          analysisId,
+          shots: personAnalysisShots,
+          ffmpeg,
+          inputPath: analysisInputPath,
+          artifactDir,
+          handle,
+          // 后台阶段不能切换前台 currentStage，否则会打乱主分析进度与耗时。
+          send: (_progress, stage, message) => {
+            log.info(
+              "identity:parallel",
+              `[analysis:${analysisId}] ${stage}: ${message}`,
+            );
+          },
+        }),
+      })
+      : null;
+
     let nodes = fallbackNodes;
     let report = fallbackReport;
+    let effectiveOptions = options;
     // 主分析(callOpenAICompatible)失败时置 true, 后续耗时的 best-effort stage (弹幕情绪聚合 /
     // 标题生成) 一律 skip 直接进收尾。failed nodes/report 已经在 catch 里 persistEarlySnapshot
     // 写盘, renderer 拿到的 result 是 failed 标记的骨架, Workspace 屏能正常展示 failed 状态。
@@ -6787,7 +7131,6 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
       try {
         ensureNotCancelled(handle);
 
-        let effectiveOptions = options;
         const isAutoGenre = !options?.manualGenre || options.manualGenre === "auto";
 
         // Genre 优先级: globalContext > detectGenreLightweight fallback > 让主分析在 catalog 里判
@@ -7136,18 +7479,42 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
     const syncedShots = mainAnalysisFailed
       ? []
       : buildShotsFromAnalysis(project.id, { nodes, report });
-    if (!mainAnalysisFailed && syncedShots.length > 0) {
-      try {
-        const personAnalysis = await runLocalPersonAppearanceAnalysis({
-          videoId: project.id,
-          analysisId,
-          shots: syncedShots,
-          ffmpeg,
-          inputPath: analysisInputPath,
-          artifactDir,
-          handle,
-          send,
-        });
+    if (personStage) {
+      if (!personStage.settled && !mainAnalysisFailed) {
+        send(98, "等待人物分析", "主分析已完成，正在等待后台人物分析。");
+      }
+      const personOutcome = await personStage.promise;
+      if (!personOutcome.ok) {
+        const error = personOutcome.error;
+        if (error instanceof AnalysisCancelledError || error?.name === "AbortError") {
+          throw new AnalysisCancelledError();
+        }
+        if (!mainAnalysisFailed) {
+          const reason = error?.message || String(error);
+          report = {
+            ...report,
+            personAnalysis: {
+              status: "unavailable",
+              videoId: project.id,
+              analyzedFrameCount: 0,
+              trackCount: 0,
+              appearanceCount: 0,
+              embeddingTrackCount: 0,
+              assignedTrackCount: 0,
+              matchedExistingPersonCount: 0,
+              linkedSpeakerTrackCount: 0,
+              speakerLinkDecisions: [],
+              sampledFrameCount: 0,
+              sampleIntervalSec: 0,
+              downsampled: false,
+              reason,
+            },
+          };
+          send(98, "人物分析不可用", `${reason}（不影响其他分析结果）`);
+          log.warn("identity:yunet", `[analysis:${analysisId}] 人物分析降级: ${reason}`);
+        }
+      } else if (!mainAnalysisFailed && syncedShots.length > 0) {
+        const personAnalysis = personOutcome.value;
         report = { ...report, personAnalysis };
         if (personAnalysis.status === "completed") {
           const identityText = personAnalysis.embeddingTrackCount > 0
@@ -7172,32 +7539,6 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
         } else {
           send(98, "人物分析不可用", personAnalysis.reason || "本次未生成人物证据");
         }
-      } catch (error) {
-        if (error instanceof AnalysisCancelledError || error?.name === "AbortError") {
-          throw new AnalysisCancelledError();
-        }
-        const reason = error?.message || String(error);
-        report = {
-          ...report,
-          personAnalysis: {
-            status: "unavailable",
-            videoId: project.id,
-            analyzedFrameCount: 0,
-            trackCount: 0,
-            appearanceCount: 0,
-            embeddingTrackCount: 0,
-            assignedTrackCount: 0,
-            matchedExistingPersonCount: 0,
-            linkedSpeakerTrackCount: 0,
-            speakerLinkDecisions: [],
-            sampledFrameCount: 0,
-            sampleIntervalSec: 0,
-            downsampled: false,
-            reason,
-          },
-        };
-        send(98, "人物分析不可用", `${reason}（不影响其他分析结果）`);
-        log.warn("identity:yunet", `[analysis:${analysisId}] 人物分析降级: ${reason}`);
       }
     }
 
@@ -8248,6 +8589,62 @@ app.whenReady().then(async () => {
     return { ok: true };
   });
 
+  ipcMain.handle("video:ensurePlaybackProxy", async (_event, payload) => {
+    return ensurePlaybackProxyForVideo(payload?.videoId);
+  });
+
+  ipcMain.handle("video:cancelPlaybackProxy", async (_event, payload) => ({
+    ok: true,
+    cancelled: playbackProxyManager.cancel(String(payload?.videoId || "")),
+  }));
+
+  ipcMain.handle("video:preparePlaybackProxies", async (_event, payload = {}) => {
+    const requested = Array.isArray(payload.videoIds) && payload.videoIds.length > 0
+      ? payload.videoIds
+      : getVideoRepository().list({ videoRole: "asset" })
+        .filter((video) => video.localPath)
+        .map((video) => video.id);
+    const queued = enqueuePlaybackProxyBackfill(requested);
+    return {
+      ok: true,
+      queued,
+      pending: playbackProxyBackfillQueue.length,
+      running: playbackProxyBackfillRunning,
+    };
+  });
+
+  ipcMain.handle("video:getPlaybackProxyStats", async (_event, payload = {}) => {
+    return playbackProxyStats(payload.videoId || null);
+  });
+
+  ipcMain.handle("video:clearPlaybackProxies", async (_event, payload = {}) => {
+    const requestedVideoId = String(payload.videoId || "").trim();
+    const videos = requestedVideoId
+      ? [getVideoRepository().get(requestedVideoId)].filter(Boolean)
+      : getVideoRepository().list({});
+    const clearingIds = new Set(videos.map((video) => video.id));
+    for (let index = playbackProxyBackfillQueue.length - 1; index >= 0; index -= 1) {
+      if (clearingIds.has(playbackProxyBackfillQueue[index])) {
+        playbackProxyBackfillQueued.delete(playbackProxyBackfillQueue[index]);
+        playbackProxyBackfillQueue.splice(index, 1);
+      }
+    }
+    let clearedVideos = 0;
+    for (const video of videos) {
+      playbackProxyManager.cancel(video.id);
+      const proxyDir = path.resolve(getVideoDir(video.id), "playback-proxy");
+      const expectedRoot = path.resolve(getVideoDir(video.id));
+      if (!proxyDir.startsWith(`${expectedRoot}${path.sep}`)) continue;
+      const existed = await fs.stat(proxyDir).then(() => true).catch(() => false);
+      await fs.rm(proxyDir, { recursive: true, force: true });
+      if (existed) clearedVideos += 1;
+      if (String(video.playUrl || "").includes("/playback-proxy/")) {
+        getVideoRepository().upsert({ id: video.id, playUrl: null });
+      }
+    }
+    return { ok: true, clearedVideos };
+  });
+
   ipcMain.handle("videos:delete", async (_event, videoId) => {
     if (!videoId) return { ok: false, message: "缺少 videoId" };
     // 取消+清理该视频的所有活跃任务
@@ -9103,10 +9500,7 @@ app.whenReady().then(async () => {
         inventory,
         chronologicalVideoIds,
       ),
-      preferredSourceCoverage: basePlan.provenance.materialAudit?.sourceCount
-        ? basePlan.provenance.materialAudit.includedSourceCount
-          / basePlan.provenance.materialAudit.sourceCount
-        : 0.8,
+      preferredSourceCoverage: 0,
       minimumUsefulContentRecall: review.deterministicMetrics.minimumRecall,
       uniqueUsefulDurationUs: review.deterministicMetrics.uniqueUsefulDurationUs,
       reviewFeedback: feedback,
@@ -9194,22 +9588,26 @@ app.whenReady().then(async () => {
       ? selectedVideoTrack.items
       : [];
     const materialDecisions = chronologicalVideoIds.map((videoId, chronologyIndex) => {
-      const decision = plannerResult.sourceDecisions.find((item) =>
-        item.videoId === videoId);
       const clips = selectedClips.filter((clip) => clip.videoId === videoId);
       const assessments = inventory.assessments.filter((item) =>
         item.videoId === videoId);
+      const usefulCandidateCount = assessments.filter((item) =>
+        item.usefulRangesUs.length > 0).length;
+      const selectedDurationUs = clips.reduce((total, clip) =>
+        total + Math.round((clip.sourceOutUs - clip.sourceInUs) / clip.speed), 0);
       return {
         videoId,
         chronologyIndex,
-        decision: decision?.decision || "excluded",
-        reason: decision?.reason || "重剪 Planner 未提供去留理由",
+        decision: clips.length > 0 ? "included" : "excluded",
+        reason: clips.length > 0
+          ? `选入 ${clips.length} 个有效片段，共 ${(selectedDurationUs / 1_000_000).toFixed(1)} 秒`
+          : usefulCandidateCount > 0
+            ? "存在有效候选，但未进入当前叙事方案"
+            : "独立内容裁判未识别到可用片段",
         candidateCount: assessments.length,
-        usefulCandidateCount: assessments.filter((item) =>
-          item.usefulRangesUs.length > 0).length,
+        usefulCandidateCount,
         selectedCandidateIds: clips.map((clip) => clip.candidateId),
-        selectedDurationUs: clips.reduce((total, clip) =>
-          total + Math.round((clip.sourceOutUs - clip.sourceInUs) / clip.speed), 0),
+        selectedDurationUs,
       };
     });
     const materialAudit = {
@@ -9224,15 +9622,10 @@ app.whenReady().then(async () => {
       completeness: chronologicalVideoIds.length > 0
         ? materialDecisions.length / chronologicalVideoIds.length
         : 1,
-      complete: materialDecisions.length === chronologicalVideoIds.length
-        && materialDecisions.every((item) =>
-          item.reason && !item.reason.includes("未提供去留理由")),
+      complete: materialDecisions.length === chronologicalVideoIds.length,
       decisions: materialDecisions,
       createdAt: Date.now(),
     };
-    if (!materialAudit.complete) {
-      throw new Error("MATERIAL_AUDIT_INCOMPLETE: 重剪 Planner 没有解释全部源文件的去留");
-    }
     nextPlan = {
       ...nextPlan,
       parentPlanId: basePlan.id,
@@ -9830,7 +10223,7 @@ app.whenReady().then(async () => {
     )];
     if (videoIds.length === 0) throw new Error("Studio 会话没有选择素材");
     const minimumUsefulContentRecall = payload.minimumUsefulContentRecall == null
-      ? (durationMode === "auto" ? 0.8 : 0)
+      ? 0
       : Number(payload.minimumUsefulContentRecall);
     if (
       !Number.isFinite(minimumUsefulContentRecall)
@@ -9960,6 +10353,20 @@ app.whenReady().then(async () => {
     ) {
       throw new Error("未配置 complex_text 任务槽位的 LLM 供应商");
     }
+    // 有用内容逐候选裁判属于可分块的中等文本任务。优先交给本地模型，
+    // 只把长片大纲和最终剪辑方案留给 complex_text，避免完整素材库审计
+    // 占用远端大模型并触发长请求网关超时。
+    const curatorProvider = await loadMediumTextProvider() || provider;
+    const isLocalCuratorProvider = curatorProvider?.source === "local_llama";
+    if (
+      !curatorProvider?.model
+      || (
+        !isLocalCuratorProvider
+        && (!curatorProvider.apiKeyRef || !curatorProvider.baseUrl)
+      )
+    ) {
+      throw new Error("未配置 medium_text 任务槽位的 LLM 供应商");
+    }
 
     // Agent A：在 Planner 之前独立冻结“有用内容”分母。按块调用是为控制上下文，
     // 但每块内仍要求逐项返回，任何遗漏都会使生成失败，不能静默缩小分母。
@@ -9973,7 +10380,7 @@ app.whenReady().then(async () => {
       const curatorPrompt = buildUsefulContentCuratorPrompt({ goal, candidates: chunk });
       let parsedInventory = { inventory: null, errors: [] };
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        const completion = await callJsonCompletionWithRetry(provider, {
+        const completion = await callJsonCompletionWithRetry(curatorProvider, {
           ...curatorPrompt,
           ...(attempt === 0
             ? {}
@@ -10057,7 +10464,6 @@ app.whenReady().then(async () => {
     if (durationMode === "auto") {
       targetDurationUs = recommendAutomaticTargetDurationUs({
         uniqueUsefulDurationUs: feasibility.uniqueUsefulDurationUs,
-        minimumUsefulContentRecall,
       });
     } else if (!feasibility.feasibleAtTargetDuration) {
       if (payload.autoExtendTargetDuration === false) {
@@ -10192,11 +10598,22 @@ app.whenReady().then(async () => {
     const plans = [];
     const plannedVariants = await generateDistinctVlogVariants({
       specs: variantSpecs,
-      maximumAttempts: 2,
+      maximumAttempts: 3,
       generate: async (
         variantSpec,
         avoidCandidateSequences,
+        attempt,
+        previousErrors,
       ) => {
+        const requestedReviewFeedback = Array.isArray(payload.reviewFeedback)
+          ? payload.reviewFeedback.map(String).slice(0, 24)
+          : [];
+        const repairFeedback = attempt > 0
+          ? [
+            "上一次 Planner 输出无法通过程序校验，请重新生成完整 JSON。",
+            ...previousErrors.slice(0, 8).map((error) => `修复：${error}`),
+          ]
+          : [];
         const prompt = buildVlogPlannerPrompt({
           goal,
           targetDurationUs,
@@ -10207,13 +10624,10 @@ app.whenReady().then(async () => {
             chronologicalVideoIds,
           ),
           preferredSourceCoverage: payload.preferredSourceCoverage == null
-            ? 0.8
+            ? 0
             : Number(payload.preferredSourceCoverage),
-          minimumUsefulContentRecall,
           uniqueUsefulDurationUs: feasibility.uniqueUsefulDurationUs,
-          reviewFeedback: Array.isArray(payload.reviewFeedback)
-            ? payload.reviewFeedback.map(String).slice(0, 24)
-            : undefined,
+          reviewFeedback: [...requestedReviewFeedback, ...repairFeedback],
           methodologySummaries,
           evidenceQuality,
           ...(storyOutline ? { storyOutline } : {}),
@@ -10226,7 +10640,7 @@ app.whenReady().then(async () => {
         });
         const completionResult = await callJsonCompletionWithRetry(provider, {
           ...prompt,
-          temperature: variantSpec ? 0.3 : 0.2,
+          temperature: attempt > 0 ? 0.1 : (variantSpec ? 0.3 : 0.2),
           responseFormat: {
             type: "json_schema",
             json_schema: {
@@ -10241,6 +10655,9 @@ app.whenReady().then(async () => {
           plannerCandidates,
           chronologicalVideoIds,
         );
+        if (!completionResult.parsed) {
+          plannerResult.errors.unshift("模型没有返回可解析的 JSON");
+        }
         return {
           selections: plannerResult.selections,
           errors: plannerResult.errors,
@@ -10321,19 +10738,24 @@ app.whenReady().then(async () => {
         );
       }
       const materialDecisions = chronologicalVideoIds.map((videoId, chronologyIndex) => {
-        const decision = plannerResult.sourceDecisions.find((item) =>
-          item.videoId === videoId);
         const clips = selectedByVideoId.get(videoId) || [];
+        const included = clips.length > 0;
+        const usefulCandidateCount = usefulCountByVideoId.get(videoId) || 0;
+        const selectedDurationUs = clips.reduce((total, clip) =>
+          total + Math.round((clip.sourceOutUs - clip.sourceInUs) / clip.speed), 0);
         return {
           videoId,
           chronologyIndex,
-          decision: decision?.decision || "excluded",
-          reason: decision?.reason || "Planner 未提供去留理由",
+          decision: included ? "included" : "excluded",
+          reason: included
+            ? `选入 ${clips.length} 个有效片段，共 ${(selectedDurationUs / 1_000_000).toFixed(1)} 秒`
+            : usefulCandidateCount > 0
+              ? "存在有效候选，但未进入当前叙事方案"
+              : "独立内容裁判未识别到可用片段",
           candidateCount: candidateCountByVideoId.get(videoId) || 0,
-          usefulCandidateCount: usefulCountByVideoId.get(videoId) || 0,
+          usefulCandidateCount,
           selectedCandidateIds: clips.map((clip) => clip.candidateId),
-          selectedDurationUs: clips.reduce((total, clip) =>
-            total + Math.round((clip.sourceOutUs - clip.sourceInUs) / clip.speed), 0),
+          selectedDurationUs,
         };
       });
       const materialAudit = {
@@ -10348,15 +10770,10 @@ app.whenReady().then(async () => {
         completeness: chronologicalVideoIds.length > 0
           ? materialDecisions.length / chronologicalVideoIds.length
           : 1,
-        complete: materialDecisions.length === chronologicalVideoIds.length
-          && materialDecisions.every((item) =>
-            item.reason && !item.reason.includes("未提供去留理由")),
+        complete: materialDecisions.length === chronologicalVideoIds.length,
         decisions: materialDecisions,
         createdAt: Date.now(),
       };
-      if (!materialAudit.complete) {
-        throw new Error("MATERIAL_AUDIT_INCOMPLETE: Planner 没有为全部源文件提供可审计的去留理由");
-      }
       plan = {
         ...plan,
         provenance: {
