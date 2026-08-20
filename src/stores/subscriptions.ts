@@ -22,7 +22,7 @@ export function initIpcSubscriptions(queryClient: QueryClient): () => void {
     unsubs.push(api.onQueueTaskRemoved(({ id }) => useTaskQueueStore.getState().remove(id)));
   }
 
-  // useApp 用 useQuery 订阅了 ["analyses"] / ["videos", {}],invalidate 会真正 refetch + 自动重渲染。
+  // 页面 query 订阅了 ["analyses"] / ["videos", {}],invalidate 会真正 refetch + 自动重渲染。
   const invalidateAnalyses = () => queryClient.invalidateQueries({ queryKey: ["analyses"] });
   const invalidateVideos = () => queryClient.invalidateQueries({ queryKey: ["videos"] });
   const invalidateShots = () => queryClient.invalidateQueries({ queryKey: ["shots"] });

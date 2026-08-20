@@ -1,7 +1,6 @@
 import { Button } from "@/components/ui/button";
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import { Fragment, type FunctionComponent, useCallback, useEffect, useState } from "react";
-import { useApp } from "../AppContext";
 import type { FramesCheckpoint, TranscriptData } from "../electron-api";
 import type { AnalysisNode, AnalysisReport, Video, TokenUsageSummary } from "../types";
 import { PipelineStagePanel, fmtDuration, fmtTokens, type StageStat } from "./pipeline/PipelineStagePanel";
@@ -13,6 +12,7 @@ import { StageShotMerge } from "./pipeline/StageShotMerge";
 import { StageSummarizer } from "./pipeline/StageSummarizer";
 import { StageMainAnalysis } from "./pipeline/StageMainAnalysis";
 import { StageMethodologyAudit } from "./pipeline/StageMethodologyAudit";
+import { useSelectionStore } from "../stores/selection";
 
 type Props = {
   projectId: string;
@@ -96,7 +96,7 @@ const StatBox: FunctionComponent<{ label: string; value: string; sub?: string }>
 );
 
 export const PipelineView: FunctionComponent<Props> = ({ projectId, project, onBack }) => {
-  const { activeAnalysisId: ctxAnalysisId } = useApp();
+  const ctxAnalysisId = useSelectionStore((state) => state.activeAnalysisId);
   const [data, setData] = useState<PipelineData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);

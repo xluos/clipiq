@@ -2,7 +2,6 @@
 // 看收藏夹内视频、关联已有视频(可选账号下的)、新增视频(可选发起分析)、移出、改名、删除。
 import { useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useApp } from "../AppContext";
 import {
   useCollections,
   useUpsertCollection,
@@ -11,6 +10,10 @@ import {
   useRemoveVideoFromCollection,
 } from "../queries/collections";
 import { useVideos, useUpsertVideo } from "../queries/videos";
+import { useAccounts } from "../queries/accounts";
+import { useAnalysesByVideo } from "../queries/indexes";
+import { useNavigationStore } from "../stores/navigation";
+import { useStartAnalysis } from "../hooks/useStartAnalysis";
 import { VideoRow, VideoRowList } from "../components/VideoRow";
 import { MethodologyPanel } from "../components/MethodologyPanel";
 import { ExportButton } from "../components/ExportButton";
@@ -30,7 +33,9 @@ import {
 import { openAppTarget } from "../navigation/open-app-target";
 
 export function CollectionDetailScreen() {
-  const { goBack, accounts, analysesByVideo } = useApp();
+  const goBack = useNavigationStore((s) => s.goBack);
+  const accounts = useAccounts().data ?? [];
+  const analysesByVideo = useAnalysesByVideo();
   const confirm = useConfirm();
   const qc = useQueryClient();
 
@@ -217,7 +222,8 @@ export function CollectionDetailScreen() {
 // ─────────────────────────────────────────────
 // 关联已有视频(多选 picker,含账号下的视频)
 function AssociateDialog({ collection, existingIds, onClose }: { collection: Collection; existingIds: Set<string>; onClose: () => void }) {
-  const { accounts, analysesByVideo } = useApp();
+  const accounts = useAccounts().data ?? [];
+  const analysesByVideo = useAnalysesByVideo();
   const all = useVideos().data ?? [];
   const add = useAddVideoToCollection();
   const accountMap = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
@@ -315,7 +321,7 @@ function AssociateDialog({ collection, existingIds, onClose }: { collection: Col
 // ─────────────────────────────────────────────
 // 新增视频(URL 或本地路径)+ 可选发起分析
 function AddVideoDialog({ collectionId, onClose }: { collectionId: string; onClose: () => void }) {
-  const { startAnalysisForProject } = useApp();
+  const startAnalysis = useStartAnalysis();
   const upsertVideo = useUpsertVideo();
   const add = useAddVideoToCollection();
   const [input, setInput] = useState("");
@@ -384,7 +390,7 @@ function AddVideoDialog({ collectionId, onClose }: { collectionId: string; onClo
       await upsertVideo.mutateAsync(video);
       await add.mutateAsync({ collectionId, videoId: video.id });
       onClose();
-      if (analyze) startAnalysisForProject(video.id); // 跳进度屏
+      if (analyze) startAnalysis(video.id, "builtin-pipeline"); // 跳进度屏
     } catch (e) {
       setError(String((e as Error)?.message || e));
       setBusy(false);

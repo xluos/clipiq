@@ -1,9 +1,9 @@
 import { useState } from "react";
-import { useApp } from "../AppContext";
 import { useSidecarReadiness } from "../hooks/useSidecarReadiness";
 import { PipelineRow, type SlotMeta, type PipelineStage } from "./PipelineSlotPicker";
 import type { SlotAssignment, SlotOverrides, TaskSlotKey } from "../types";
 import { useDialogReturnFocus } from "../hooks/useDialogReturnFocus";
+import { useConfigStore } from "../stores/config";
 import {
   Dialog,
   DialogClose,
@@ -83,7 +83,8 @@ type Props = {
 };
 
 export function ModelConfigDialog({ open, onClose, mode, title, initialOverrides, initialPrompt, onConfirm }: Props) {
-  const { providers, getPipelineSlot } = useApp();
+  const providers = useConfigStore((state) => state.providers);
+  const getPipelineSlot = useConfigStore((state) => state.getPipelineSlot);
   const { readyLocalIds, readyWhisperIds } = useSidecarReadiness();
 
   const pipelineId = mode as import("../types").PipelineId;

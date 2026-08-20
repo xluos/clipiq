@@ -1,4 +1,3 @@
-import { useApp } from "../AppContext";
 import {
   Plus, ArrowUp, ChevronDown, Link as LinkIcon, FileVideo,
   CheckCircle2, Clock, XCircle, Trash2, Film, Loader2, AlertTriangle, Sparkles, RefreshCw,
@@ -14,6 +13,12 @@ import { useSidecarReadiness } from "../hooks/useSidecarReadiness";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { openAppTarget } from "../navigation/open-app-target";
 import { trackFirstUseEvent } from "../product/first-use-funnel";
+import { useNavigationStore } from "../stores/navigation";
+import { useConfigStore } from "../stores/config";
+import { useVideos, useUpsertVideo } from "../queries/videos";
+import { useAnalysesByVideo } from "../queries/indexes";
+import { useStartAnalysis } from "../hooks/useStartAnalysis";
+import { useDeleteAnalysis } from "../queries/analyses";
 
 type PresetKey = "quick" | "standard" | "deep" | "custom";
 
@@ -123,7 +128,15 @@ function projectSourceLabel(source: ProjectSource): string {
 }
 
 export function HomeScreen() {
-  const { goModule, projects, setProjects, removeProject, startAnalysisForProject, setPendingSlotOverrides, providers, getPipelineSlot } = useApp();
+  const goModule = useNavigationStore((s) => s.goModule);
+  const projects = useVideos().data ?? [];
+  const upsertVideo = useUpsertVideo();
+  const startAnalysis = useStartAnalysis();
+  const providers = useConfigStore((s) => s.providers);
+  const getPipelineSlot = useConfigStore((s) => s.getPipelineSlot);
+  const setPendingSlotOverrides = useConfigStore((s) => s.setPendingSlotOverrides);
+  const analysesByVideo = useAnalysesByVideo();
+  const deleteAnalysis = useDeleteAnalysis();
   const confirm = useConfirm();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -220,8 +233,6 @@ export function HomeScreen() {
     };
   }, [getPipelineSlot, pendingOverrides, presetMeta?.est, providers, readyLocalIds, readyWhisperIds, source.label]);
 
-  const { analysesByVideo } = useApp();
-
   // 首页展示结构拆解分析记录（builtin-pipeline），按视频去重取最新
   type AnalysisEntry = { analysis: import("../types").Analysis; video: Video };
   const { inProgress, completed, broken, all } = useMemo(() => {
@@ -270,7 +281,8 @@ export function HomeScreen() {
   }, [tab, all, inProgress, completed, broken]);
 
   const setThumbnail = (projectId: string, dataUrl: string) => {
-    setProjects(prev => prev.map(p => p.id === projectId ? { ...p, thumbnailUrl: dataUrl } : p));
+    const project = projects.find((item) => item.id === projectId);
+    if (project) upsertVideo.mutate({ ...project, thumbnailUrl: dataUrl });
   };
 
   const goToProject = (proj: Video) => {
@@ -289,13 +301,13 @@ export function HomeScreen() {
     }
     // not_analyzed: 直接跑
     if (pendingOverrides) setPendingSlotOverrides((prev) => ({ ...prev, [proj.id]: pendingOverrides }));
-    startAnalysisForProject(proj.id);
+    startAnalysis(proj.id, "builtin-pipeline");
   };
 
   const addInspectedProject = (video: InspectedVideo) => {
     const newProjectId = "proj-" + Date.now();
     const now = new Date().toISOString();
-    setProjects(prev => [{
+    upsertVideo.mutate({
       id: newProjectId,
       title: video.filename,
       sourceType: "local" as const,
@@ -312,9 +324,9 @@ export function HomeScreen() {
       status: "analyzing" as const,
       createdAt: now,
       updatedAt: now,
-    }, ...prev]);
+    });
     // 发起分析(发起方直接调 IPC);startAnalysisForProject 会切 activeVideo 并跳进度屏。
-    startAnalysisForProject(newProjectId);
+    startAnalysis(newProjectId, "builtin-pipeline");
   };
 
   const handleFilePicker = async () => {
@@ -340,8 +352,10 @@ export function HomeScreen() {
     videoEl.onloadedmetadata = () => {
       const newProjectId = "proj-" + Date.now();
       const now = new Date().toISOString();
-      setProjects(prev => [{
+      upsertVideo.mutate({
         id: newProjectId,
+        title: file.name,
+        sourceType: "local" as const,
         source: { type: "local_file", originalPath: file.name },
         localVideoPath: objectUrl,
         videoName: file.name,
@@ -353,7 +367,7 @@ export function HomeScreen() {
         status: "analyzing" as const,
         createdAt: now,
         updatedAt: now,
-      }, ...prev]);
+      });
       openAppTarget({ location: { module: "analysis", screen: "progress" }, videoId: newProjectId });
     };
   };
@@ -390,11 +404,13 @@ export function HomeScreen() {
         return;
       }
       // 异步下载:同步拿到 projectId,立刻创建 status="downloading" 项目并跳进度屏。
-      // 真实视频元数据由 onDownloadComplete 事件回填(AppContext 顶层订阅)。
+      // 真实视频元数据由 onDownloadComplete 全局订阅回填。
       const handle = await window.videoAnalyzer.downloadVideoAsync(targetUrl);
       const now = new Date().toISOString();
-      setProjects(prev => [{
+      upsertVideo.mutate({
         id: handle.videoId,
+        title: targetUrl,
+        sourceType: "url" as const,
         source: { type: "url", url: targetUrl, platform: handle.platform },
         localVideoPath: "",
         videoName: targetUrl,
@@ -406,7 +422,7 @@ export function HomeScreen() {
         status: "downloading" as const,
         createdAt: now,
         updatedAt: now,
-      }, ...prev]);
+      });
       setStatus("idle");
       setInputValue("");
       openAppTarget({ location: { module: "analysis", screen: "progress" }, videoId: handle.videoId });
@@ -428,8 +444,6 @@ export function HomeScreen() {
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
   };
 
-  const { setActiveAnalysisId, refreshAnalyses } = useApp();
-
   const handleDeleteAnalysis = async (event: MouseEvent<HTMLButtonElement>, analysisId: string) => {
     event.stopPropagation();
     const ok = await confirm({
@@ -439,14 +453,8 @@ export function HomeScreen() {
       destructive: true,
     });
     if (!ok) return;
-    if (window.videoAnalyzer) {
-      await window.videoAnalyzer.deleteAnalysis(analysisId).catch(() => {});
-    }
-    // 刷新分析列表
-    // 简单做法：重新加载所有视频的分析
-    for (const v of projects) {
-      refreshAnalyses(v.id);
-    }
+    const videoId = projects.find((video) => (analysesByVideo[video.id] || []).some((analysis) => analysis.id === analysisId))?.id;
+    if (videoId) await deleteAnalysis.mutateAsync({ analysisId, videoId });
   };
 
   const handleDragEnter = (event: DragEvent<HTMLElement>) => {
@@ -490,8 +498,10 @@ export function HomeScreen() {
     videoEl.onloadedmetadata = () => {
       const newProjectId = "proj-" + Date.now();
       const now = new Date().toISOString();
-      setProjects(prev => [{
+      upsertVideo.mutate({
         id: newProjectId,
+        title: file.name,
+        sourceType: "local" as const,
         source: { type: "local_file", originalPath: file.name },
         localVideoPath: objectUrl,
         videoName: file.name,
@@ -503,7 +513,7 @@ export function HomeScreen() {
         status: "analyzing" as const,
         createdAt: now,
         updatedAt: now,
-      }, ...prev]);
+      });
       openAppTarget({ location: { module: "analysis", screen: "progress" }, videoId: newProjectId });
     };
   };
@@ -763,7 +773,7 @@ export function HomeScreen() {
                       onDelete={(e) => handleDeleteAnalysis(e, analysis.id)}
                       onReanalyze={(e) => {
                         e.stopPropagation();
-                        startAnalysisForProject(proj.id);
+                        startAnalysis(proj.id, "builtin-pipeline");
                       }}
                       onThumbnailReady={(dataUrl) => setThumbnail(proj.id, dataUrl)}
                     />
@@ -1117,7 +1127,7 @@ function ModelSlotPopover({ providers, initial, onApply }: {
   initial?: SlotOverrides;
   onApply: (ov: SlotOverrides | undefined) => void;
 }) {
-  const { getPipelineSlot } = useApp();
+  const getPipelineSlot = useConfigStore((s) => s.getPipelineSlot);
   const { readyLocalIds, readyWhisperIds } = useSidecarReadiness();
   const [local, setLocal] = useState<Record<string, SlotAssignment>>(() => {
     const init: Record<string, SlotAssignment> = {};

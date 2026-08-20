@@ -1,4 +1,3 @@
-import { useApp } from "../AppContext";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -10,6 +9,13 @@ import { AnalysisNode, AnalysisNodeType, DanmakuEmotionAxis, Video } from "../ty
 import { formatTime } from "@/lib/utils";
 import { PlayableVideoPlayer } from "../components/PlayableVideoPlayer";
 import { trackFirstUseEvent } from "../product/first-use-funnel";
+import { useNavigationStore } from "../stores/navigation";
+import { useSelectionStore } from "../stores/selection";
+import { useAnalysisCacheStore } from "../stores/analysis-cache";
+import { useVideos } from "../queries/videos";
+import { useAnalysesByVideo } from "../queries/indexes";
+import { useStartAnalysis } from "../hooks/useStartAnalysis";
+import { useHydrateAnalysis } from "../hooks/useAnalysisCommands";
 
 const WORKSPACE_GUIDE_KEY = "clipiq-workspace-guide-seen-v1";
 
@@ -32,7 +38,17 @@ const EMOTION_ZH: Record<DanmakuEmotionAxis | "neutral", string> = {
 };
 
 export function WorkspaceScreen() {
-  const { setCurrentScreen, goBack, projects, activeProjectId, activeAnalysisId: ctxAnalysisId, nodesByAnalysis, setNodesForAnalysis, reportByAnalysis, startAnalysisForProject, analysisRecordsByProject, analysesByVideo, switchAnalysis } = useApp();
+  const setCurrentScreen = useNavigationStore((s) => s.setCurrentScreen);
+  const goBack = useNavigationStore((s) => s.goBack);
+  const activeProjectId = useSelectionStore((s) => s.activeVideoId);
+  const ctxAnalysisId = useSelectionStore((s) => s.activeAnalysisId);
+  const nodesByAnalysis = useAnalysisCacheStore((s) => s.nodesByAnalysis);
+  const setNodesForAnalysis = useAnalysisCacheStore((s) => s.setNodesForAnalysis);
+  const reportByAnalysis = useAnalysisCacheStore((s) => s.reportByAnalysis);
+  const projects = useVideos().data ?? [];
+  const analysesByVideo = useAnalysesByVideo();
+  const startAnalysis = useStartAnalysis();
+  const hydrateAnalysis = useHydrateAnalysis();
 
   const project = projects.find(p => p.id === activeProjectId);
   const currentAnalysisId = ctxAnalysisId
@@ -50,7 +66,7 @@ export function WorkspaceScreen() {
   // 冷加载:nodes/report 不再在启动预热,缓存里没有就按需从 DB 取(switchAnalysis → getAnalysis)。
   useEffect(() => {
     if (currentAnalysisId && activeProjectId && !nodesByAnalysis[currentAnalysisId]) {
-      switchAnalysis(activeProjectId, currentAnalysisId);
+      hydrateAnalysis(currentAnalysisId);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentAnalysisId, activeProjectId]);
@@ -287,7 +303,7 @@ export function WorkspaceScreen() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => startAnalysisForProject(project.id)}
+                onClick={() => startAnalysis(project.id, "builtin-pipeline")}
                 className="hidden md:flex h-9 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300"
                 title="重新分析"
               >
@@ -297,7 +313,7 @@ export function WorkspaceScreen() {
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => startAnalysisForProject(project.id)}
+                onClick={() => startAnalysis(project.id, "builtin-pipeline")}
                 className="flex md:hidden text-slate-600 dark:text-slate-300"
                 title="重新分析"
               >

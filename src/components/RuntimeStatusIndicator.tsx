@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Activity, ChevronRight } from "lucide-react";
-import { useApp } from "../AppContext";
 import type { ExtensionBridgeStatus, LlamaStatus, ProcessEntry, SystemStats } from "../electron-api";
 import type { ModelDescriptor } from "../types";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { useConfigStore } from "../stores/config";
+import { useNavigationStore } from "../stores/navigation";
 
 export function RuntimeStatusIndicator() {
   const [open, setOpen] = useState(false);
@@ -13,7 +14,10 @@ export function RuntimeStatusIndicator() {
   const [procList, setProcList] = useState<ProcessEntry[] | null>(null);
   const [bridgeStatus, setBridgeStatus] = useState<ExtensionBridgeStatus | null>(null);
   const [procDialogOpen, setProcDialogOpen] = useState(false);
-  const { providers, taskSlots, audioSlot, goModule } = useApp();
+  const providers = useConfigStore((state) => state.providers);
+  const taskSlots = useConfigStore((state) => state.taskSlots);
+  const audioSlot = useConfigStore((state) => state.audioSlot);
+  const goModule = useNavigationStore((state) => state.goModule);
   const wrapRef = useRef<HTMLDivElement>(null);
 
   // 轮询 + 事件刷新: 启动期间事件密集,空闲时 3s 一次拉一下兜底

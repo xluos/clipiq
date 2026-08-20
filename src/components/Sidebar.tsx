@@ -3,11 +3,11 @@
 // 设计参考 design bundle 的 sidebar.jsx,token 用 DESIGN.md 的 accent-soft / paper-muted 取向。
 
 import { type ReactNode } from "react";
-import { useApp } from "../AppContext";
 import { BrandLogo } from "./BrandLogo";
 import { TaskQueueButton } from "./TaskQueuePanel";
 import { useYtDlpUpdateStatus } from "../hooks/useYtDlpUpdateStatus";
 import { BetaFeedbackButton } from "./BetaFeedbackDialog";
+import { useNavigationStore } from "../stores/navigation";
 import type { AppModule } from "../types";
 import {
   BarChart3,
@@ -29,7 +29,10 @@ type Item = {
 };
 
 export function Sidebar() {
-  const { currentLocation, goModule, sidebarCollapsed, setSidebarCollapsed } = useApp();
+  const currentLocation = useNavigationStore((state) => state.currentLocation);
+  const goModule = useNavigationStore((state) => state.goModule);
+  const sidebarCollapsed = useNavigationStore((state) => state.sidebarCollapsed);
+  const setSidebarCollapsed = useNavigationStore((state) => state.setSidebarCollapsed);
   // 视频管理页(module video)是内容库的二级页,侧边栏没有独立入口 ——
   // 落在它上面时让「内容库」保持高亮,避免无任何高亮的脱节感。
   const activeModule = currentLocation.module === "video" ? "account" : currentLocation.module;

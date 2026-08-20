@@ -14,7 +14,22 @@ export function useUpsertSession() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (session: StudioSession) => ipc.upsertSession(session),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["sessions"] }),
+    onMutate: async (session) => {
+      await qc.cancelQueries({ queryKey: ["sessions"] });
+      const previous = qc.getQueryData<StudioSession[]>(["sessions"]) ?? [];
+      qc.setQueryData<StudioSession[]>(["sessions"], (current = []) => {
+        const index = current.findIndex((item) => item.id === session.id);
+        if (index < 0) return [session, ...current];
+        const next = [...current];
+        next[index] = session;
+        return next;
+      });
+      return { previous };
+    },
+    onError: (_error, _session, context) => {
+      if (context?.previous) qc.setQueryData(["sessions"], context.previous);
+    },
+    onSettled: () => qc.invalidateQueries({ queryKey: ["sessions"] }),
   });
 }
 

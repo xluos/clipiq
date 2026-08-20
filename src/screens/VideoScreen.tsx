@@ -1,5 +1,4 @@
 import React, { type FunctionComponent, type ReactNode, useMemo, useState } from "react";
-import { useApp } from "../AppContext";
 import type { Video, Analysis, AppLocation } from "../types";
 import {
   Film, Search, Trash2, Play, ChevronRight, ArrowLeft, ExternalLink,
@@ -7,9 +6,17 @@ import {
 } from "lucide-react";
 import { useConfirm } from "../components/ConfirmDialog";
 import { openAppTarget } from "../navigation/open-app-target";
+import { useNavigationStore } from "../stores/navigation";
+import { useSelectionStore } from "../stores/selection";
+import { useVideos } from "../queries/videos";
+import { useAccounts } from "../queries/accounts";
+import { useAnalysesByVideo } from "../queries/indexes";
+import { useDeleteAnalysis } from "../queries/analyses";
+import { useRemoveVideo } from "../hooks/useRemoveVideo";
+import { useStartAnalysis } from "../hooks/useStartAnalysis";
 
 export function VideoScreen() {
-  const { currentLocation } = useApp();
+  const currentLocation = useNavigationStore((state) => state.currentLocation);
   if (currentLocation.module !== "video") return null;
   if (currentLocation.screen === "detail") return <VideoDetailScreen />;
   return <VideoListScreen />;
@@ -45,7 +52,11 @@ const PLATFORM_LABEL: Record<string, string> = {
 // ─────────────────────────────────────────────
 // 视频列表
 function VideoListScreen() {
-  const { videos, accounts, analysesByVideo, removeVideo, goBack } = useApp();
+  const videos = useVideos().data ?? [];
+  const accounts = useAccounts().data ?? [];
+  const analysesByVideo = useAnalysesByVideo();
+  const removeVideo = useRemoveVideo();
+  const goBack = useNavigationStore((state) => state.goBack);
   const confirm = useConfirm();
   const [query, setQuery] = useState("");
   const [platformFilter, setPlatformFilter] = useState<string | null>(null);
@@ -196,7 +207,13 @@ function VideoListScreen() {
 // ─────────────────────────────────────────────
 // 视频详情
 function VideoDetailScreen() {
-  const { activeVideoId, videos, accounts, analysesByVideo, setLocation, removeVideo, startAnalysis } = useApp();
+  const activeVideoId = useSelectionStore((state) => state.activeVideoId);
+  const videos = useVideos().data ?? [];
+  const accounts = useAccounts().data ?? [];
+  const analysesByVideo = useAnalysesByVideo();
+  const setLocation = useNavigationStore((state) => state.setLocation);
+  const removeVideo = useRemoveVideo();
+  const startAnalysis = useStartAnalysis();
   const confirm = useConfirm();
   const video = videos.find((v) => v.id === activeVideoId);
   if (!video) {
@@ -331,15 +348,13 @@ const AnalysisGroup: FunctionComponent<{
   emptyHint: string;
   renderPreview: (a: Analysis) => ReactNode;
 }> = ({ title, icon, analyses, onOpen, emptyHint, renderPreview }) => {
-  const { refreshAnalyses } = useApp();
+  const deleteAnalysis = useDeleteAnalysis();
   const confirm = useConfirm();
 
   const handleDeleteAnalysis = async (analysisId: string, videoId: string) => {
     const ok = await confirm({ title: "删除分析记录", description: "只删除这条分析记录,视频本体不受影响。", confirmLabel: "删除", destructive: true });
     if (!ok) return;
-    if (window.videoAnalyzer) await window.videoAnalyzer.deleteAnalysis(analysisId).catch(() => {});
-    // 主动刷新,否则列表里被删的记录还留着("删除没用")。
-    if (videoId) await refreshAnalyses(videoId);
+    await deleteAnalysis.mutateAsync({ analysisId, videoId });
   };
 
   const statusIcon = (status: string) => {

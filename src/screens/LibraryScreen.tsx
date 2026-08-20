@@ -10,7 +10,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { useApp } from "../AppContext";
 import type { AppLocation, Person, Video, Shot } from "../types";
 import {
   Folder,
@@ -49,9 +48,14 @@ import { ensureVideoUnderstood, needsVideoUnderstanding } from "../lib/video-und
 import { PlayableVideoPlayer } from "../components/PlayableVideoPlayer";
 import { setActiveStudioSessionId } from "../product/active-studio-session";
 import { createStudioSessionFromAssets } from "../features/studio/create-session";
+import { useNavigationStore } from "../stores/navigation";
+import { useSelectionStore } from "../stores/selection";
+import { useVideos, useUpsertVideo } from "../queries/videos";
+import { useUpsertSession } from "../queries/sessions";
+import { useAnalysesByVideo, useShotsByVideo } from "../queries/indexes";
 
 export function LibraryScreen() {
-  const { currentLocation } = useApp();
+  const currentLocation = useNavigationStore((state) => state.currentLocation);
   if (currentLocation.module !== "library") return null;
   const screen = currentLocation.screen;
   if (screen === "shot-list") return <ShotListScreen />;
@@ -113,7 +117,11 @@ type LibraryAnalysisFilter =
   | "interrupted";
 
 function LibraryListScreen() {
-  const { projects, setLocation, shotsByAsset, analysesByVideo, upsertSession } = useApp();
+  const projects = useVideos().data ?? [];
+  const setLocation = useNavigationStore((state) => state.setLocation);
+  const shotsByAsset = useShotsByVideo();
+  const analysesByVideo = useAnalysesByVideo();
+  const upsertSessionMutation = useUpsertSession();
   const identityEvidence = useIdentityEvidence();
   const [view, setView] = useState<"assets" | "people">("assets");
   const [analysisFilter, setAnalysisFilter] = useState<LibraryAnalysisFilter>("all");
@@ -371,7 +379,7 @@ function LibraryListScreen() {
   const createRoughCutFromSelection = () => {
     if (selectedAssets.length === 0) return;
     const session = createStudioSessionFromAssets(selectedAssets.map((asset) => asset.id));
-    upsertSession(session);
+    upsertSessionMutation.mutate(session);
     setActiveStudioSessionId(session.id);
     setLocation({ module: "studio", screen: "editor" });
   };
@@ -778,12 +786,10 @@ const AssetCard: FunctionComponent<{
 // upload (composer 简化版,接入主进程后会复用 HomeScreen 的 inspectVideoPath / openVideoFile)
 
 export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boolean }) {
-  const {
-    setLocation,
-    setProjects,
-    setActiveProjectId,
-    upsertSession,
-  } = useApp();
+  const setLocation = useNavigationStore((state) => state.setLocation);
+  const setActiveProjectId = useSelectionStore((state) => state.setActiveVideoId);
+  const upsertSessionMutation = useUpsertSession();
+  const upsertVideoMutation = useUpsertVideo();
   const backToList: AppLocation = studioEntry
     ? { module: "studio", screen: "list" }
     : { module: "library", screen: "list" };
@@ -823,7 +829,7 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
         )];
       });
       await refreshLibraryAnalysisData();
-      upsertSession(result.session);
+      upsertSessionMutation.mutate(result.session);
       try {
         window.sessionStorage.setItem(
           "clipiq-active-session-id",
@@ -907,8 +913,7 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
         createdAt: now,
         updatedAt: now,
       };
-      setProjects((prev) => [newVideo as any, ...prev]);
-      await window.videoAnalyzer.upsertVideo(newVideo);
+      await upsertVideoMutation.mutateAsync(newVideo);
       setActiveProjectId(id);
       setActiveAssetId(id);
 
@@ -1150,7 +1155,9 @@ const SHOT_KIND_LABEL: Record<string, string> = {
 };
 
 function ShotListScreen() {
-  const { projects, shotsByAsset, setLocation } = useApp();
+  const projects = useVideos().data ?? [];
+  const shotsByAsset = useShotsByVideo();
+  const setLocation = useNavigationStore((state) => state.setLocation);
   const identityEvidence = useIdentityEvidence();
   const id = activeAssetId();
   const asset = projects.find((p) => p.id === id && p.videoRole === "asset");

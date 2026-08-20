@@ -3,8 +3,15 @@
 // 新增任务类型只需在 useTaskQueueData 里加一个数组 + drawer 里加一个 Section。
 
 import { type FunctionComponent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { useApp, type ModelDownloadProgress } from "../AppContext";
+import type { ModelDownloadProgress } from "../stores/progress";
 import { useTaskQueueStore } from "../stores/tasks";
+import { useProgressStore } from "../stores/progress";
+import { useNavigationStore } from "../stores/navigation";
+import { useVideos } from "../queries/videos";
+import { useAccounts } from "../queries/accounts";
+import { useCollections } from "../queries/collections";
+import { useAnalysesByVideo } from "../queries/indexes";
+import { useQueryClient } from "@tanstack/react-query";
 import { setActiveCollectionId } from "../product/active-collection";
 import type { QueueTask } from "../electron-api";
 import type { Account, Collection, Video } from "../types";
@@ -39,7 +46,14 @@ const ACCOUNT_PLATFORM_LABEL: Record<string, string> = {
 // ─── 数据汇聚 hook ────────────────────────────────────
 
 export function useTaskQueueData() {
-  const { videos, accounts, collections, accountFetchUi, progressByAnalysis, activeAnalysisForProject, analysesByVideo, modelDownloads } = useApp();
+  const videos = useVideos().data ?? [];
+  const accounts = useAccounts().data ?? [];
+  const collections = useCollections().data ?? [];
+  const analysesByVideo = useAnalysesByVideo();
+  const accountFetchUi = useProgressStore((s) => s.accountFetchUi);
+  const progressByAnalysis = useProgressStore((s) => s.progressByAnalysis);
+  const activeAnalysisForProject = useProgressStore((s) => s.activeAnalysisForProject);
+  const modelDownloads = useProgressStore((s) => s.modelDownloads);
   const tasksById = useTaskQueueStore((s) => s.tasksById);
 
   // 后台任务队列里"排队中"的任务(运行中的仍由下面各 section 按 analysesByVideo 展示详细进度)。
@@ -239,7 +253,10 @@ export const TaskQueueButton: FunctionComponent<{ collapsed: boolean }> = ({ col
 // ─── Drawer ────────────────────────────────────────────
 
 const TaskQueueDrawer: FunctionComponent<{ onClose: () => void; sidebarWidth: number }> = ({ onClose, sidebarWidth }) => {
-  const { setLocation, setCurrentScreen, refreshAnalyses, videos } = useApp();
+  const setLocation = useNavigationStore((s) => s.setLocation);
+  const setCurrentScreen = useNavigationStore((s) => s.setCurrentScreen);
+  const videos = useVideos().data ?? [];
+  const queryClient = useQueryClient();
   const { analysisTasks, contentTasks, accountTasks, downloadTasks, methodologyTasks, failedAnalyses, totalRunning, queued } = useTaskQueueData();
 
   const openProject = (videoId: string) => {
@@ -313,7 +330,7 @@ const TaskQueueDrawer: FunctionComponent<{ onClose: () => void; sidebarWidth: nu
                 <button
                   onClick={async () => {
                     await window.videoAnalyzer?.deleteAnalysis(a.analysisId).catch(() => {});
-                    for (const v of videos) refreshAnalyses(v.id);
+                    if (videos.length > 0) queryClient.invalidateQueries({ queryKey: ["analyses"] });
                   }}
                   title="删除失败记录"
                   className="w-6 h-6 rounded flex items-center justify-center text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/30 shrink-0"

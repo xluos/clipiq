@@ -1,9 +1,15 @@
-import { useApp } from "../AppContext";
 import { useProgressStore } from "../stores/progress";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { generateMockNodes, generateMockReport } from "../mockData";
 import { ArrowRight, CheckCircle2, Settings } from "lucide-react";
-import { PIPELINE_STAGE_DEFS, type AnalysisOptions } from "../types";
+import { PIPELINE_STAGE_DEFS } from "../types";
+import { useNavigationStore } from "../stores/navigation";
+import { useSelectionStore } from "../stores/selection";
+import { useAnalysisCacheStore } from "../stores/analysis-cache";
+import { useVideos } from "../queries/videos";
+import { useAnalysesByVideo } from "../queries/indexes";
+import { useStartAnalysis } from "../hooks/useStartAnalysis";
+import { usePatchVideoCache, useRefreshAnalyses, useResumeAnalysis } from "../hooks/useAnalysisCommands";
 
 function formatElapsed(ms: number) {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -23,15 +29,22 @@ function formatEta(remainingMs: number) {
 }
 
 export function ProgressScreen() {
-  const {
-    setCurrentScreen, activeProjectId, projects, setProjects,
-    providers, activeVideoProviderId, activeAudioProviderId,
-    setNodesForAnalysis, setReportForAnalysis, progressByAnalysis, pipelineByAnalysis,
-    budgetByAnalysis, activeAnalysisForProject, setBudgetForAnalysis, startAnalysisForProject,
-    analysisRecordsByProject, refreshAnalysisRecords,
-    pendingSlotOverrides, setPendingSlotOverrides,
-    resumeAnalysis, seedProgressSnapshot,
-  } = useApp();
+  const setCurrentScreen = useNavigationStore((s) => s.setCurrentScreen);
+  const activeProjectId = useSelectionStore((s) => s.activeVideoId);
+  const projects = useVideos().data ?? [];
+  const analysesByVideo = useAnalysesByVideo();
+  const setNodesForAnalysis = useAnalysisCacheStore((s) => s.setNodesForAnalysis);
+  const setReportForAnalysis = useAnalysisCacheStore((s) => s.setReportForAnalysis);
+  const progressByAnalysis = useProgressStore((s) => s.progressByAnalysis);
+  const pipelineByAnalysis = useProgressStore((s) => s.pipelineByAnalysis);
+  const budgetByAnalysis = useProgressStore((s) => s.budgetByAnalysis);
+  const activeAnalysisForProject = useProgressStore((s) => s.activeAnalysisForProject);
+  const setBudgetForAnalysis = useProgressStore((s) => s.setBudget);
+  const seedProgressSnapshot = useProgressStore((s) => s.seedFromSnapshot);
+  const patchVideo = usePatchVideoCache();
+  const refreshAnalyses = useRefreshAnalyses();
+  const resumeAnalysis = useResumeAnalysis();
+  const startAnalysis = useStartAnalysis();
 
   const project = projects.find(p => p.id === activeProjectId);
 
@@ -46,13 +59,13 @@ export function ProgressScreen() {
   // 否则恢复不出进度。这是"后端有状态、前端纯视图"的关键。
   const currentAnalysisRecord = useMemo(() => {
     if (!project) return undefined;
-    const records = analysisRecordsByProject[project.id] || [];
+    const records = analysesByVideo[project.id] || [];
     if (project.currentAnalysisId) {
       const hit = records.find((r) => r.id === project.currentAnalysisId);
       if (hit) return hit;
     }
     return records.find((r) => (r.pipelineId ?? "builtin-pipeline") === "builtin-pipeline") || records[0];
-  }, [project?.id, project?.currentAnalysisId, analysisRecordsByProject]);
+  }, [project?.id, project?.currentAnalysisId, analysesByVideo]);
 
   const activeAnalysisId = project
     ? (activeAnalysisForProject[project.id] || project.currentAnalysisId || currentAnalysisRecord?.id)
@@ -182,10 +195,10 @@ export function ProgressScreen() {
       }
       setIsCancelling(false);
     }
-    setProjects(prev => prev.map(p => p.id === project.id ? { ...p, status: "cancelled", updatedAt: new Date().toISOString() } : p));
+    patchVideo(project.id, { status: "cancelled", updatedAt: new Date().toISOString() });
     // 刷新 analyses,让被取消的记录从任务队列"进行中"挪走(main 已把它标 cancelled)。
     if (activeAnalysisId) useProgressStore.getState().clearProgress(activeAnalysisId);
-    refreshAnalysisRecords(project.id);
+    refreshAnalyses();
     setCurrentScreen("home");
   };
 
@@ -206,7 +219,7 @@ export function ProgressScreen() {
       setProgress(event.progress);
       setStageLabel(event.stage);
       setDetail(event.message || "");
-      // 阶段进度由 AppContext 全局订阅统一写到 pipelineByAnalysis。
+      // 阶段进度由全局 IPC 订阅统一写到 pipelineByAnalysis。
 
       // attach 模式下,完成 / 失败要走广播兜底——kickoff 路径已通过 await 结果自己处理。
       if (!inAttachMode.current || !window.videoAnalyzer) return;
@@ -220,10 +233,8 @@ export function ProgressScreen() {
             const result = analysis?.result as any;
             if (result?.nodes?.length) setNodesForAnalysis(aid, result.nodes);
             if (result?.report) setReportForAnalysis(aid, result.report);
-            setProjects(prev => prev.map(p => p.id === project.id
-              ? { ...p, status: "completed", currentAnalysisId: aid, updatedAt: new Date().toISOString() }
-              : p));
-            refreshAnalysisRecords(project.id);
+            patchVideo(project.id, { status: "completed", currentAnalysisId: aid, updatedAt: new Date().toISOString() });
+            refreshAnalyses();
             window.setTimeout(() => setCurrentScreen("workspace"), 800);
           } catch (err) {
             console.warn("attach completion fetch 失败", err);
@@ -234,10 +245,8 @@ export function ProgressScreen() {
         const msg = event.message || "分析失败";
         setError(msg);
         const now = new Date().toISOString();
-        setProjects(prev => prev.map(p => p.id === project.id
-          ? { ...p, status: "failed", updatedAt: now }
-          : p));
-        refreshAnalysisRecords(project.id);
+        patchVideo(project.id, { status: "failed", updatedAt: now });
+        refreshAnalyses();
       }
     });
     return unsubscribe;
@@ -307,7 +316,7 @@ export function ProgressScreen() {
           const mockAnalysisId = `mock-${project.id}`;
           setNodesForAnalysis(mockAnalysisId, generateMockNodes(project.durationSec));
           setReportForAnalysis(mockAnalysisId, generateMockReport());
-          setProjects(prev => prev.map(p => p.id === project.id ? { ...p, status: "completed", updatedAt: new Date().toISOString() } : p));
+          patchVideo(project.id, { status: "completed", updatedAt: new Date().toISOString() });
           setTimeout(() => setCurrentScreen("workspace"), 500);
         } else {
           setProgress(currentProgress);
@@ -319,21 +328,15 @@ export function ProgressScreen() {
       return () => clearInterval(timer);
     }
 
-    const provider = providers.find(p => p.id === activeVideoProviderId) || providers.find(p => p.kind === "video") || providers[0];
-    const audioProvider = activeAudioProviderId
-      ? providers.find(p => p.id === activeAudioProviderId && p.kind === "audio")
-      : undefined;
-    const options: AnalysisOptions = currentAnalysisRecord?.analysisOptions || { mode: "standard", density: "standard", focus: "all" };
-
     const applyProgressSnapshot = (snap: { progress: number; stage: string; message?: string } | null | undefined) => {
       if (!snap) return;
       setProgress(snap.progress);
       setStageLabel(snap.stage);
       setDetail(snap.message || "");
-      // 这是 main 端的 lastProgress 一次性回灌, 真实事件流走 AppContext 全局订阅 → pipelineByAnalysis。
+      // 这是 main 端的 lastProgress 一次性回灌,真实事件流走全局 IPC 订阅 → pipelineByAnalysis。
     };
 
-    // ProgressScreen 只展示进度，不发起 IPC。分析由 AppContext.startAnalysis 发起。
+    // ProgressScreen 只展示进度,分析由 useStartAnalysis 发起。
     // 挂载时拉一次后端最新进度快照，防止导航过来时进度条从 0 开始。
     inAttachMode.current = true;
     completionHandledRef.current = false;
@@ -536,7 +539,7 @@ export function ProgressScreen() {
               </button>
               <button
                 type="button"
-                onClick={() => startAnalysisForProject(project.id)}
+                onClick={() => startAnalysis(project.id, "builtin-pipeline")}
                 className="inline-flex items-center gap-1.5 h-10 px-5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[13.5px] font-medium transition-colors"
               >
                 重试分析

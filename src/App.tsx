@@ -1,5 +1,4 @@
 import { lazy, Suspense, useEffect } from 'react';
-import { useApp } from './AppContext';
 import { HomeScreen } from './screens/HomeScreen';
 import { ProgressScreen } from './screens/ProgressScreen';
 import { AnimatePresence, motion } from 'motion/react';
@@ -8,6 +7,7 @@ import { Sidebar } from './components/Sidebar';
 import { YtDlpUpdateToast } from './components/YtDlpUpdateToast';
 import { ConfirmDialogProvider } from './components/ConfirmDialog';
 import { markRouteInteractive } from './product/performance';
+import { useNavigationStore } from './stores/navigation';
 
 const WorkspaceScreen = lazy(() => import('./screens/WorkspaceScreen').then((module) => ({ default: module.WorkspaceScreen })));
 const ReportScreen = lazy(() => import('./screens/ReportScreen').then((module) => ({ default: module.ReportScreen })));
@@ -35,7 +35,7 @@ function RouteReadyMarker({ routeKey }: { routeKey: string }) {
 }
 
 export default function App() {
-  const { currentLocation } = useApp();
+  const currentLocation = useNavigationStore((state) => state.currentLocation);
   // 用于 AnimatePresence key — module + screen 唯一标识
   const routeKey = currentLocation.module === 'settings' || currentLocation.module === 'diagnostics'
     ? currentLocation.module

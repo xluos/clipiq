@@ -94,6 +94,17 @@
 
 指标说明：异常恢复率 ≥ 99%、支持格式导出成功率 ≥ 95%、首次粗剪中位耗时和真实用户端到端完成率属于 Beta 运行指标，不能由自动化测试代替。采集口径与实机矩阵见 `docs/beta-resilience-matrix-2026-08-20.md`；长视频、磁盘不足和数据备份恢复仍需在签名候选包上完成实机批次。
 
+### 2026-08-20 · P3.1 renderer 领域化重构已落地
+
+- [x] renderer 中 42 个 `useApp()` 调用全部迁移到 navigation、selection、config、progress、analysis cache、TanStack Query 和领域 command hooks。
+- [x] 删除 88 字段的 `AppState` 兼容门面；`AppContext.tsx` 从约 357 行缩为 52 行，只保留启动配置注水和全局 IPC 订阅。
+- [x] 新增分析索引与分析命令 hooks，页面只订阅所需领域数据；Studio session 和 Video upsert 增加乐观缓存与失败回滚。
+- [x] Settings 的项目数据、播放代理和分析缓存拆为 501 行独立 feature，主文件从本轮开始前约 3,281 行降至约 2,608 行。
+- [x] Studio 的运行摘要、脚本复审、素材审计、字幕、旁白和视觉模板编辑器拆为约 599 行独立 feature，主文件降至约 2,263 行。
+- [ ] `electron/main.cjs` 与 `src/types.ts` 继续遵循 touch-it-then-upgrade；后续按被修改的业务域迁移 handler / repository / schema，不进行高回归风险的一次性重写。
+
+本批验证：root / Electron TypeScript 检查通过；全量套件 134 个测试文件、946 项通过、3 项跳过；renderer 与 Electron 生产构建通过。`src` 已无 `useApp()` 调用。
+
 ## 1. 执行摘要
 
 ClipIQ 已经具备一套有明显技术壁垒的视频理解与 AI 粗剪能力：本地视频处理、抽帧与字幕、模型分析、时间轴复核、任务恢复、多种剪辑输出等关键链路基本成立。当前最突出的问题不是能力不足，而是能力边界、信息架构和首用路径尚未收敛，导致产品给人的感受是“功能很多，但不知道应从哪里开始，以及哪个结果才是最终交付物”。

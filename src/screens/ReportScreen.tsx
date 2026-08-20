@@ -1,4 +1,3 @@
-import { useApp } from "../AppContext";
 import { SummaryDetail } from "./AccountScreen";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -9,6 +8,13 @@ import type { ExportFormat } from "../electron-api";
 import type { AnalysisNode, AnalysisTiming, DanmakuReport, VideoGenre, MethodologyTag, MethodologyMiss, TokenUsageSummary, StageTokenUsage } from "../types";
 import { useVideoFrames } from "@/lib/use-video-frames";
 import { useAnalysis } from "../queries/analyses";
+import { useNavigationStore } from "../stores/navigation";
+import { useSelectionStore } from "../stores/selection";
+import { useAnalysisCacheStore } from "../stores/analysis-cache";
+import { useConfigStore } from "../stores/config";
+import { useVideos } from "../queries/videos";
+import { useAnalysesByVideo } from "../queries/indexes";
+import { useStartAnalysis } from "../hooks/useStartAnalysis";
 
 const REPORT_SECTIONS = [
   { id: "summary", label: "整体摘要" },
@@ -112,7 +118,15 @@ function formatDuration(ms: number) {
 }
 
 export function ReportScreen() {
-  const { setCurrentScreen, reportByAnalysis, activeProjectId, activeAnalysisId, projects, setProjects, nodesByAnalysis, providers, startAnalysisForProject, analysisRecordsByProject, analysesByVideo } = useApp();
+  const setCurrentScreen = useNavigationStore((s) => s.setCurrentScreen);
+  const activeProjectId = useSelectionStore((s) => s.activeVideoId);
+  const activeAnalysisId = useSelectionStore((s) => s.activeAnalysisId);
+  const reportByAnalysis = useAnalysisCacheStore((s) => s.reportByAnalysis);
+  const nodesByAnalysis = useAnalysisCacheStore((s) => s.nodesByAnalysis);
+  const providers = useConfigStore((s) => s.providers);
+  const projects = useVideos().data ?? [];
+  const analysesByVideo = useAnalysesByVideo();
+  const startAnalysis = useStartAnalysis();
   const [exportStatus, setExportStatus] = useState("");
   const [activeSection, setActiveSection] = useState<string>("summary");
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -131,7 +145,7 @@ export function ReportScreen() {
 
   const report = reportByAnalysis[resolvedAnalysisId] || analysisResult?.report;
   const nodes = nodesByAnalysis[resolvedAnalysisId] || analysisResult?.nodes || [];
-  const currentRecord = (analysisRecordsByProject[project?.id || ""] || []).find((r) => r.id === resolvedAnalysisId);
+  const currentRecord = (analysesByVideo[project?.id || ""] || []).find((r) => r.id === resolvedAnalysisId);
   const provider = providers.find(p => p.id === currentRecord?.providerId);
 
   useEffect(() => {
@@ -310,7 +324,7 @@ export function ReportScreen() {
       ...(currentRecord?.analysisOptions || { mode: "standard" as const, density: "standard" as const, focus: "all" as const }),
       manualGenre: genre,
     };
-    startAnalysisForProject(project.id, nextOptions);
+    startAnalysis(project.id, "builtin-pipeline", nextOptions);
   };
 
   const audit = report.methodologyAudit;

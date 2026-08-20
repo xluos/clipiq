@@ -2,9 +2,10 @@
 // 账号视图复用 AccountScreen 的 AccountGrid / AccountDetailScreen;
 // 收藏夹二级页是 CollectionDetailScreen;视频管理(所有视频)降为二级页(module video)。
 import { useMemo, useRef, useState } from "react";
-import { useApp } from "../AppContext";
 import { useCollections, useUpsertCollection } from "../queries/collections";
 import { useVideos } from "../queries/videos";
+import { useAccounts } from "../queries/accounts";
+import { useAnalysesByVideo } from "../queries/indexes";
 import { AccountGrid, AccountDetailScreen } from "./AccountScreen";
 import { CollectionDetailScreen } from "./CollectionDetailScreen";
 import { VideoRow, VideoRowList } from "../components/VideoRow";
@@ -20,12 +21,13 @@ import {
 } from "@/components/ui/dialog";
 import { openAppTarget } from "../navigation/open-app-target";
 import { setActiveCollectionId } from "../product/active-collection";
+import { useNavigationStore } from "../stores/navigation";
 
 const TAB_KEY = "clipiq-content-library-tab";
 type HubTab = "accounts" | "collections" | "others";
 
 export function ContentLibraryScreen() {
-  const { currentLocation } = useApp();
+  const currentLocation = useNavigationStore((state) => state.currentLocation);
   if (currentLocation.module !== "account") return null;
   const screen = currentLocation.screen;
   if (screen === "detail") return <AccountDetailScreen />;
@@ -35,7 +37,7 @@ export function ContentLibraryScreen() {
 }
 
 function ContentLibraryHub() {
-  const { goModule } = useApp();
+  const goModule = useNavigationStore((state) => state.goModule);
   const [tab, setTab] = useState<HubTab>(() => {
     try { return (window.sessionStorage.getItem(TAB_KEY) as HubTab) || "accounts"; } catch { return "accounts"; }
   });
@@ -106,7 +108,7 @@ function ContentLibraryHub() {
 // ─────────────────────────────────────────────
 // 收藏夹 Tab
 function CollectionsTab() {
-  const { setLocation } = useApp();
+  const setLocation = useNavigationStore((state) => state.setLocation);
   const collections = (useCollections().data ?? []).filter((c) => c.kind !== "account");
   const [newOpen, setNewOpen] = useState(false);
 
@@ -237,7 +239,8 @@ function NewCollectionDialog({ onClose, onCreated }: { onClose: () => void; onCr
 // ─────────────────────────────────────────────
 // 其他视频 Tab(无账号、无收藏夹的散视频)
 function OtherVideosTab() {
-  const { accounts, analysesByVideo } = useApp();
+  const accounts = useAccounts().data ?? [];
+  const analysesByVideo = useAnalysesByVideo();
   const videos = useVideos({ unassigned: true }).data ?? [];
   const accountMap = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
 

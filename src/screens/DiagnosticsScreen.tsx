@@ -1,4 +1,3 @@
-import { useApp } from "../AppContext";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ArrowLeft, RefreshCw, ChevronDown, ChevronRight, Clock, Zap, Hash, Database, GitBranch, Trash2 } from "lucide-react";
@@ -6,6 +5,8 @@ import { type FunctionComponent, useCallback, useEffect, useMemo, useState } fro
 import type { AnalysisSample, AnalysisSampleStage } from "../electron-api";
 import type { Video } from "../types";
 import { PipelineView } from "./PipelineView";
+import { useVideos } from "../queries/videos";
+import { useNavigationStore } from "../stores/navigation";
 
 // stage 已经是中文，过滤掉"完成"/"就绪"等纯状态标记行（不含实际耗时）
 const SKIP_STAGES = new Set([
@@ -333,7 +334,8 @@ const StatBox: FunctionComponent<{ label: string; value: string; sub?: string }>
 type FilterOutcome = "all" | "ok" | "failed" | "cancelled";
 
 export function DiagnosticsScreen() {
-  const { projects, setLocation } = useApp();
+  const projects = useVideos().data ?? [];
+  const setLocation = useNavigationStore((state) => state.setLocation);
   const [samples, setSamples] = useState<AnalysisSample[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);

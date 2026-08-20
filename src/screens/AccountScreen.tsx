@@ -18,10 +18,15 @@ import {
   DialogDescription,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { useApp } from "../AppContext";
 import { useTaskQueueStore, selectTaskByRef } from "../stores/tasks";
 import { useAccountSelectionStore } from "../stores/account-selection";
-import { useRefreshAccountProfile } from "../queries/accounts";
+import { useAccounts, useDeleteAccount, useRefreshAccountProfile, useUpsertAccount } from "../queries/accounts";
+import { useVideos } from "../queries/videos";
+import { useAnalysesByVideo } from "../queries/indexes";
+import { useProgressStore } from "../stores/progress";
+import { useNavigationStore } from "../stores/navigation";
+import { useStartAnalysis } from "../hooks/useStartAnalysis";
+import { useRemoveVideo } from "../hooks/useRemoveVideo";
 import { MethodologyPanel } from "../components/MethodologyPanel";
 import { ExportButton } from "../components/ExportButton";
 import { ImageGallery, ImageView, VideoThumbnail } from "../components/MediaViewer";
@@ -121,9 +126,11 @@ const AccountAvatar: FunctionComponent<{
 };
 
 export function AccountGrid() {
-  const ctx = useApp();
-  const { accounts, accountFetchUi } = ctx;
-  const { videos, analysesByVideo } = useApp();
+  const accounts = useAccounts().data ?? [];
+  const videos = useVideos().data ?? [];
+  const analysesByVideo = useAnalysesByVideo();
+  const accountFetchUi = useProgressStore((s) => s.accountFetchUi);
+  const deleteAccount = useDeleteAccount();
   const [addOpen, setAddOpen] = useState(false);
   const addReturnFocusRef = useRef<HTMLButtonElement>(null);
 
@@ -177,7 +184,7 @@ export function AccountGrid() {
               analyzed={analyzedByAccount[a.id] || 0}
               fetchUi={accountFetchUi[a.id]}
               onClick={() => openAppTarget({ location: detailLoc, accountId: a.id })}
-              onDelete={() => ctx.removeAccount(a.id)}
+              onDelete={() => deleteAccount.mutate(a.id)}
             />
           ))}
         </div>
@@ -188,7 +195,6 @@ export function AccountGrid() {
           open={addOpen}
           onOpenChange={setAddOpen}
           returnFocusRef={addReturnFocusRef}
-          ctx={ctx}
         />
       )}
     </div>
@@ -348,14 +354,13 @@ function AddAccountDialog({
   open,
   onOpenChange,
   returnFocusRef,
-  ctx,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   returnFocusRef: RefObject<HTMLButtonElement | null>;
-  ctx: ReturnType<typeof useApp>;
 }) {
-  const { upsertAccount, setLocation } = ctx;
+  const upsertAccount = useUpsertAccount();
+  const setLocation = useNavigationStore((s) => s.setLocation);
   const [url, setUrl] = useState("");
   const [name, setName] = useState("");
   const [range, setRange] = useState<AccountFetchRange>("top10");
@@ -402,15 +407,12 @@ function AddAccountDialog({
       createdAt: now,
       updatedAt: now,
     };
-    upsertAccount(stub);
-    if (window.videoAnalyzer?.upsertAccount) {
-      try {
-        await window.videoAnalyzer.upsertAccount(stub);
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-        setSubmitting(false);
-        return;
-      }
+    try {
+      await upsertAccount.mutateAsync(stub);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setSubmitting(false);
+      return;
     }
 
     // 2) 触发后台拉取
@@ -546,12 +548,14 @@ const Field: FunctionComponent<{ label: string; children: ReactNode }> = ({ labe
 // 账号详情屏
 
 export function AccountDetailScreen({ tab: initialTab = "methodology" }: { tab?: "methodology" | "videos" | "hooks" }) {
-  const ctx = useApp();
-  const {
-    accounts, setLocation, videos, projects, setProjects, reportByAnalysis, upsertAccount,
-    accountFetchUi, analysesByVideo,
-    setActiveProjectId,
-  } = ctx;
+  const accounts = useAccounts().data ?? [];
+  const videos = useVideos().data ?? [];
+  const projects = videos;
+  const analysesByVideo = useAnalysesByVideo();
+  const accountFetchUi = useProgressStore((s) => s.accountFetchUi);
+  const setLocation = useNavigationStore((s) => s.setLocation);
+  const upsertAccount = useUpsertAccount();
+  const deleteAccount = useDeleteAccount();
   const qc = useQueryClient();
   const id = useAccountSelectionStore((state) => state.activeAccountId);
   const account = accounts.find((a) => a.id === id);
@@ -614,10 +618,8 @@ export function AccountDetailScreen({ tab: initialTab = "methodology" }: { tab?:
     if (!window.videoAnalyzer?.startAccountFetch) return;
     if (tab !== "videos") setTab("videos");
     const patched = { ...account, fetchRange: range, fetchPhase: "fetching" as const, updatedAt: new Date().toISOString() };
-    upsertAccount(patched);
-    try {
-      if (window.videoAnalyzer.upsertAccount) await window.videoAnalyzer.upsertAccount(patched);
-    } catch (err) { console.warn("upsertAccount before fetch failed", err); }
+    try { await upsertAccount.mutateAsync(patched); }
+    catch (err) { console.warn("upsertAccount before fetch failed", err); }
     window.videoAnalyzer.startAccountFetch({ accountId: account.id, url: account.externalUrl, range, name: account.name || undefined })
       .catch((err) => console.warn("startAccountFetch failed", err));
   };
@@ -694,7 +696,7 @@ export function AccountDetailScreen({ tab: initialTab = "methodology" }: { tab?:
           onClick={() => {
             const label = account.name || "该账号";
             if (!window.confirm(`确认删除「${label}」？相关视频数据和摘要也会一并删除。`)) return;
-            ctx.removeAccount(account.id);
+            deleteAccount.mutate(account.id);
             setLocation(backToList);
           }}
           title="删除账号"
@@ -802,10 +804,6 @@ export function AccountDetailScreen({ tab: initialTab = "methodology" }: { tab?:
               projects={projects}
               onReload={() => triggerFetch(account.fetchRange || "top10")}
               fetching={fetching}
-              ctx={ctx}
-              setProjects={setProjects}
-              setActiveProjectId={setActiveProjectId}
-              setLocation={setLocation}
             />
           )}
           {tab === "hooks" && <HooksTab videos={accountVideos} />}
@@ -889,21 +887,16 @@ function VideosTab({
   projects,
   onReload,
   fetching,
-  ctx,
-  setProjects,
-  setActiveProjectId,
-  setLocation,
 }: {
   account: Account;
   videos: AccountVideo[];
   projects: Video[];
   onReload: () => void;
   fetching: boolean;
-  ctx: ReturnType<typeof useApp>;
-  setProjects: ReturnType<typeof useApp>["setProjects"];
-  setActiveProjectId: ReturnType<typeof useApp>["setActiveProjectId"];
-  setLocation: ReturnType<typeof useApp>["setLocation"];
 }) {
+  const startAnalysis = useStartAnalysis();
+  const upsertAccount = useUpsertAccount();
+  const removeVideo = useRemoveVideo();
   const [rowError, setRowError] = useState<Record<string, string>>({});
   const [liveProgress, setLiveProgress] = useState<Record<string, { progress: number; message: string }>>({});
   const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
@@ -971,14 +964,14 @@ function VideosTab({
           updatedAt: new Date().toISOString(),
         }).catch(() => {});
       }
-      ctx.startAnalysis(av.id, "builtin-pipeline");
+      startAnalysis(av.id, "builtin-pipeline");
     } catch (e) {
       setRowError((m) => ({ ...m, [av.id]: e instanceof Error ? e.message : String(e) }));
     } finally {
       launchedRef.current.delete(av.id);
       setAnalyzingIds((prev) => { const n = new Set(prev); n.delete(av.id); return n; });
     }
-  }, [account.id, ctx, setProjects]);
+  }, [analyzingIds, startAnalysis]);
 
   // ── 批量发起:把每条 enqueue 到 main 的任务调度器,排队/串行/持久化都在后台 ──
   // 不再用组件内的逐条 useEffect 推进 —— 那会随页面卸载丢失。调度器 dedupe 防重复入队。
@@ -1215,7 +1208,7 @@ function VideosTab({
           initialPrompt={account.analysisConfig?.customPrompt}
           onConfirm={(result) => {
             if (!configTarget) return;
-            ctx.upsertAccount({ ...account, analysisConfig: { slotOverrides: result.overrides, customPrompt: result.customPrompt }, updatedAt: new Date().toISOString() });
+            upsertAccount.mutate({ ...account, analysisConfig: { slotOverrides: result.overrides, customPrompt: result.customPrompt }, updatedAt: new Date().toISOString() });
             if (configTarget !== "__account__") {
               fireSummarize(configTarget, result.overrides, result.customPrompt);
             }
@@ -1344,8 +1337,7 @@ function VideosTab({
                 )}
                 <button
                   onClick={() => {
-                    if (window.videoAnalyzer) window.videoAnalyzer.deleteVideo(v.id).catch(() => {});
-                    ctx.removeVideo(v.id);
+                    removeVideo(v.id);
                   }}
                   title="删除视频"
                   className="w-7 h-7 rounded-md flex items-center justify-center text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-900/30"
@@ -1368,7 +1360,7 @@ function VideosTab({
         initialPrompt={account.analysisConfig?.customPrompt}
         onConfirm={(result) => {
           if (!configTarget) return;
-          ctx.upsertAccount({ ...account, analysisConfig: { slotOverrides: result.overrides, customPrompt: result.customPrompt }, updatedAt: new Date().toISOString() });
+          upsertAccount.mutate({ ...account, analysisConfig: { slotOverrides: result.overrides, customPrompt: result.customPrompt }, updatedAt: new Date().toISOString() });
           if (configTarget !== "__account__") {
             fireSummarize(configTarget, result.overrides, result.customPrompt);
           }
