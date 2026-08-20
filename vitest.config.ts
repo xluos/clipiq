@@ -17,7 +17,7 @@ export default defineConfig({
     setupFiles: ["./test/setup.ts"],
     include: [
       "src/**/*.test.{ts,tsx}",
-      "electron/**/*.test.{js,cjs}",
+      "electron/**/*.test.{js,cjs,ts}",
       "test/**/*.test.ts",
     ],
   },

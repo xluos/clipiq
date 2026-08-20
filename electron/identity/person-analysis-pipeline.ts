@@ -194,15 +194,6 @@ export async function runPersonAppearanceAnalysis(
       ...(identityPolicy?.minimumQuality == null
         ? {}
         : { minimumQuality: identityPolicy.minimumQuality }),
-      ...(identityPolicy?.autoMergeThreshold == null
-        ? {}
-        : {
-          neighborThreshold: identityPolicy.autoMergeThreshold,
-          minimumClusterSimilarity: Math.min(
-            identityPolicy.autoMergeThreshold,
-            SFACE_DENSITY_CLUSTER_POLICY.minimumClusterSimilarity,
-          ),
-        }),
     };
     const clusters = planUnassignedPersonClusters({
       appearances: repository.listAppearanceEvidence(),
@@ -231,7 +222,9 @@ export async function runPersonAppearanceAnalysis(
   let automaticallyMergedPersonCount = 0;
   const clusterPolicy = {
     ...SFACE_AUTO_CLUSTER_POLICY,
-    ...identityPolicy,
+    ...(identityPolicy?.minimumQuality == null
+      ? {}
+      : { minimumQuality: identityPolicy.minimumQuality }),
   };
   if (
     repository.mergePeopleAutomatically

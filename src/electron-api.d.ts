@@ -38,7 +38,29 @@ import type {
   Video,
   VideoRole,
   VideoContentAnalysis,
+  VideoUnderstanding,
+  UnderstandingCapability,
+  UnderstandingLevel,
+  UnderstandingSearchResult,
 } from "./types";
+
+export type UnderstandingProgressEvent = {
+  videoId: string;
+  understandingId: string;
+  capability: UnderstandingCapability;
+  progress: number;
+  message?: string;
+  fromCache?: boolean;
+};
+
+export type VideoUnderstandingStatus = {
+  videoId: string;
+  understandingId: string;
+  status: VideoUnderstanding["status"];
+  requestedLevel: UnderstandingLevel;
+  completedCapabilities: UnderstandingCapability[];
+  updatedAt: string;
+};
 
 export type QueueTaskStatus =
   | "queued"
@@ -552,6 +574,16 @@ declare global {
       saveConfig: (config: AppConfig) => Promise<{ ok: true }>;
       getConfigField: (key: string) => Promise<unknown>;
       saveConfigField: (key: string, value: unknown) => Promise<{ ok: true }>;
+      exportBetaFeedback: (input: {
+        category: "problem" | "suggestion" | "experience";
+        description: string;
+        contact?: string;
+      }) => Promise<{ ok: true; cancelled?: boolean; filePath?: string }>;
+      createDataBackup: () => Promise<{
+        ok: true;
+        cancelled?: boolean;
+        backupPath?: string;
+      }>;
 
       // v3: videos
       listVideos: (filter?: { accountId?: string; collectionId?: string; platform?: string; status?: string; videoRole?: VideoRole; unassigned?: boolean }) => Promise<Video[]>;
@@ -564,6 +596,23 @@ declare global {
       getAnalysis: (analysisId: string) => Promise<Analysis | null>;
       deleteAnalysis: (analysisId: string) => Promise<{ ok: true }>;
       updateAnalysisResult: (analysisId: string, result: unknown) => Promise<{ ok: true }>;
+
+      // canonical video understanding
+      ensureVideoUnderstanding: (input: {
+        videoId: string;
+        level: UnderstandingLevel;
+        forceCapabilities?: UnderstandingCapability[];
+      }) => Promise<VideoUnderstanding>;
+      getVideoUnderstanding: (videoId: string) => Promise<VideoUnderstanding | null>;
+      listVideoUnderstandingStatus: (videoIds?: string[]) => Promise<VideoUnderstandingStatus[]>;
+      onUnderstandingProgress: (
+        callback: (event: UnderstandingProgressEvent) => void,
+      ) => () => void;
+      searchUnderstanding: (input: {
+        query: string;
+        videoId?: string;
+        limit?: number;
+      }) => Promise<UnderstandingSearchResult[]>;
 
       // v3: collections
       listCollections: () => Promise<Collection[]>;
@@ -674,6 +723,7 @@ declare global {
         rejectedCount: number;
         plannerCandidateCount: number;
         storyOutline?: import("./types").EditPlanStoryOutline;
+        creativeBrief: import("./types").EditPlanCreativeBrief;
         usefulContentInventory: UsefulContentInventory;
         usefulRetention?: UsefulRetentionMetrics;
         materialAudit?: MaterialAudit;
@@ -681,6 +731,25 @@ declare global {
         durationMode?: "auto" | "manual";
         recommendedTargetDurationSec?: number;
         evidenceQuality: AnalysisEvidenceQualityReport;
+      }>;
+      regenerateLegacyEditPlans: (payload?: {
+        sessionIds?: string[];
+        force?: boolean;
+        activate?: boolean;
+      }) => Promise<{
+        ok: true;
+        total: number;
+        regenerated: number;
+        skipped: number;
+        failed: number;
+        results: Array<{
+          sessionId: string;
+          status: "regenerated" | "skipped_current" | "failed";
+          previousPlanId?: string;
+          planId?: string;
+          activated?: boolean;
+          error?: string;
+        }>;
       }>;
       getEditPlanPreview: (planId: string) => Promise<EditPlanPreview | null>;
       renderEditPlanPreview: (payload: {

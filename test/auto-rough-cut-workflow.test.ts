@@ -4,7 +4,7 @@ import {
   runAutoRoughCutWorkflow,
   type AutoRoughCutApi,
 } from "../src/lib/auto-rough-cut-workflow";
-import type { EditPlan, Shot, Video } from "../src/types";
+import type { EditPlan, Shot, Video, VideoUnderstanding } from "../src/types";
 
 function plan(id: string, variant: "balanced" | "pace"): EditPlan {
   return {
@@ -79,27 +79,31 @@ function fakeApi(options: { criticFails?: boolean } = {}) {
   const upsertedVideos: Video[] = [];
   const renderPlanIds: string[] = [];
   const activatePlanIds: string[] = [];
-  let analysisProgressListener:
-    | Parameters<NonNullable<AutoRoughCutApi["onAnalysisProgress"]>>[0]
+  let understandingProgressListener:
+    | Parameters<NonNullable<AutoRoughCutApi["onUnderstandingProgress"]>>[0]
     | null = null;
   let listVideosCallCount = 0;
-  const analyzeVideo = vi.fn(async ({ videoId }: { videoId: string }) => {
-    analysisProgressListener?.({
+  const ensureVideoUnderstanding = vi.fn(async ({ videoId }: { videoId: string }) => {
+    understandingProgressListener?.({
       videoId,
-      projectId: videoId,
-      analysisId: `analysis-${videoId}`,
-      progress: 61,
-      stage: "预筛选",
+      understandingId: `understanding-${videoId}`,
+      progress: 0.61,
+      capability: "shots",
       message: "正在打标",
     });
     return {
-      id: `analysis-${videoId}`,
+      id: `understanding-${videoId}`,
       videoId,
-      pipelineId: "builtin-pipeline",
+      schemaVersion: 1 as const,
+      pipelineVersion: "video-understanding-v1",
+      sourceFingerprint: { size: 1, mtimeMs: 1 },
       status: "completed" as const,
-      startedAt: "2026-01-01T00:00:00.000Z",
-      completedAt: "2026-01-01T00:00:01.000Z",
-      createdAt: "2026-01-01T00:00:00.000Z",
+      requestedLevel: "editing" as const,
+      completedCapabilities: ["media", "shots", "transcript", "shot_descriptions", "persons", "events", "speakers"] as VideoUnderstanding["completedCapabilities"],
+      durationSec: 18,
+      shots: [], persons: [], limitations: [],
+      generatedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:01.000Z",
     };
   });
   const generateEditPlan = vi.fn(async ({ sessionId }: {
@@ -134,7 +138,15 @@ function fakeApi(options: { criticFails?: boolean } = {}) {
       videoId === "existing-video"
         ? [{ id: "shot-existing", videoId } as Shot]
         : [],
-    analyzeVideo,
+    getVideoUnderstanding: async (videoId) => videoId === "existing-video" ? {
+      id: "understanding-existing-video", videoId, schemaVersion: 1,
+      pipelineVersion: "video-understanding-v1", sourceFingerprint: { size: 1, mtimeMs: 1 },
+      status: "completed", requestedLevel: "editing",
+      completedCapabilities: ["media", "shots", "transcript", "shot_descriptions", "persons", "events", "speakers"],
+      durationSec: 12, shots: [], persons: [], limitations: [],
+      generatedAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:01.000Z",
+    } : null,
+    ensureVideoUnderstanding,
     upsertSession: async (session) => {
       sessions.push(session);
       return { ok: true };
@@ -190,10 +202,10 @@ function fakeApi(options: { criticFails?: boolean } = {}) {
         plan: sourcePlans[0],
       };
     },
-    onAnalysisProgress: (callback) => {
-      analysisProgressListener = callback;
+    onUnderstandingProgress: (callback) => {
+      understandingProgressListener = callback;
       return () => {
-        analysisProgressListener = null;
+        understandingProgressListener = null;
       };
     },
   };
@@ -203,7 +215,7 @@ function fakeApi(options: { criticFails?: boolean } = {}) {
     upsertedVideos,
     renderPlanIds,
     activatePlanIds,
-    analyzeVideo,
+    ensureVideoUnderstanding,
     generateEditPlan,
   };
 }
@@ -247,7 +259,7 @@ describe("auto rough cut workflow", () => {
       variantCount: 3,
     });
 
-    expect(resolved.goal).toContain("素材");
+    expect(resolved.goal).toBe("");
     expect(resolved.goal).not.toContain("这个手动目标不应生效");
     expect(resolved.targetDurationSec).toBeUndefined();
     expect(resolved.canvas).toEqual({ width: 1080, height: 1920, fps: 25 });
@@ -310,10 +322,11 @@ describe("auto rough cut workflow", () => {
       },
     );
 
-    expect(fixture.analyzeVideo).toHaveBeenCalledTimes(1);
-    expect(fixture.analyzeVideo).toHaveBeenCalledWith({
+    expect(fixture.ensureVideoUnderstanding).toHaveBeenCalledTimes(1);
+    expect(fixture.ensureVideoUnderstanding).toHaveBeenCalledWith({
       videoId: "new-video",
-      pipelineId: "builtin-pipeline",
+      level: "editing",
+      forceCapabilities: undefined,
     });
     expect(result.videos.find((video) => video.id === "new-video")?.title)
       .toBe("山间溪流与人物漫步");
@@ -340,7 +353,7 @@ describe("auto rough cut workflow", () => {
       current: 2,
       total: 2,
       itemProgress: 61,
-      message: expect.stringContaining("预筛选 · 正在打标"),
+      message: expect.stringContaining("shots · 正在打标"),
     }));
   });
 
@@ -412,20 +425,21 @@ describe("auto rough cut workflow", () => {
       hasAudio: true,
     });
     fixture.api.listShots = async () => [];
-    fixture.api.analyzeVideo = async ({ videoId }) => {
+    fixture.api.getVideoUnderstanding = async () => null;
+    fixture.api.ensureVideoUnderstanding = async ({ videoId }) => {
       inFlight += 1;
       maximumInFlight = Math.max(maximumInFlight, inFlight);
       await new Promise((resolve) => setTimeout(resolve, 20));
       completedIds.add(videoId);
       inFlight -= 1;
       return {
-        id: `analysis-${videoId}`,
-        videoId,
-        pipelineId: "builtin-pipeline",
+        id: `understanding-${videoId}`, videoId, schemaVersion: 1,
+        pipelineVersion: "video-understanding-v1", sourceFingerprint: { size: 1, mtimeMs: 1 },
         status: "completed",
-        startedAt: "2026-01-01T00:00:00.000Z",
-        completedAt: "2026-01-01T00:00:01.000Z",
-        createdAt: "2026-01-01T00:00:00.000Z",
+        requestedLevel: "editing",
+        completedCapabilities: ["media", "shots", "transcript", "shot_descriptions", "persons", "events", "speakers"],
+        durationSec: 10, shots: [], persons: [], limitations: [],
+        generatedAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:01.000Z",
       };
     };
 

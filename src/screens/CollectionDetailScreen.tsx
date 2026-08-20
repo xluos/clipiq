@@ -1,6 +1,6 @@
 // 收藏夹二级页(module account / screen collection)。
 // 看收藏夹内视频、关联已有视频(可选账号下的)、新增视频(可选发起分析)、移出、改名、删除。
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useApp } from "../AppContext";
 import {
@@ -16,12 +16,21 @@ import { MethodologyPanel } from "../components/MethodologyPanel";
 import { ExportButton } from "../components/ExportButton";
 import { useTaskQueueStore, selectTaskByRef } from "../stores/tasks";
 import { useConfirm } from "../components/ConfirmDialog";
-import { activeCollectionId } from "./ContentLibraryScreen";
+import { activeCollectionId } from "../product/active-collection";
 import type { Collection, Video } from "../types";
 import { ArrowLeft, Plus, Link2, Trash2, X, Search, Check, FolderOpen, Loader2, Pencil } from "lucide-react";
+import { useDialogReturnFocus } from "../hooks/useDialogReturnFocus";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { openAppTarget } from "../navigation/open-app-target";
 
 export function CollectionDetailScreen() {
-  const { goBack, accounts, analysesByVideo, setActiveVideoId, setLocation } = useApp();
+  const { goBack, accounts, analysesByVideo } = useApp();
   const confirm = useConfirm();
   const qc = useQueryClient();
 
@@ -65,7 +74,7 @@ export function CollectionDetailScreen() {
   if (!id || !collection) {
     return (
       <div className="flex-1 flex items-center justify-center text-slate-500">
-        <button onClick={() => goBack()} className="underline">返回内容库</button>
+        <button onClick={() => goBack()} className="underline">返回研究库</button>
       </div>
     );
   }
@@ -90,8 +99,7 @@ export function CollectionDetailScreen() {
   };
 
   const open = (videoId: string) => {
-    setActiveVideoId(videoId);
-    setLocation({ module: "video", screen: "detail" });
+    openAppTarget({ location: { module: "video", screen: "detail" }, videoId });
   };
 
   return (
@@ -99,7 +107,7 @@ export function CollectionDetailScreen() {
       <header className="border-b border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-900/40 px-8 py-5 shrink-0">
         <div className="max-w-6xl mx-auto">
           <button onClick={() => goBack()} className="inline-flex items-center gap-1.5 text-[12.5px] text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 mb-3">
-            <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.5} />返回内容库
+            <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.5} />返回研究库
           </button>
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0">
@@ -216,6 +224,8 @@ function AssociateDialog({ collection, existingIds, onClose }: { collection: Col
   const [query, setQuery] = useState("");
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [saving, setSaving] = useState(false);
+  const queryInputRef = useRef<HTMLInputElement>(null);
+  const returnFocusRef = useDialogReturnFocus(true);
 
   const candidates = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -243,19 +253,22 @@ function AssociateDialog({ collection, existingIds, onClose }: { collection: Col
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 dark:bg-black/50" onClick={onClose}>
-      <div className="w-[560px] max-w-[92vw] max-h-[80vh] flex flex-col rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#14151a] shadow-xl" onClick={(e) => e.stopPropagation()}>
+    <Dialog open onOpenChange={(nextOpen) => { if (!nextOpen) onClose(); }}>
+      <DialogContent
+        initialFocus={() => queryInputRef.current}
+        finalFocus={() => returnFocusRef.current}
+        overlayClassName="bg-black/30 dark:bg-black/50 backdrop-blur-none"
+        className="w-[560px] max-w-[92vw] max-h-[80vh] gap-0 overflow-hidden flex flex-col border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#14151a] shadow-xl p-0 sm:max-w-[560px]"
+      >
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
-          <h2 className="text-[15px] font-semibold text-slate-900 dark:text-slate-100">关联已有视频</h2>
-          <button onClick={onClose} className="w-7 h-7 rounded-md flex items-center justify-center text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
-            <X className="w-4 h-4" strokeWidth={1.5} />
-          </button>
+          <DialogTitle className="text-[15px] font-semibold text-slate-900 dark:text-slate-100">关联已有视频</DialogTitle>
+          <DialogDescription className="sr-only">选择要加入当前收藏夹的视频。</DialogDescription>
         </div>
         <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800">
           <div className="relative">
             <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" strokeWidth={1.5} />
             <input
-              autoFocus
+              ref={queryInputRef}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="搜索视频(含账号下的视频)"
@@ -287,15 +300,15 @@ function AssociateDialog({ collection, existingIds, onClose }: { collection: Col
         <div className="flex items-center justify-between px-5 py-3 border-t border-slate-200 dark:border-slate-800">
           <span className="text-[12px] font-mono text-slate-500">{picked.size} 选中</span>
           <div className="flex gap-2">
-            <button onClick={onClose} className="h-9 px-3 rounded-md text-[13px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">取消</button>
+            <DialogClose className="h-9 px-3 rounded-md text-[13px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">取消</DialogClose>
             <button onClick={submit} disabled={picked.size === 0 || saving} className="h-9 px-4 rounded-md text-[13px] bg-indigo-600 hover:bg-indigo-700 text-white font-medium disabled:opacity-50 inline-flex items-center gap-1.5">
               {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={2} />}
               关联
             </button>
           </div>
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -309,6 +322,8 @@ function AddVideoDialog({ collectionId, onClose }: { collectionId: string; onClo
   const [analyze, setAnalyze] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const sourceInputRef = useRef<HTMLInputElement>(null);
+  const returnFocusRef = useDialogReturnFocus(true);
 
   const pickFile = async () => {
     setError("");
@@ -377,18 +392,19 @@ function AddVideoDialog({ collectionId, onClose }: { collectionId: string; onClo
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 dark:bg-black/50" onClick={onClose}>
-      <div className="w-[460px] max-w-[92vw] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#14151a] shadow-xl p-5" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between mb-4">
-          <h2 className="text-[15px] font-semibold text-slate-900 dark:text-slate-100">新增视频</h2>
-          <button onClick={onClose} className="w-7 h-7 rounded-md flex items-center justify-center text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
-            <X className="w-4 h-4" strokeWidth={1.5} />
-          </button>
-        </div>
+    <Dialog open onOpenChange={(nextOpen) => { if (!nextOpen) onClose(); }}>
+      <DialogContent
+        initialFocus={() => sourceInputRef.current}
+        finalFocus={() => returnFocusRef.current}
+        overlayClassName="bg-black/30 dark:bg-black/50 backdrop-blur-none"
+        className="w-[460px] max-w-[92vw] gap-0 border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#14151a] shadow-xl p-5 sm:max-w-[460px]"
+      >
+        <DialogTitle className="text-[15px] font-semibold text-slate-900 dark:text-slate-100 mb-4">新增视频</DialogTitle>
+        <DialogDescription className="sr-only">通过链接或本地路径向收藏夹添加视频。</DialogDescription>
         <label className="block text-[12px] text-slate-500 dark:text-slate-400 mb-1">链接或本地路径</label>
         <div className="flex gap-2 mb-3">
           <input
-            autoFocus
+            ref={sourceInputRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter") submit(); }}
@@ -403,13 +419,13 @@ function AddVideoDialog({ collectionId, onClose }: { collectionId: string; onClo
         </label>
         {error && <div className="text-[12px] text-rose-500 mt-3">{error}</div>}
         <div className="flex justify-end gap-2 mt-5">
-          <button onClick={onClose} className="h-9 px-3 rounded-md text-[13px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">取消</button>
+          <DialogClose className="h-9 px-3 rounded-md text-[13px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">取消</DialogClose>
           <button onClick={submit} disabled={!input.trim() || busy} className="h-9 px-4 rounded-md text-[13px] bg-indigo-600 hover:bg-indigo-700 text-white font-medium disabled:opacity-50 inline-flex items-center gap-1.5">
             {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={2} />}
             添加
           </button>
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }

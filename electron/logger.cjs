@@ -1,9 +1,30 @@
 const fs = require("fs");
 const path = require("path");
+const { redactSensitiveText } = require("./redaction.cjs");
 
 let logDir = null;
 let logStream = null;
+let stdoutAvailable = true;
+let stderrAvailable = true;
 const MAX_LOG_BYTES = 10 * 1024 * 1024; // 10 MB → rotate
+
+// Packaged Electron can outlive the terminal or installer process that launched
+// it. Windows then reports EPIPE asynchronously on stdout/stderr; without an
+// error listener Node treats it as an uncaught main-process exception. File
+// logging remains authoritative, so a detached console must never crash ClipIQ.
+function guardConsoleStream(stream, markUnavailable) {
+  if (!stream || typeof stream.on !== "function") return;
+  stream.on("error", (error) => {
+    if (error?.code === "EPIPE" || error?.code === "ERR_STREAM_DESTROYED") {
+      markUnavailable();
+      return;
+    }
+    markUnavailable();
+  });
+}
+
+guardConsoleStream(process.stdout, () => { stdoutAvailable = false; });
+guardConsoleStream(process.stderr, () => { stderrAvailable = false; });
 
 function init(dir) {
   logDir = dir;
@@ -36,7 +57,7 @@ function fmt(...args) {
 
 function write(level, tag, args) {
   const ts = new Date().toISOString();
-  const body = fmt(...args);
+  const body = redactSensitiveText(fmt(...args));
   const line = `[${ts}] [${level}]${tag ? ` [${tag}]` : ""} ${body}\n`;
   const consoleFn =
     level === "ERROR"
@@ -44,7 +65,8 @@ function write(level, tag, args) {
       : level === "WARN"
         ? console.warn
         : console.log;
-  consoleFn(line.trimEnd());
+  const consoleAvailable = level === "INFO" ? stdoutAvailable : stderrAvailable;
+  if (consoleAvailable) consoleFn(line.trimEnd());
   const s = ensureStream();
   if (s) s.write(line);
 }

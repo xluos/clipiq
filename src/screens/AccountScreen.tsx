@@ -9,10 +9,18 @@
 // - 详情页 hero 加 fetchRange dropdown, 切换后自动重拉
 // - 视频列表行: 已分析 → 跳 workspace; 未分析 → 行内"开始分析"按钮 (先下载再 analyzeProject)
 
-import { type FunctionComponent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type FunctionComponent, type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { useApp } from "../AppContext";
 import { useTaskQueueStore, selectTaskByRef } from "../stores/tasks";
+import { useAccountSelectionStore } from "../stores/account-selection";
 import { useRefreshAccountProfile } from "../queries/accounts";
 import { MethodologyPanel } from "../components/MethodologyPanel";
 import { ExportButton } from "../components/ExportButton";
@@ -45,6 +53,7 @@ import {
   Trash2,
   BarChart3,
 } from "lucide-react";
+import { openAppTarget } from "../navigation/open-app-target";
 
 // 账号视图现在是「内容库」的一个 Tab(见 ContentLibraryScreen),不再是独立模块入口。
 // 这里只导出可内嵌的 AccountGrid(账号网格)和 AccountDetailScreen(账号详情)。
@@ -113,9 +122,15 @@ const AccountAvatar: FunctionComponent<{
 
 export function AccountGrid() {
   const ctx = useApp();
-  const { accounts, accountFetchUi, setLocation, setActiveAccountId } = useAccountNav();
+  const { accounts, accountFetchUi } = ctx;
   const { videos, analysesByVideo } = useApp();
   const [addOpen, setAddOpen] = useState(false);
+  const addReturnFocusRef = useRef<HTMLButtonElement>(null);
+
+  const openAddDialog = (trigger: HTMLButtonElement) => {
+    addReturnFocusRef.current = trigger;
+    setAddOpen(true);
+  };
 
   // 每个视频是否做过分析(任意管线 completed,结构拆解或内容分析都算)→ 账号卡片"已分析 / 总数"分数。
   const analyzedByAccount = useMemo(() => {
@@ -142,7 +157,7 @@ export function AccountGrid() {
         </span>
         <div className="flex-1" />
         <button
-          onClick={() => setAddOpen(true)}
+          onClick={(event) => openAddDialog(event.currentTarget)}
           className="inline-flex items-center gap-1.5 h-9 px-3 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-medium"
         >
           <Plus className="w-3.5 h-3.5" strokeWidth={2} />
@@ -151,7 +166,7 @@ export function AccountGrid() {
       </div>
 
       {accounts.length === 0 ? (
-        <EmptyAccounts onAdd={() => setAddOpen(true)} />
+        <EmptyAccounts onAdd={openAddDialog} />
       ) : (
         <div className="grid gap-4 grid-cols-1 md:grid-cols-2 lg:grid-cols-3">
           {accounts.map((a) => (
@@ -161,35 +176,26 @@ export function AccountGrid() {
               videos={videos.filter((v) => v.accountId === a.id)}
               analyzed={analyzedByAccount[a.id] || 0}
               fetchUi={accountFetchUi[a.id]}
-              onClick={() => {
-                setActiveAccountId(a.id);
-                setLocation(detailLoc);
-              }}
+              onClick={() => openAppTarget({ location: detailLoc, accountId: a.id })}
               onDelete={() => ctx.removeAccount(a.id)}
             />
           ))}
         </div>
       )}
 
-      {addOpen && <AddAccountDialog onClose={() => setAddOpen(false)} ctx={ctx} />}
+      {addOpen && (
+        <AddAccountDialog
+          open={addOpen}
+          onOpenChange={setAddOpen}
+          returnFocusRef={addReturnFocusRef}
+          ctx={ctx}
+        />
+      )}
     </div>
   );
 }
 
-function useAccountNav() {
-  const ctx = useApp();
-  const setActiveAccountId = (id: string | null) => {
-    if (id) window.sessionStorage.setItem("clipiq-active-account-id", id);
-    else window.sessionStorage.removeItem("clipiq-active-account-id");
-  };
-  return { ...ctx, setActiveAccountId };
-}
-
-function activeAccountId(): string | null {
-  try { return window.sessionStorage.getItem("clipiq-active-account-id"); } catch { return null; }
-}
-
-function EmptyAccounts({ onAdd }: { onAdd: () => void }) {
+function EmptyAccounts({ onAdd }: { onAdd: (trigger: HTMLButtonElement) => void }) {
   return (
     <div className="border border-dashed border-slate-300 dark:border-slate-700 rounded-xl bg-white/50 dark:bg-slate-900/30 px-8 py-16 text-center">
       <div className="w-12 h-12 mx-auto rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center mb-4">
@@ -200,7 +206,7 @@ function EmptyAccounts({ onAdd }: { onAdd: () => void }) {
         添加 UP 主账号,批量分析热门视频,自动汇总他们的视频方法论。
       </p>
       <button
-        onClick={onAdd}
+        onClick={(event) => onAdd(event.currentTarget)}
         className="mt-6 inline-flex items-center gap-1.5 h-9 px-4 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-medium"
       >
         <Plus className="w-3.5 h-3.5" strokeWidth={2} />
@@ -338,7 +344,17 @@ function detectPlatform(url: string): AccountPlatform {
   return "unknown";
 }
 
-function AddAccountDialog({ onClose, ctx }: { onClose: () => void; ctx: ReturnType<typeof useApp> }) {
+function AddAccountDialog({
+  open,
+  onOpenChange,
+  returnFocusRef,
+  ctx,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  returnFocusRef: RefObject<HTMLButtonElement | null>;
+  ctx: ReturnType<typeof useApp>;
+}) {
   const { upsertAccount, setLocation } = ctx;
   const [url, setUrl] = useState("");
   const [name, setName] = useState("");
@@ -409,17 +425,35 @@ function AddAccountDialog({ onClose, ctx }: { onClose: () => void; ctx: ReturnTy
     }
 
     setSubmitting(false);
-    onClose();
+    onOpenChange(false);
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/50 dark:bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
-      <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xl">
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        showCloseButton={false}
+        finalFocus={returnFocusRef}
+        className="w-full gap-0 overflow-hidden border border-slate-200 bg-white p-0 text-slate-900 shadow-[0_1px_2px_rgba(15,16,20,.04),0_8px_24px_rgba(15,16,20,.08)] sm:max-w-md dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
+      >
+        <DialogDescription className="sr-only">
+          添加内容账号并选择首次拉取范围。
+        </DialogDescription>
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-slate-800">
-          <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500">添加账号</div>
-          <button onClick={onClose} className="text-slate-500 hover:text-slate-900 dark:hover:text-slate-100">
+          <DialogTitle className="text-[10.5px] font-mono font-normal tracking-[0.14em] uppercase text-slate-500">
+            添加账号
+          </DialogTitle>
+          <DialogClose
+            render={
+              <button
+                type="button"
+                disabled={submitting}
+                className="rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+              />
+            }
+          >
             <X className="w-4 h-4" strokeWidth={1.5} />
-          </button>
+            <span className="sr-only">关闭</span>
+          </DialogClose>
         </div>
         <div className="p-5 space-y-3.5">
           <Field label="账号主页链接">
@@ -471,7 +505,7 @@ function AddAccountDialog({ onClose, ctx }: { onClose: () => void; ctx: ReturnTy
             </span>
             <button
               type="button"
-              onClick={() => { setLocation({ module: "settings" }); onClose(); }}
+              onClick={() => { setLocation({ module: "settings" }); onOpenChange(false); }}
               className="shrink-0 text-[11.5px] underline underline-offset-2 hover:text-amber-900 dark:hover:text-amber-100"
             >
               去设置
@@ -484,10 +518,8 @@ function AddAccountDialog({ onClose, ctx }: { onClose: () => void; ctx: ReturnTy
           </div>
         )}
         <div className="flex items-center gap-2 px-5 py-3 border-t border-slate-200 dark:border-slate-800">
-          <span className="text-[11px] font-mono uppercase tracking-wider text-slate-500 flex-1">
-            点击后立即关闭, 后台拉取
-          </span>
-          <button onClick={onClose} disabled={submitting} className="h-8 px-3 rounded-md text-[12.5px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50">
+          <span className="flex-1" />
+          <button onClick={() => onOpenChange(false)} disabled={submitting} className="h-8 px-3 rounded-md text-[12.5px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50">
             取消
           </button>
           <button
@@ -498,8 +530,8 @@ function AddAccountDialog({ onClose, ctx }: { onClose: () => void; ctx: ReturnTy
             添加
           </button>
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -521,7 +553,7 @@ export function AccountDetailScreen({ tab: initialTab = "methodology" }: { tab?:
     setActiveProjectId,
   } = ctx;
   const qc = useQueryClient();
-  const id = activeAccountId();
+  const id = useAccountSelectionStore((state) => state.activeAccountId);
   const account = accounts.find((a) => a.id === id);
   const [tab, setTab] = useState<"methodology" | "videos" | "hooks">(initialTab);
   const [generating, setGenerating] = useState(false);
@@ -756,7 +788,9 @@ export function AccountDetailScreen({ tab: initialTab = "methodology" }: { tab?:
               videos={accountVideos}
               onClickSample={(vid) => {
                 const v = accountVideos.find((x) => x.id === vid);
-                if (v?.analysisProjectId) { setActiveProjectId(v.id); setLocation({ module: "analysis", screen: "workspace" }); }
+                if (v?.analysisProjectId) {
+                  openAppTarget({ location: { module: "analysis", screen: "workspace" }, videoId: v.id });
+                }
               }}
               noun="方法论"
             />
@@ -921,8 +955,7 @@ function VideosTab({
       const alreadyActive = await window.videoAnalyzer.isAnalysisActive(av.id);
       if (alreadyActive) {
         // 已有分析在跑，直接跳转到进度页
-        ctx.setActiveVideoId(av.id);
-        ctx.setLocation({ module: "analysis", screen: "progress" });
+        openAppTarget({ location: { module: "analysis", screen: "progress" }, videoId: av.id });
         return;
       }
       // 如果视频还没本地文件，先下载并更新 video 记录
@@ -991,9 +1024,10 @@ function VideosTab({
     if (!av.analysisProjectId) return;
     const proj = projects.find((p) => p.id === av.analysisProjectId);
     if (!proj) return;
-    setActiveProjectId(proj.id);
-    if (proj.status === "completed") setLocation({ module: "analysis", screen: "workspace" });
-    else setLocation({ module: "analysis", screen: "progress" });
+    openAppTarget({
+      location: { module: "analysis", screen: proj.status === "completed" ? "workspace" : "progress" },
+      videoId: proj.id,
+    });
   };
 
   if (videos.length === 0) {

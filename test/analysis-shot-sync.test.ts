@@ -304,13 +304,34 @@ describe("Shot repository", () => {
       },
     });
 
-    repository.replaceForVideo("video-1", synced, { preserveFavorites: true });
-    repository.replaceForVideo("video-1", synced, { preserveFavorites: true });
+    const canonicalShots = synced.map((shot) => ({
+      ...shot,
+      understandingId: "understanding-1",
+      boundarySource: "fallback_partition" as const,
+      descriptionConfidence: 0.91,
+      evidence: [{
+        id: "evidence-1",
+        source: "legacy_analysis" as const,
+        startSec: shot.startSec,
+        endSec: shot.endSec,
+      }],
+    }));
+    repository.replaceForVideo("video-1", canonicalShots, { preserveFavorites: true });
+    repository.replaceForVideo("video-1", canonicalShots, { preserveFavorites: true });
 
     expect(repository.list("video-1")).toEqual([
       expect.objectContaining({
         id: "video-1-shot-1",
         description: "新描述",
+        understandingId: "understanding-1",
+        boundarySource: "fallback_partition",
+        descriptionConfidence: 0.91,
+        evidence: [{
+          id: "evidence-1",
+          source: "legacy_analysis",
+          startSec: 0,
+          endSec: 3,
+        }],
         usageTags: ["action"],
         isFavorite: true,
         eventSegments: [{

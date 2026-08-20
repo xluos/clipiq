@@ -28,6 +28,8 @@ export type VlogCandidate = {
   endUs: number;
   durationUs: number;
   description: string;
+  understandingId?: string;
+  evidenceIds?: string[];
   eventSegments: VideoClipEventEvidence[];
   subtitleSegments: VideoClipSubtitleEvidence[];
   transcriptGranularity?: "segment" | "word";
@@ -299,7 +301,7 @@ function scoreShot(
 ): { score: number; signals: string[] } {
   let score = 0.25;
   const signals: string[] = ["valid_time"];
-  const description = String(shot.description || "").trim();
+  const description = String(shot.fusedText?.caption || shot.description || "").trim();
   if (description && !/^镜头\s*\d+$/.test(description)) {
     score += 0.2;
     signals.push("semantic_description");
@@ -451,7 +453,7 @@ export function buildVlogCandidates(
     const alignedSegments = buildAlignedEvidenceSegments({
       startUs,
       endUs,
-      eventSummary: String(shot.description || "").trim(),
+      eventSummary: String(shot.fusedText?.caption || shot.description || "").trim(),
       eventSegments: events,
       transcriptGranularity,
       subtitleSegments: subtitles,
@@ -459,7 +461,9 @@ export function buildVlogCandidates(
       speakerTracks: timedSpeakerTracks,
     });
     const baseEvidence: VideoClipEvidence = {
-      ...(shot.description ? { eventSummary: shot.description } : {}),
+      ...((shot.fusedText?.caption || shot.description)
+        ? { eventSummary: shot.fusedText?.caption || shot.description }
+        : {}),
       ...(events.length ? { eventSegments: events } : {}),
       ...(transcriptGranularity ? { transcriptGranularity } : {}),
       ...(subtitles.length ? { subtitleSegments: subtitles } : {}),
@@ -505,7 +509,14 @@ export function buildVlogCandidates(
         startUs: window.startUs,
         endUs: window.endUs,
         durationUs: windowDurationUs,
-        description: String(windowEvidence.eventSummary || shot.description || "").trim(),
+        description: String(
+          windowEvidence.eventSummary || shot.fusedText?.caption || shot.description || "",
+        ).trim(),
+        ...(shot.understandingId ? { understandingId: shot.understandingId } : {}),
+        evidenceIds: [...new Set([
+          ...(shot.fusedText?.evidenceIds || []),
+          ...(shot.evidence || []).map((evidence) => evidence.id),
+        ])],
         eventSegments: windowEvents,
         subtitleSegments: windowSubtitles,
         ...(windowEvidence.transcriptGranularity

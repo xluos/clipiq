@@ -4,11 +4,14 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Textarea } from "@/components/ui/textarea";
-import { FileText, ArrowLeft, Folder, Search, Star, ExternalLink, Copy, Check, RefreshCw } from "lucide-react";
+import { FileText, ArrowLeft, Folder, Search, Star, ExternalLink, Copy, Check, RefreshCw, X, ChevronRight } from "lucide-react";
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { AnalysisNode, AnalysisNodeType, DanmakuEmotionAxis, Video } from "../types";
 import { formatTime } from "@/lib/utils";
 import { PlayableVideoPlayer } from "../components/PlayableVideoPlayer";
+import { trackFirstUseEvent } from "../product/first-use-funnel";
+
+const WORKSPACE_GUIDE_KEY = "clipiq-workspace-guide-seen-v1";
 
 // 弹幕情绪 → 颜色 / 中文标签 (用于时间轴情绪带 + 节点卡片小标签)
 const EMOTION_COLORS: Record<DanmakuEmotionAxis | "neutral", string> = {
@@ -40,6 +43,10 @@ export function WorkspaceScreen() {
   const report = currentAnalysisId ? reportByAnalysis[currentAnalysisId] : undefined;
   const shotContexts = report?.shotContexts || [];
 
+  useEffect(() => {
+    trackFirstUseEvent("first_review", { screen: "workspace" });
+  }, []);
+
   // 冷加载:nodes/report 不再在启动预热,缓存里没有就按需从 DB 取(switchAnalysis → getAnalysis)。
   useEffect(() => {
     if (currentAnalysisId && activeProjectId && !nodesByAnalysis[currentAnalysisId]) {
@@ -61,7 +68,15 @@ export function WorkspaceScreen() {
   const [isDraggingProgress, setIsDraggingProgress] = useState(false);
   const [hoverProgress, setHoverProgress] = useState<{ x: number; time: number } | null>(null);
   const [expandedSubtitleShots, setExpandedSubtitleShots] = useState<Set<number>>(new Set());
+  const [guideVisible, setGuideVisible] = useState(() => {
+    try { return window.localStorage.getItem(WORKSPACE_GUIDE_KEY) !== "1"; } catch { return true; }
+  });
   const progressTrackRef = useRef<HTMLDivElement>(null);
+
+  const dismissGuide = () => {
+    try { window.localStorage.setItem(WORKSPACE_GUIDE_KEY, "1"); } catch { /* noop */ }
+    setGuideVisible(false);
+  };
 
   useEffect(() => {
     const video = videoRef.current;
@@ -299,6 +314,20 @@ export function WorkspaceScreen() {
           </Button>
         </div>
       </header>
+
+      {guideVisible && (
+        <div className="flex h-11 shrink-0 items-center gap-2 border-b border-slate-200 bg-slate-100/80 px-4 text-[12px] dark:border-slate-800 dark:bg-slate-900/60">
+          <span className="font-medium text-slate-700 dark:text-slate-300">查看分析结果</span>
+          <button type="button" onClick={() => setTab("insights")} className="rounded-md px-2 py-1 text-slate-600 hover:bg-white dark:text-slate-400 dark:hover:bg-slate-800">1 概览</button>
+          <ChevronRight className="h-3 w-3 text-slate-400" />
+          <button type="button" onClick={() => setTab("timeline")} className="rounded-md px-2 py-1 text-slate-600 hover:bg-white dark:text-slate-400 dark:hover:bg-slate-800">2 证据复核</button>
+          <ChevronRight className="h-3 w-3 text-slate-400" />
+          <button type="button" onClick={() => setCurrentScreen("report")} className="rounded-md px-2 py-1 text-slate-600 hover:bg-white dark:text-slate-400 dark:hover:bg-slate-800">3 结论</button>
+          <button type="button" onClick={dismissGuide} className="ml-auto grid h-7 w-7 place-items-center rounded-md text-slate-400 hover:bg-white hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200" aria-label="关闭引导">
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Main Workspace */}
       <div className={`flex-1 flex overflow-hidden ${isPortrait ? 'flex-row' : 'flex-col md:flex-row'}`}>

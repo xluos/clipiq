@@ -153,6 +153,7 @@ async function processQueue() {
       log.info("llama-manager",
         `切换 ${currentModel || "(空)"} → ${targetModel} (queue=${state.queue.length})`,
       );
+      await ensureRuntimeAssets(targetModel, head.onProgress);
       const result = await daemonClient.startLLM(targetModel);
       _cachedRtStatus = null;
       await fetchRuntimeStatus();
@@ -171,6 +172,38 @@ async function processQueue() {
     } finally {
       state.switchingTo = null;
     }
+  }
+}
+
+async function ensureRuntimeAssets(modelKey, onProgress = () => {}, client = daemonClient) {
+  const binaries = await client.getBinariesStatus();
+  if (!binaries?.llamaServer?.available) {
+    onProgress({ scope: "binary", stage: "start", message: "首次使用,正在准备本地推理引擎" });
+    await client.downloadBinary("llama-server", (progress) => {
+      onProgress({ scope: "binary", stage: "progress", ...progress });
+    });
+    onProgress({ scope: "binary", stage: "done", message: "本地推理引擎已就绪" });
+  }
+
+  const model = await client.getModelStatus(modelKey);
+  if (!model) throw new Error(`未知本地模型: ${modelKey}`);
+  if (!model.ready) {
+    onProgress({
+      scope: "model",
+      stage: "start",
+      modelKey,
+      message: `${model.name || modelKey} 首次使用,正在下载模型`,
+    });
+    const result = await client.downloadModel(modelKey, (progress) => {
+      onProgress({ scope: "model", stage: "progress", modelKey, ...progress });
+    });
+    if (result?.cancelled) throw new Error(`${model.name || modelKey} 下载已取消`);
+    onProgress({
+      scope: "model",
+      stage: "done",
+      modelKey,
+      message: `${model.name || modelKey} 已就绪`,
+    });
   }
 }
 
@@ -193,7 +226,7 @@ function detachAbort(task) {
  * @returns {Promise<{ modelKey, model, baseUrl, apiKey, contextSize, release }>}
  */
 function acquire(modelKey, opts = {}) {
-  const { signal } = opts;
+  const { signal, onProgress } = opts;
   if (!modelKey || typeof modelKey !== "string") {
     return Promise.reject(new Error("acquire 需要 modelKey 字符串"));
   }
@@ -203,7 +236,7 @@ function acquire(modelKey, opts = {}) {
       reject(new Error("acquire 被取消"));
       return;
     }
-    const task = { modelKey, resolve, reject, signal, queuedAt: Date.now(), onAbort: null };
+    const task = { modelKey, resolve, reject, signal, onProgress, queuedAt: Date.now(), onAbort: null };
     if (signal) {
       task.onAbort = () => {
         const idx = state.queue.indexOf(task);
@@ -251,6 +284,7 @@ async function shutdown() {
 module.exports = {
   acquire,
   withModel,
+  ensureRuntimeAssets,
   getActiveModel,
   getQueueDepth,
   getInflight,

@@ -7,6 +7,7 @@ import { useApp } from "../AppContext";
 import { BrandLogo } from "./BrandLogo";
 import { TaskQueueButton } from "./TaskQueuePanel";
 import { useYtDlpUpdateStatus } from "../hooks/useYtDlpUpdateStatus";
+import { BetaFeedbackButton } from "./BetaFeedbackDialog";
 import type { AppModule } from "../types";
 import {
   BarChart3,
@@ -37,10 +38,10 @@ export function Sidebar() {
   const settingsBadge = ytDlpInfo && (!ytDlpInfo.installed || ytDlpInfo.updateAvailable);
 
   const items: Item[] = [
-    { id: "analysis", label: "分析",     icon: <BarChart3 className="w-4 h-4 shrink-0" strokeWidth={1.5} /> },
-    { id: "account",  label: "内容库",    icon: <SquarePlay className="w-4 h-4 shrink-0" strokeWidth={1.5} /> },
+    { id: "analysis", label: "工作台",   icon: <BarChart3 className="w-4 h-4 shrink-0" strokeWidth={1.5} /> },
+    { id: "account",  label: "研究库",   icon: <SquarePlay className="w-4 h-4 shrink-0" strokeWidth={1.5} /> },
     { id: "library",  label: "素材库",    icon: <Folder className="w-4 h-4 shrink-0" strokeWidth={1.5} /> },
-    { id: "studio",   label: "剪辑助手",  icon: <Wand2 className="w-4 h-4 shrink-0" strokeWidth={1.5} /> },
+    { id: "studio",   label: "剪辑",     icon: <Wand2 className="w-4 h-4 shrink-0" strokeWidth={1.5} /> },
   ];
 
   const width = collapsed ? 56 : 220;
@@ -67,7 +68,7 @@ export function Sidebar() {
         {!collapsed && (
           <>
             <span className="text-[15px] font-semibold tracking-tight text-slate-900 dark:text-slate-100 leading-none">ClipIQ</span>
-            <span className="ml-auto text-[10.5px] font-mono tracking-wider text-slate-400 dark:text-slate-500 uppercase">v0.4</span>
+            <span className="ml-auto text-[10.5px] font-mono tracking-wider text-slate-400 dark:text-slate-500 uppercase">v{__CLIPIQ_VERSION__}</span>
           </>
         )}
       </div>
@@ -102,6 +103,8 @@ export function Sidebar() {
 
       {/* Task queue — 全局任务面板 (sidebar 徽章 + 浮层) */}
       <TaskQueueButton collapsed={collapsed} />
+
+      <BetaFeedbackButton collapsed={collapsed} />
 
       {/* Diagnostics + Settings */}
       <button

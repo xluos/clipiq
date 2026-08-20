@@ -2,6 +2,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { useProgressStore } from "./progress";
 import type { ModelDownloadProgress } from "./progress";
 import { useTaskQueueStore } from "./tasks";
+import { trackFirstUseEvent } from "../product/first-use-funnel";
 
 type Unsub = (() => void) | undefined;
 
@@ -39,6 +40,7 @@ export function initIpcSubscriptions(queryClient: QueryClient): () => void {
       if (!evt.analysisId) return;
       const isComplete = evt.progress >= 100 || evt.stage === "完成";
       const isFailed = evt.stage === "失败";
+      if (isComplete) trackFirstUseEvent("first_task_completed");
       if (isComplete || isFailed) {
         useProgressStore.getState().clearProgress(evt.analysisId);
         invalidateAnalyses();
@@ -58,6 +60,7 @@ export function initIpcSubscriptions(queryClient: QueryClient): () => void {
       setProgress(evt.analysisId, evt);
       setActiveAnalysisForProject(evt.projectId, evt.analysisId);
       const stage = (evt as { stage?: string }).stage;
+      if (stage === "完成") trackFirstUseEvent("first_task_completed");
       if (stage === "完成" || stage === "失败" || stage === "已结束") {
         // 终态:刷新 analyses + videos,让列表/任务队列从"进行中"挪走。
         invalidateAnalyses();

@@ -89,7 +89,18 @@ type IdentityEvaluationReport = {
   unmatchedLabelIds: string[];
 };
 
-type EmbeddingProviderKey = "sface" | "auraface";
+type EmbeddingProviderKey = "sface" | "auraface" | "arcface-r100";
+
+const ARCFACE_R100_DESCRIPTOR = {
+  id: "onnx-model-zoo-arcface-r100-opset8",
+  role: "embedding" as const,
+  version: "8",
+  sourceUrl: "https://github.com/onnx/models/tree/main/validated/vision/body_analysis/arcface",
+  licenseName: "Apache-2.0",
+  productionUse: "allowed" as const,
+};
+const ARCFACE_R100_SHA256 = "f3a6bc281e72f88862f5748b53be3d76b3b48f8f1ab1f4a537941bdc4e1b01da";
+const ARCFACE_R100_BYTES = 261_036_388;
 
 class MeasuredEmbeddingProvider implements FaceEmbeddingProvider {
   readonly descriptor;
@@ -129,7 +140,7 @@ function usage(): string {
     "",
     "选项：",
     "  --yunet-model <path>  YuNet ONNX 路径",
-    "  --provider <name>      sface（默认）或 auraface",
+    "  --provider <name>      sface（默认）、auraface 或 arcface-r100",
     "  --embedding-model <path>  当前 provider 的 ONNX 路径",
     "  --sface-model <path>   兼容旧命令，等价于 --provider sface --embedding-model",
     "  --threshold <number>  临时覆盖自动复用阈值",
@@ -158,7 +169,9 @@ function defaultModelPath(model: "yunet" | EmbeddingProviderKey): string {
     ? "face_detection_yunet_2023mar.onnx"
     : model === "sface"
       ? "face_recognition_sface_2021dec.onnx"
-      : "glintr100.onnx";
+      : model === "auraface"
+        ? "glintr100.onnx"
+        : "arcfaceresnet100-8.onnx";
   const modelRoot = process.platform === "win32"
     ? path.join(process.env.LOCALAPPDATA || homedir(), "AIModels")
     : process.platform === "darwin"
@@ -171,9 +184,14 @@ function embeddingProvider(
   key: EmbeddingProviderKey,
   modelPath: string,
 ): FaceEmbeddingProvider {
-  return key === "auraface"
-    ? new AuraFaceEmbedder(modelPath)
-    : new SFaceEmbedder(modelPath);
+  if (key === "sface") return new SFaceEmbedder(modelPath);
+  if (key === "auraface") return new AuraFaceEmbedder(modelPath);
+  return new AuraFaceEmbedder(modelPath, {
+    descriptor: ARCFACE_R100_DESCRIPTOR,
+    expectedSha256: ARCFACE_R100_SHA256,
+    expectedBytes: ARCFACE_R100_BYTES,
+    inputNormalization: "raw_rgb",
+  });
 }
 
 function percentile(values: number[], percentileValue: number): number | null {
@@ -443,12 +461,14 @@ async function evaluate(
           bytes: embeddingMetadata.size,
           licenseName: measuredEmbedder.descriptor.licenseName,
           sourceUrl: measuredEmbedder.descriptor.sourceUrl,
-          input: options.embeddingProviderKey === "auraface"
-            ? "ArcFace 112×112 RGB NCHW, (pixel-127.5)/127.5"
-            : "SFace 112×112 RGB NCHW, 0..255",
-          output: options.embeddingProviderKey === "auraface"
-            ? "512 维 L2-normalized"
-            : "128 维 L2-normalized",
+          input: options.embeddingProviderKey === "sface"
+            ? "SFace 112×112 RGB NCHW, 0..255"
+            : options.embeddingProviderKey === "arcface-r100"
+              ? "ArcFace 112×112 RGB NCHW, 0..255"
+              : "ArcFace 112×112 RGB NCHW, (pixel-127.5)/127.5",
+          output: options.embeddingProviderKey === "sface"
+            ? "128 维 L2-normalized"
+            : "512 维 L2-normalized",
         },
       },
       stats: {
@@ -525,16 +545,16 @@ async function main(): Promise<void> {
       throw new Error("--threshold 必须是 -1～1 的有限数值");
     }
     const providerText = optionValue(args, "--provider") || "sface";
-    if (providerText !== "sface" && providerText !== "auraface") {
-      throw new Error("--provider 必须是 sface 或 auraface");
+    if (!["sface", "auraface", "arcface-r100"].includes(providerText)) {
+      throw new Error("--provider 必须是 sface、auraface 或 arcface-r100");
     }
     const embeddingProviderKey = providerText as EmbeddingProviderKey;
-    if (embeddingProviderKey === "auraface" && threshold == null) {
-      throw new Error("AuraFace 尚无生产阈值，评测必须显式提供 --threshold");
+    if (embeddingProviderKey !== "sface" && threshold == null) {
+      throw new Error(`${embeddingProviderKey} 尚无生产阈值，评测必须显式提供 --threshold`);
     }
     const legacySfacePath = optionValue(args, "--sface-model");
     if (legacySfacePath && embeddingProviderKey !== "sface") {
-      throw new Error("--sface-model 不能与 --provider auraface 同时使用");
+      throw new Error("--sface-model 只能与 --provider sface 同时使用");
     }
     const report = await evaluate(path.resolve(manifestArg), {
       yunetModelPath: path.resolve(

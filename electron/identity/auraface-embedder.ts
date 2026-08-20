@@ -5,6 +5,7 @@ import type {
   FaceEmbeddingLandmark,
   FaceEmbeddingProvider,
 } from "./face-embedding-provider";
+import type { FaceModelDescriptor } from "./face-analysis-provider";
 
 type OrtModule = typeof import("onnxruntime-node");
 type OrtSession = import("onnxruntime-node").InferenceSession;
@@ -22,6 +23,13 @@ export const AURAFACE_EMBEDDING_DESCRIPTOR = {
   sourceUrl: "https://huggingface.co/fal/AuraFace-v1",
   licenseName: "Apache-2.0",
   productionUse: "allowed" as const,
+};
+
+export type ArcFaceCompatibleEmbedderOptions = {
+  descriptor?: FaceModelDescriptor;
+  expectedSha256?: string;
+  expectedBytes?: number;
+  inputNormalization?: "arcface" | "raw_rgb";
 };
 
 // ArcFace norm_crop template for an aligned 112 × 112 input. It is declared
@@ -118,6 +126,7 @@ export function prepareAuraFaceRgbaInput(
   imageWidth: number,
   imageHeight: number,
   landmarks: FaceEmbeddingLandmark[],
+  normalization: "arcface" | "raw_rgb" = "arcface",
 ): Float32Array {
   if (
     !(rgba instanceof Uint8Array)
@@ -154,7 +163,9 @@ export function prepareAuraFaceRgbaInput(
           sourceY,
           channel,
         );
-        data[channel * planeSize + target] = (pixel - 127.5) / 127.5;
+        data[channel * planeSize + target] = normalization === "raw_rgb"
+          ? pixel
+          : (pixel - 127.5) / 127.5;
       }
     }
   }
@@ -179,11 +190,23 @@ function normalizedEmbedding(values: ArrayLike<number>): number[] {
 }
 
 export class AuraFaceEmbedder implements FaceEmbeddingProvider {
-  readonly descriptor = AURAFACE_EMBEDDING_DESCRIPTOR;
+  readonly descriptor;
   private sessionPromise?: Promise<OrtSession>;
   private identityPromise?: Promise<boolean>;
 
-  constructor(private readonly modelPath: string) {}
+  private readonly expectedSha256: string;
+  private readonly expectedBytes: number;
+  private readonly inputNormalization: "arcface" | "raw_rgb";
+
+  constructor(
+    private readonly modelPath: string,
+    options: ArcFaceCompatibleEmbedderOptions = {},
+  ) {
+    this.descriptor = options.descriptor || AURAFACE_EMBEDDING_DESCRIPTOR;
+    this.expectedSha256 = options.expectedSha256 || AURAFACE_MODEL_SHA256;
+    this.expectedBytes = options.expectedBytes || AURAFACE_MODEL_BYTES;
+    this.inputNormalization = options.inputNormalization || "arcface";
+  }
 
   private getSession(): Promise<OrtSession> {
     if (!this.sessionPromise) {
@@ -203,7 +226,7 @@ export class AuraFaceEmbedder implements FaceEmbeddingProvider {
         const stream = createReadStream(this.modelPath);
         stream.on("data", (chunk) => hash.update(chunk));
         stream.on("error", reject);
-        stream.on("end", () => resolve(hash.digest("hex") === AURAFACE_MODEL_SHA256));
+        stream.on("end", () => resolve(hash.digest("hex") === this.expectedSha256));
       }).catch((error) => {
         this.identityPromise = undefined;
         throw error;
@@ -215,11 +238,11 @@ export class AuraFaceEmbedder implements FaceEmbeddingProvider {
   async getReadiness(): Promise<{ ready: true } | { ready: false; reason: string }> {
     try {
       const metadata = await fs.stat(this.modelPath);
-      if (!metadata.isFile() || metadata.size !== AURAFACE_MODEL_BYTES) {
-        return { ready: false, reason: "AuraFace 模型文件大小不符合已审计制品" };
+      if (!metadata.isFile() || metadata.size !== this.expectedBytes) {
+        return { ready: false, reason: `${this.descriptor.id} 模型文件大小不符合已审计制品` };
       }
       if (!await this.verifyModelIdentity()) {
-        return { ready: false, reason: "AuraFace 模型 SHA-256 不符合已审计制品" };
+        return { ready: false, reason: `${this.descriptor.id} 模型 SHA-256 不符合已审计制品` };
       }
       const session = await this.getSession();
       if (session.inputNames.length !== 1 || session.outputNames.length === 0) {
@@ -249,7 +272,13 @@ export class AuraFaceEmbedder implements FaceEmbeddingProvider {
     const outputs = await session.run({
       [inputName]: new ort.Tensor(
         "float32",
-        prepareAuraFaceRgbaInput(rgba, imageWidth, imageHeight, landmarks),
+        prepareAuraFaceRgbaInput(
+          rgba,
+          imageWidth,
+          imageHeight,
+          landmarks,
+          this.inputNormalization,
+        ),
         [1, 3, 112, 112],
       ),
     });

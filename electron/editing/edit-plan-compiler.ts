@@ -33,6 +33,8 @@ export type PlannerCandidateSelection = {
   intent: string;
   confidence: number;
   emotion?: VideoClip["emotion"];
+  transition?: "cut" | "dissolve" | "fade";
+  technique?: string;
 };
 
 export type EditPlanShotSource = {
@@ -65,6 +67,7 @@ export type CompileEditPlanOptions = {
   /** Canonical digest over the exact prompt, seed, model, and sampling config. */
   plannerInputDigest?: string;
   storyOutline?: EditPlan["provenance"]["storyOutline"];
+  creativeBrief?: EditPlan["provenance"]["creativeBrief"];
   variant?: EditPlan["provenance"]["variant"];
   evidenceQuality?: AnalysisEvidenceQualityReport;
   maxClipDurationUs?: number;
@@ -102,6 +105,7 @@ export type EditorialPlannerCompiledPlanProjection = {
       voiceover: unknown;
     };
     storyOutline?: EditPlan["provenance"]["storyOutline"];
+    creativeBrief?: EditPlan["provenance"]["creativeBrief"];
     evidenceQuality?: EditPlan["provenance"]["evidenceQuality"];
     variant?: EditPlan["provenance"]["variant"];
   };
@@ -169,6 +173,9 @@ export function buildEditorialPlannerCompiledPlanProjection(
       ...(plan.provenance.storyOutline === undefined
         ? {}
         : { storyOutline: structuredClone(plan.provenance.storyOutline) }),
+      ...(plan.provenance.creativeBrief === undefined
+        ? {}
+        : { creativeBrief: structuredClone(plan.provenance.creativeBrief) }),
       ...(plan.provenance.evidenceQuality === undefined
         ? {}
         : { evidenceQuality: structuredClone(plan.provenance.evidenceQuality) }),
@@ -208,6 +215,7 @@ function stablePlannerDigest(
     minimumIdentityConfidence: options.minimumIdentityConfidence,
     variant: options.variant,
     storyOutline: options.storyOutline,
+    creativeBrief: options.creativeBrief,
     evidenceQuality,
     selections,
     voiceovers: options.voiceovers || [],
@@ -713,13 +721,22 @@ export function compileEditPlan(
     timelineUs += durationUs;
   }
 
-  const transitions = clips.slice(1).map((clip, index) => ({
-    id: `${options.planId}-transition-${index + 1}`,
-    fromClipId: clips[index].id,
-    toClipId: clip.id,
-    type: "cut" as const,
-    durationUs: 0,
-  }));
+  const selectionByCandidateId = new Map(
+    selections.map((selection) => [selection.candidateId, selection]),
+  );
+  const transitions = clips.slice(1).map((clip, index) => {
+    const requested = clip.candidateId
+      ? selectionByCandidateId.get(clip.candidateId)?.transition
+      : undefined;
+    const type = requested || "cut";
+    return {
+      id: `${options.planId}-transition-${index + 1}`,
+      fromClipId: clips[index].id,
+      toClipId: clip.id,
+      type,
+      durationUs: type === "cut" ? 0 : type === "fade" ? 350_000 : 250_000,
+    };
+  });
   const captions: CaptionCue[] = clips.flatMap((clip) =>
     (clip.evidence?.subtitleSegments || []).flatMap((segment, index) => {
       const cue = captionCueFromEvidenceSegment(clip, segment, index);
@@ -805,6 +822,9 @@ export function compileEditPlan(
       },
       ...(options.storyOutline
         ? { storyOutline: structuredClone(options.storyOutline) }
+        : {}),
+      ...(options.creativeBrief
+        ? { creativeBrief: structuredClone(options.creativeBrief) }
         : {}),
       ...(options.variant ? { variant: structuredClone(options.variant) } : {}),
       ...(options.evidenceQuality ? { evidenceQuality: options.evidenceQuality } : {}),

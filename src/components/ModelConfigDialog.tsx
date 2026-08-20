@@ -3,7 +3,14 @@ import { useApp } from "../AppContext";
 import { useSidecarReadiness } from "../hooks/useSidecarReadiness";
 import { PipelineRow, type SlotMeta, type PipelineStage } from "./PipelineSlotPicker";
 import type { SlotAssignment, SlotOverrides, TaskSlotKey } from "../types";
-import { X } from "lucide-react";
+import { useDialogReturnFocus } from "../hooks/useDialogReturnFocus";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@/components/ui/dialog";
 
 const AUDIO_META: SlotMeta = {
   key: "__audio__" as unknown as TaskSlotKey,
@@ -95,6 +102,7 @@ export function ModelConfigDialog({ open, onClose, mode, title, initialOverrides
     return init;
   });
   const [prompt, setPrompt] = useState(initialPrompt || "");
+  const returnFocusRef = useDialogReturnFocus(open);
 
   if (!open) return null;
 
@@ -110,18 +118,18 @@ export function ModelConfigDialog({ open, onClose, mode, title, initialOverrides
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={onClose}>
-      <div
-        className="bg-white dark:bg-[#14151a] rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl w-full max-w-2xl mx-4 overflow-hidden"
-        onClick={(e) => e.stopPropagation()}
+    <Dialog open={open} onOpenChange={(nextOpen) => { if (!nextOpen) onClose(); }}>
+      <DialogContent
+        finalFocus={() => returnFocusRef.current}
+        showCloseButton
+        overlayClassName="bg-black/50 backdrop-blur-none"
+        className="w-full overflow-hidden p-0 gap-0 sm:max-w-2xl bg-white dark:bg-[#14151a] border border-slate-200 dark:border-slate-800 shadow-xl"
       >
         <div className="flex items-center justify-between px-5 py-3 border-b border-slate-200 dark:border-slate-800">
-          <h3 className="text-[15px] font-semibold text-slate-900 dark:text-slate-100">
+          <DialogTitle className="text-[15px] font-semibold text-slate-900 dark:text-slate-100">
             {title || (mode === "content" ? "内容分析 · 模型配置" : "结构拆解 · 模型配置")}
-          </h3>
-          <button onClick={onClose} className="w-7 h-7 rounded-md flex items-center justify-center text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
-            <X className="w-4 h-4" strokeWidth={2} />
-          </button>
+          </DialogTitle>
+          <DialogDescription className="sr-only">为分析流程分配模型并确认开始。</DialogDescription>
         </div>
 
         <div className="px-5 py-3 space-y-1">
@@ -161,14 +169,12 @@ export function ModelConfigDialog({ open, onClose, mode, title, initialOverrides
         )}
 
         <div className="flex items-center justify-end gap-2 px-5 py-3 border-t border-slate-200 dark:border-slate-800">
-          <button onClick={onClose} className="h-8 px-3 rounded-md text-[12.5px] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">
-            取消
-          </button>
+          <DialogClose className="h-8 px-3 rounded-md text-[12.5px] text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">取消</DialogClose>
           <button onClick={handleConfirm} className="h-8 px-4 rounded-md text-[12.5px] font-medium bg-indigo-600 hover:bg-indigo-700 text-white">
             确认并开始
           </button>
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }

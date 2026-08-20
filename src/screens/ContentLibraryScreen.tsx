@@ -1,7 +1,7 @@
 // 内容库 — 一级页。三 Tab:账号 / 收藏夹 / 其他视频。
 // 账号视图复用 AccountScreen 的 AccountGrid / AccountDetailScreen;
 // 收藏夹二级页是 CollectionDetailScreen;视频管理(所有视频)降为二级页(module video)。
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useApp } from "../AppContext";
 import { useCollections, useUpsertCollection } from "../queries/collections";
 import { useVideos } from "../queries/videos";
@@ -9,19 +9,17 @@ import { AccountGrid, AccountDetailScreen } from "./AccountScreen";
 import { CollectionDetailScreen } from "./CollectionDetailScreen";
 import { VideoRow, VideoRowList } from "../components/VideoRow";
 import type { Collection } from "../types";
-import { FolderPlus, FolderOpen, Film, ChevronRight, Library, ListVideo, X } from "lucide-react";
-
-// 当前选中的收藏夹(镜像 AccountScreen 的 sessionStorage 模式)。
-const ACTIVE_COLLECTION_KEY = "clipiq-active-collection-id";
-export function activeCollectionId(): string | null {
-  try { return window.sessionStorage.getItem(ACTIVE_COLLECTION_KEY); } catch { return null; }
-}
-export function setActiveCollectionId(id: string | null) {
-  try {
-    if (id) window.sessionStorage.setItem(ACTIVE_COLLECTION_KEY, id);
-    else window.sessionStorage.removeItem(ACTIVE_COLLECTION_KEY);
-  } catch { /* noop */ }
-}
+import { FolderPlus, FolderOpen, Film, ChevronRight, Library, ListVideo } from "lucide-react";
+import { useDialogReturnFocus } from "../hooks/useDialogReturnFocus";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { openAppTarget } from "../navigation/open-app-target";
+import { setActiveCollectionId } from "../product/active-collection";
 
 const TAB_KEY = "clipiq-content-library-tab";
 type HubTab = "accounts" | "collections" | "others";
@@ -54,7 +52,7 @@ function ContentLibraryHub() {
             LIBRARY
           </div>
           <div className="flex items-baseline gap-3 mt-1.5">
-            <h1 className="text-[22px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">内容库</h1>
+            <h1 className="text-[22px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">研究库</h1>
             <div className="flex-1" />
             <button
               onClick={() => goModule("video")}
@@ -175,6 +173,8 @@ function NewCollectionDialog({ onClose, onCreated }: { onClose: () => void; onCr
   const upsert = useUpsertCollection();
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const returnFocusRef = useDialogReturnFocus(true);
 
   const submit = async () => {
     const trimmed = name.trim();
@@ -194,20 +194,18 @@ function NewCollectionDialog({ onClose, onCreated }: { onClose: () => void; onCr
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 dark:bg-black/50" onClick={onClose}>
-      <div
-        className="w-[420px] max-w-[90vw] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#14151a] shadow-xl p-5"
-        onClick={(e) => e.stopPropagation()}
+    <Dialog open onOpenChange={(nextOpen) => { if (!nextOpen) onClose(); }}>
+      <DialogContent
+        initialFocus={() => nameInputRef.current}
+        finalFocus={() => returnFocusRef.current}
+        overlayClassName="bg-black/30 dark:bg-black/50 backdrop-blur-none"
+        className="w-[420px] max-w-[90vw] gap-0 border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#14151a] shadow-xl p-5 sm:max-w-[420px]"
       >
-        <div className="flex items-center justify-between mb-4">
-          <h2 className="text-[15px] font-semibold text-slate-900 dark:text-slate-100">新建收藏夹</h2>
-          <button onClick={onClose} className="w-7 h-7 rounded-md flex items-center justify-center text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
-            <X className="w-4 h-4" strokeWidth={1.5} />
-          </button>
-        </div>
+        <DialogTitle className="text-[15px] font-semibold text-slate-900 dark:text-slate-100 mb-4">新建收藏夹</DialogTitle>
+        <DialogDescription className="sr-only">创建一个用于整理视频的收藏夹。</DialogDescription>
         <label className="block text-[12px] text-slate-500 dark:text-slate-400 mb-1">名称</label>
         <input
-          autoFocus
+          ref={nameInputRef}
           value={name}
           onChange={(e) => setName(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter") submit(); }}
@@ -222,7 +220,7 @@ function NewCollectionDialog({ onClose, onCreated }: { onClose: () => void; onCr
           className="w-full px-3 py-2 text-[13.5px] rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-200 dark:focus:ring-indigo-900/40 resize-none"
         />
         <div className="flex justify-end gap-2 mt-4">
-          <button onClick={onClose} className="h-9 px-3 rounded-md text-[13px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">取消</button>
+          <DialogClose className="h-9 px-3 rounded-md text-[13px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">取消</DialogClose>
           <button
             onClick={submit}
             disabled={!name.trim() || upsert.isPending}
@@ -231,28 +229,33 @@ function NewCollectionDialog({ onClose, onCreated }: { onClose: () => void; onCr
             创建
           </button>
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 }
 
 // ─────────────────────────────────────────────
 // 其他视频 Tab(无账号、无收藏夹的散视频)
 function OtherVideosTab() {
-  const { accounts, analysesByVideo, setActiveVideoId, setLocation } = useApp();
+  const { accounts, analysesByVideo } = useApp();
   const videos = useVideos({ unassigned: true }).data ?? [];
   const accountMap = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
 
   const open = (videoId: string) => {
-    setActiveVideoId(videoId);
-    setLocation({ module: "video", screen: "detail" });
+    openAppTarget({ location: { module: "video", screen: "detail" }, videoId });
   };
 
   if (videos.length === 0) {
     return (
       <div className="text-center py-16 text-[13px] text-slate-500">
         <Film className="w-10 h-10 mx-auto mb-3 text-slate-300 dark:text-slate-600" strokeWidth={1} />
-        没有未归类的视频。从首页粘贴链接、或在收藏夹里新增视频。
+        <p>没有未归类的视频。</p>
+        <button
+          onClick={() => openAppTarget({ location: { module: "analysis", screen: "home" } })}
+          className="mt-4 h-8 px-3 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[12.5px]"
+        >
+          导入视频
+        </button>
       </div>
     );
   }

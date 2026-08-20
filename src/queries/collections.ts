@@ -14,7 +14,14 @@ export function useUpsertCollection() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (collection: Collection) => ipc.upsertCollection(collection),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["collections"] }),
+    onSuccess: async (_result, collection) => {
+      await qc.invalidateQueries({ queryKey: ["collections"] });
+      qc.setQueryData<Collection[]>(["collections"], (current = []) => {
+        const existingIndex = current.findIndex((item) => item.id === collection.id);
+        if (existingIndex < 0) return [...current, collection];
+        return current.map((item, index) => index === existingIndex ? collection : item);
+      });
+    },
   });
 }
 

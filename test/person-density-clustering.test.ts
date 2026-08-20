@@ -30,15 +30,17 @@ function appearance(
 }
 
 describe("未归属人物密度聚类", () => {
-  it("默认需要三个相近的独立 Track 才创建人物", () => {
+  it("优先聚合三个相近 Track，并保留其他高质量单次人物", () => {
     expect(SFACE_DENSITY_CLUSTER_POLICY.minimumCoreObservations).toBe(3);
-    expect(planUnassignedPersonClusters({
+    const singletonClusters = planUnassignedPersonClusters({
       appearances: [
         appearance("a", "video-a", "track-a", [1, 0]),
         appearance("b", "video-b", "track-b", [0.99, 0.02]),
       ],
       people: [],
-    })).toEqual([]);
+    });
+    expect(singletonClusters).toHaveLength(2);
+    expect(singletonClusters.every((cluster) => cluster.observationCount === 1)).toBe(true);
 
     const [cluster] = planUnassignedPersonClusters({
       appearances: [
@@ -64,7 +66,7 @@ describe("未归属人物密度聚类", () => {
         appearance("d", "video-c", "track-d", [0.97, 0.05]),
       ],
       people: [],
-    })).toEqual([]);
+    }).every((cluster) => cluster.observationCount === 1)).toBe(true);
   });
 
   it("拒绝端点距离过大的 DBSCAN 链式簇", () => {
@@ -80,11 +82,11 @@ describe("未归属人物密度聚类", () => {
         appearance("c", "video-c", "track-c", vector(72)),
       ],
       people: [],
-    })).toEqual([]);
+    }).every((cluster) => cluster.observationCount === 1)).toBe(true);
   });
 
   it("已归属、人工锁定和低质量脸只保留证据，不进入自动核心", () => {
-    expect(planUnassignedPersonClusters({
+    const clusters = planUnassignedPersonClusters({
       appearances: [
         appearance("assigned", "video-a", "track-a", [1, 0], 0, 1, {
           personId: "person-a",
@@ -98,6 +100,8 @@ describe("未归属人物密度聚类", () => {
         appearance("only", "video-d", "track-d", [1, 0]),
       ],
       people: [{ id: "person-a", status: "confirmed" }],
-    })).toEqual([]);
+    });
+    expect(clusters).toHaveLength(1);
+    expect(clusters[0].appearanceIds).toEqual(["only"]);
   });
 });

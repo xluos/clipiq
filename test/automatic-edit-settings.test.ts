@@ -7,21 +7,21 @@ describe("automatic edit settings", () => {
   it("scales target duration with independent useful content", () => {
     expect(recommendAutomaticTargetDurationUs({
       uniqueUsefulDurationUs: 140_000_000,
-    })).toBe(80_000_000);
+    })).toBe(125_000_000);
 
     expect(recommendAutomaticTargetDurationUs({
       uniqueUsefulDurationUs: 600_000_000,
-    })).toBe(220_000_000);
+    })).toBe(502_000_000);
   });
 
-  it("keeps very small cases usable and rounds to five seconds", () => {
+  it("does not pad small stories and rounds to one second", () => {
     expect(recommendAutomaticTargetDurationUs({
       uniqueUsefulDurationUs: 12_000_000,
-    })).toBe(30_000_000);
+    })).toBe(11_000_000);
 
     expect(recommendAutomaticTargetDurationUs({
       uniqueUsefulDurationUs: 101_000_000,
-    })).toBe(70_000_000);
+    })).toBe(91_000_000);
   });
 
   it("keeps growing for large libraries without turning growth into a retention quota", () => {
@@ -33,6 +33,6 @@ describe("automatic edit settings", () => {
     });
 
     expect(oneHour).toBeGreaterThan(tenMinutes);
-    expect(oneHour).toBeLessThan(3_600_000_000 * 0.4);
+    expect(oneHour).toBeGreaterThan(3_600_000_000 * 0.7);
   });
 });

@@ -31,7 +31,7 @@ describe("跨素材人物身份分配", () => {
   it("SFace 默认阈值使用真人固定集标定值", () => {
     expect(SFACE_AUTO_IDENTITY_POLICY).toEqual({
       minimumQuality: 0.5,
-      autoMergeThreshold: 0.5,
+      autoMergeThreshold: 0.6,
       minimumMargin: 0.08,
     });
   });

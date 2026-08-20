@@ -170,7 +170,11 @@ function plan(repository: Pick<
   const clusters = planUnassignedPersonClusters({
     people: peopleAfterDemotion,
     appearances,
-    policy: SFACE_DENSITY_CLUSTER_POLICY,
+    policy: {
+      ...SFACE_DENSITY_CLUSTER_POLICY,
+      // “整理人物”应能把弱单轨档案降回匿名候选，不能在同一轮重建。
+      materializeSingletons: false,
+    },
   });
   const clusteredAppearanceIds = new Map(
     clusters.flatMap((cluster) =>
@@ -279,7 +283,10 @@ export function optimizePersonLibrary(
   const clusters = planUnassignedPersonClusters({
     people: repository.listPeople(),
     appearances: repository.listAppearanceEvidence(),
-    policy: SFACE_DENSITY_CLUSTER_POLICY,
+    policy: {
+      ...SFACE_DENSITY_CLUSTER_POLICY,
+      materializeSingletons: false,
+    },
   });
   const materialized = repository.materializeAutomaticPersonClusters(clusters);
   const finalMergePlan = buildAutomaticPersonMergeDryRun({

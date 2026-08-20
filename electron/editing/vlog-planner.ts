@@ -1,8 +1,10 @@
 import type {
   AnalysisEvidenceQualityReport,
   ClipEmotion,
+  EditPlanCreativeBrief,
   EmotionTone,
 } from "../../src/types";
+import type { PersonStoryProfile } from "./story-development";
 import type { VlogCandidate } from "./candidate-builder";
 import type { PlannerCandidateSelection } from "./edit-plan-compiler";
 
@@ -50,6 +52,8 @@ export const VLOG_PLANNER_OUTPUT_SCHEMA = {
           candidateId: { type: "string" },
           intent: { type: "string" },
           confidence: { type: "number" },
+          transition: { type: "string", enum: ["cut", "dissolve", "fade"] },
+          technique: { type: "string" },
           emotion: {
             type: "object",
             properties: {
@@ -325,6 +329,8 @@ export function buildVlogPlannerPrompt(input: {
   methodologySummaries?: string[];
   evidenceQuality?: AnalysisEvidenceQualityReport;
   storyOutline?: VlogStoryOutline;
+  creativeBrief?: EditPlanCreativeBrief;
+  personProfiles?: PersonStoryProfile[];
   variant?: {
     label: string;
     description: string;
@@ -362,6 +368,9 @@ export function buildVlogPlannerPrompt(input: {
       "旁白 afterCandidateId 必须引用已选择且不是最后一个的 candidateId，旁白会从它的下一个镜头开始播放。",
       "每个选择必须根据该候选真实事件、字幕和剪辑作用标注 emotion：tone 只能是 neutral/calm/warm/upbeat/tense/reflective，intensity 与 confidence 均为 0-1，reason 不超过 40 个字符。",
       "emotion 表示成片这一镜头需要承载的情绪，不得把素材中没有证据的具体情感或人物心理当成事实。",
+      "transition 表示进入该镜头的转场：叙事连续动作和对白用 cut；明确的时间/地点跨越可用 dissolve；章节开始或结尾才可用 fade。禁止为了炫技滥用转场。",
+      "technique 写明该镜头承担的剪辑手法，例如动作匹配、反应镜头、建立镜头、细节插入、节奏蒙太奇、呼吸镜头、伏笔或回扣。手法必须由素材支持。",
+      "围绕 primaryPersonIds 保持人物目标、行动和反应的连续性；连续环境镜头不能让主角从叙事中无故消失，切换人物时必须先交代关系或场景。",
       ...((input.sourceVideoIds || []).length > 0 ? [
         "必须审阅给出的全部连续源文件，但只选择对当前叙事真正有用的候选；程序会根据 selections 自动生成逐文件去留审计。",
         "源文件按拍摄时间排列，默认保持一天出行的时间推进；只有明确的叙事理由才能打乱顺序。",
@@ -416,6 +425,24 @@ export function buildVlogPlannerPrompt(input: {
       ...(methodology ? ["", "# 已选方法论摘要", methodology] : []),
       ...(evidenceQuality ? ["", "# 分析证据质量", evidenceQuality] : []),
       ...(storyOutline ? ["", "# 已验证候选组成的长片叙事大纲", storyOutline] : []),
+      ...(input.creativeBrief ? [
+        "",
+        "# 素材驱动创作简报",
+        `标题：${input.creativeBrief.title}`,
+        `主题：${input.creativeBrief.theme}`,
+        `故事：${input.creativeBrief.logline}`,
+        `观众承诺：${input.creativeBrief.audiencePromise}`,
+        `开头：${input.creativeBrief.hookStrategy}`,
+        `结尾：${input.creativeBrief.endingStrategy}`,
+        `风格：${input.creativeBrief.styleKeywords.join("、")}`,
+        `主角：${input.creativeBrief.primaryPersonIds.join(",") || "未识别"}`,
+      ] : []),
+      ...((input.personProfiles || []).length ? [
+        "",
+        "# 跨素材人物连续性",
+        ...(input.personProfiles || []).slice(0, 24).map((person) =>
+          `${person.personId} | ${person.label} | ${person.videoCount} 条素材 | 出镜 ${person.totalScreenTimeSec.toFixed(1)}s`),
+      ] : []),
       ...((input.sourceVideoIds || []).length > 0 ? [
         "",
         "# 当天连续源文件（拍摄顺序）",
@@ -432,7 +459,7 @@ export function buildVlogPlannerPrompt(input: {
       candidates,
       "",
       "# 输出",
-      '{"selections":[{"candidateId":"真实候选 candidateId","intent":"该时间窗口在叙事中的作用","confidence":0.9,"emotion":{"tone":"upbeat","intensity":0.7,"confidence":0.8,"reason":"动作推进，节奏轻快"}}],"voiceover":[{"afterCandidateId":"已选择且非末尾的 candidateId","text":"下一镜头开始播放的必要补充旁白"}]}',
+      '{"selections":[{"candidateId":"真实候选 candidateId","intent":"该时间窗口在叙事中的作用","confidence":0.9,"transition":"cut","technique":"动作匹配","emotion":{"tone":"upbeat","intensity":0.7,"confidence":0.8,"reason":"动作推进，节奏轻快"}}],"voiceover":[{"afterCandidateId":"已选择且非末尾的 candidateId","text":"下一镜头开始播放的必要补充旁白"}]}',
       "按最终播放顺序排列。不得返回候选集之外的 candidateId，不得重复 candidateId。",
     ].join("\n"),
   };
@@ -468,6 +495,11 @@ export function parseVlogPlannerOutput(
     const emotionIntensity = Number(raw?.emotion?.intensity);
     const emotionConfidence = Number(raw?.emotion?.confidence);
     const emotionReason = String(raw?.emotion?.reason || "").trim();
+    const requestedTransition = String(raw?.transition || "cut").trim();
+    const transition = (["cut", "dissolve", "fade"] as const).find(
+      (value) => value === requestedTransition,
+    ) || "cut";
+    const technique = String(raw?.technique || "").trim().slice(0, 80);
     const candidate = candidateById.get(candidateId);
     if (!candidate) {
       errors.push(`selections[${index}] 引用了候选集之外的 candidateId: ${candidateId || "(空)"}`);
@@ -513,6 +545,8 @@ export function parseVlogPlannerOutput(
       intent,
       confidence,
       emotion,
+      transition,
+      ...(technique ? { technique } : {}),
     });
   }
   if (selections.length === 0) errors.push("Planner 没有返回任何有效候选窗口。");

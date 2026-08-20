@@ -6,6 +6,7 @@ import {
   BarChart3, Sparkles, Clock, CheckCircle2, XCircle, Loader2,
 } from "lucide-react";
 import { useConfirm } from "../components/ConfirmDialog";
+import { openAppTarget } from "../navigation/open-app-target";
 
 export function VideoScreen() {
   const { currentLocation } = useApp();
@@ -44,7 +45,7 @@ const PLATFORM_LABEL: Record<string, string> = {
 // ─────────────────────────────────────────────
 // 视频列表
 function VideoListScreen() {
-  const { videos, accounts, analysesByVideo, setLocation, setActiveVideoId, removeVideo, goBack } = useApp();
+  const { videos, accounts, analysesByVideo, removeVideo, goBack } = useApp();
   const confirm = useConfirm();
   const [query, setQuery] = useState("");
   const [platformFilter, setPlatformFilter] = useState<string | null>(null);
@@ -77,8 +78,7 @@ function VideoListScreen() {
   };
 
   const openDetail = (videoId: string) => {
-    setActiveVideoId(videoId);
-    setLocation({ module: "video", screen: "detail" });
+    openAppTarget({ location: { module: "video", screen: "detail" }, videoId });
   };
 
   return (
@@ -86,7 +86,7 @@ function VideoListScreen() {
       <header className="border-b border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-900/40 px-8 py-5 shrink-0">
         <div className="max-w-6xl mx-auto">
           <button onClick={() => goBack({ module: "account", screen: "hub" })} className="inline-flex items-center gap-1.5 text-[12.5px] text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 mb-3">
-            <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.5} />返回内容库
+            <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.5} />返回研究库
           </button>
           <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500 dark:text-slate-400">
             视频管理 · VIDEOS
@@ -137,7 +137,15 @@ function VideoListScreen() {
           {filtered.length === 0 ? (
             <div className="text-center py-16 text-[13px] text-slate-500">
               <Film className="w-10 h-10 mx-auto mb-3 text-slate-300 dark:text-slate-600" strokeWidth={1} />
-              {videos.length === 0 ? "还没有视频。从首页粘贴链接或从账号页拉取。" : "没有匹配的视频"}
+              <p>{videos.length === 0 ? "还没有视频。" : "没有匹配的视频"}</p>
+              <button
+                onClick={() => videos.length === 0
+                  ? openAppTarget({ location: { module: "analysis", screen: "home" } })
+                  : (setQuery(""), setPlatformFilter(null))}
+                className="mt-4 h-8 px-3 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[12.5px]"
+              >
+                {videos.length === 0 ? "导入第一条视频" : "清除筛选"}
+              </button>
             </div>
           ) : (
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#14151a] overflow-hidden divide-y divide-slate-100 dark:divide-slate-800/80">
@@ -188,7 +196,7 @@ function VideoListScreen() {
 // ─────────────────────────────────────────────
 // 视频详情
 function VideoDetailScreen() {
-  const { activeVideoId, videos, accounts, analysesByVideo, setLocation, setActiveVideoId, setActiveAnalysisId, removeVideo, startAnalysis } = useApp();
+  const { activeVideoId, videos, accounts, analysesByVideo, setLocation, removeVideo, startAnalysis } = useApp();
   const confirm = useConfirm();
   const video = videos.find((v) => v.id === activeVideoId);
   if (!video) {
@@ -208,14 +216,10 @@ function VideoDetailScreen() {
 
   // 结构拆解 → 工作台(节点时间轴);内容分析 → 报告。
   const openStructure = (analysisId: string) => {
-    setActiveVideoId(video.id);
-    setActiveAnalysisId(analysisId);
-    setLocation({ module: "analysis", screen: "workspace" });
+    openAppTarget({ location: { module: "analysis", screen: "workspace" }, videoId: video.id, analysisId });
   };
   const openContent = (analysisId: string) => {
-    setActiveVideoId(video.id);
-    setActiveAnalysisId(analysisId);
-    setLocation({ module: "analysis", screen: "report" });
+    openAppTarget({ location: { module: "analysis", screen: "report" }, videoId: video.id, analysisId });
   };
 
   const handleDelete = async () => {
@@ -252,7 +256,9 @@ function VideoDetailScreen() {
                 {formatCount(video.commentCount) && <span>{formatCount(video.commentCount)}评</span>}
                 {account && (
                   <button
-                    onClick={() => { setLocation({ module: "account", screen: "detail" }); }}
+                    onClick={() => {
+                      openAppTarget({ location: { module: "account", screen: "detail" }, accountId: account.id });
+                    }}
                     className="text-indigo-600 dark:text-indigo-400 hover:underline"
                   >
                     {account.name}
@@ -305,7 +311,7 @@ function VideoDetailScreen() {
             emptyHint="还没有结构拆解记录"
             renderPreview={(a) => {
               const result = a.result as any;
-              const nodeCount = result?.nodes?.length;
+              const nodeCount = result?.nodeCount ?? result?.nodes?.length;
               return nodeCount ? <span className="text-slate-600 dark:text-slate-300">{nodeCount} 个节点</span> : null;
             }}
           />

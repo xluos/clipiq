@@ -2,7 +2,7 @@
 // list: 剪辑会话卡片列表 (目标 / 应用方法论 / 引用素材 / 状态 badge)
 // editor: 三栏布局 (输入设置 / 推荐输出 / 引用面板)
 
-import { type FunctionComponent, type ReactNode, useEffect, useMemo, useState } from "react";
+import { type FunctionComponent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../AppContext";
 import type {
   EditPackageExportResult,
@@ -13,8 +13,21 @@ import type {
 import { useTaskQueueStore } from "../stores/tasks";
 import { queryClient } from "../queries/client";
 import { IDENTITY_QUERY_KEY } from "../queries/identity";
-import { ensureVideoAnalyzed } from "../lib/video-analysis-service";
+import { ensureVideoUnderstood } from "../lib/video-understanding-service";
 import { PlayableVideoPlayer } from "../components/PlayableVideoPlayer";
+import { LibraryUploadScreen } from "./LibraryScreen";
+import { useSidecarReadiness } from "../hooks/useSidecarReadiness";
+import {
+  deriveStudioWorkflow,
+  type StudioWorkflowIssue,
+  type StudioWorkflowStage,
+} from "../features/studio/studio-workflow";
+import { deriveStudioCapabilities } from "../features/studio/studio-capabilities";
+import {
+  activeStudioSessionId,
+  setActiveStudioSessionId,
+} from "../product/active-studio-session";
+import { createStudioSessionFromAssets } from "../features/studio/create-session";
 import {
   formatStudioDuration,
   parseStudioDuration,
@@ -57,27 +70,21 @@ import {
   FileDown,
   PackageOpen,
   Undo2,
+  PanelRight,
+  X,
+  FolderOpen,
 } from "lucide-react";
 
 export function StudioScreen() {
   const { currentLocation } = useApp();
   if (currentLocation.module !== "studio") return null;
+  if (currentLocation.screen === "automatic") return <LibraryUploadScreen studioEntry />;
   if (currentLocation.screen === "editor") return <StudioEditorScreen />;
   return <StudioListScreen />;
 }
 
 // ─────────────────────────────────────────────────────────────
 // 会话列表
-
-function activeSessionId(): string | null {
-  try { return window.sessionStorage.getItem("clipiq-active-session-id"); } catch { return null; }
-}
-function setActiveSessionId(id: string | null) {
-  try {
-    if (id) window.sessionStorage.setItem("clipiq-active-session-id", id);
-    else window.sessionStorage.removeItem("clipiq-active-session-id");
-  } catch { /* noop */ }
-}
 
 const EMOTION_TONE_LABELS: Record<EmotionTone, string> = {
   neutral: "中性",
@@ -143,28 +150,17 @@ function replaceVariantBranch(
 function StudioListScreen() {
   const { sessions, setLocation, upsertSession } = useApp();
   const editorLoc: AppLocation = { module: "studio", screen: "editor" };
+  const automaticLoc: AppLocation = { module: "studio", screen: "automatic" };
 
   const newSession = () => {
-    const now = new Date().toISOString();
-    const id = `ses-${Date.now()}`;
-    const blank: StudioSession = {
-      id,
-      goal: "",
-      canvas: { width: 1920, height: 1080, fps: 30 },
-      appliedMethodologies: [],
-      usedAssetIds: [],
-      missingShots: [],
-      createdAt: now,
-      updatedAt: now,
-      output: { kind: "idea" },
-    };
+    const blank = createStudioSessionFromAssets([]);
     upsertSession(blank);
-    setActiveSessionId(id);
+    setActiveStudioSessionId(blank.id);
     setLocation(editorLoc);
   };
 
   const openSession = (s: StudioSession) => {
-    setActiveSessionId(s.id);
+    setActiveStudioSessionId(s.id);
     setLocation(editorLoc);
   };
 
@@ -173,12 +169,19 @@ function StudioListScreen() {
       <header className="border-b border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-900/40 px-8 py-5 shrink-0">
         <div className="max-w-5xl mx-auto">
           <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500 dark:text-slate-400">
-            剪辑助手 · STUDIO
+            剪辑 · STUDIO
           </div>
           <div className="flex items-baseline gap-3 mt-1.5">
             <h1 className="text-[22px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">剪辑会话</h1>
             <span className="text-[11.5px] font-mono text-slate-500 dark:text-slate-400">{sessions.length} 条</span>
             <div className="flex-1" />
+            <button
+              onClick={() => setLocation(automaticLoc)}
+              className="inline-flex items-center gap-1.5 h-9 px-3 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-[13px] font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
+            >
+              <FolderOpen className="w-3.5 h-3.5" strokeWidth={1.5} />
+              从目录新建
+            </button>
             <button
               onClick={newSession}
               className="inline-flex items-center gap-1.5 h-9 px-3 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-medium"
@@ -193,7 +196,7 @@ function StudioListScreen() {
       <main className="flex-1 overflow-y-auto">
         <div className="max-w-3xl mx-auto px-8 py-8">
           {sessions.length === 0 ? (
-            <EmptySessions onCreate={newSession} />
+            <EmptySessions onCreate={newSession} onAutomatic={() => setLocation(automaticLoc)} />
           ) : (
             <div className="space-y-3">
               {sessions.map((s) => (
@@ -207,7 +210,7 @@ function StudioListScreen() {
   );
 }
 
-function EmptySessions({ onCreate }: { onCreate: () => void }) {
+function EmptySessions({ onCreate, onAutomatic }: { onCreate: () => void; onAutomatic: () => void }) {
   return (
     <div className="border border-dashed border-slate-300 dark:border-slate-700 rounded-xl bg-white/50 dark:bg-slate-900/30 px-8 py-16 text-center">
       <div className="w-12 h-12 mx-auto rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center mb-4">
@@ -217,13 +220,22 @@ function EmptySessions({ onCreate }: { onCreate: () => void }) {
       <p className="mt-2 text-[13.5px] text-slate-600 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
         输入剪辑目标，生成可复审的镜头脚本。
       </p>
-      <button
-        onClick={onCreate}
-        className="mt-6 inline-flex items-center gap-1.5 h-9 px-4 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-medium"
-      >
-        <Plus className="w-3.5 h-3.5" strokeWidth={2} />
-        新建第一个会话
-      </button>
+      <div className="mt-6 flex items-center justify-center gap-2">
+        <button
+          onClick={onAutomatic}
+          className="inline-flex items-center gap-1.5 h-9 px-4 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-[13px] font-medium"
+        >
+          <FolderOpen className="w-3.5 h-3.5" strokeWidth={1.5} />
+          从目录新建
+        </button>
+        <button
+          onClick={onCreate}
+          className="inline-flex items-center gap-1.5 h-9 px-4 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-medium"
+        >
+          <Plus className="w-3.5 h-3.5" strokeWidth={2} />
+          新建空白会话
+        </button>
+      </div>
     </div>
   );
 }
@@ -316,13 +328,113 @@ function HeaderIconButton({
   );
 }
 
+function StudioWorkflowBar({
+  stages,
+  nextAction,
+  onStage,
+  onNext,
+}: {
+  stages: StudioWorkflowStage[];
+  nextAction: string;
+  onStage: (stage: StudioWorkflowStage) => void;
+  onNext: () => void;
+}) {
+  const nextLabel: Record<string, string> = {
+    complete_brief: "填写 Brief",
+    select_assets: "选择素材",
+    fix_model: "配置模型",
+    generate_plan: "生成方案",
+    render_preview: "生成预览",
+    export: "导出成片",
+    done: "已完成",
+  };
+  return (
+    <div className="shrink-0 border-b border-slate-200 bg-white px-6 py-2.5 dark:border-slate-800 dark:bg-slate-900/50">
+      <div className="flex items-center gap-3">
+        <div className="grid min-w-0 flex-1 grid-cols-4 gap-1.5">
+          {stages.map((stage) => (
+            <button
+              key={stage.id}
+              type="button"
+              onClick={() => onStage(stage)}
+              className={`flex min-w-0 items-center gap-2 rounded-md border px-2.5 py-1.5 text-left ${
+                stage.status === "complete"
+                  ? "border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-200"
+                  : stage.status === "current"
+                    ? "border-indigo-200 bg-indigo-50 text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-300"
+                    : stage.status === "blocked"
+                      ? "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300"
+                      : "border-transparent bg-slate-50/60 text-slate-400 dark:bg-slate-900 dark:text-slate-500"
+              }`}
+            >
+              <span className="grid size-5 shrink-0 place-items-center rounded-full border border-current font-mono text-[10px]">
+                {stage.status === "complete" ? <Check className="size-3" strokeWidth={2} /> : stage.index}
+              </span>
+              <span className="truncate text-[11.5px] font-medium">{stage.label}</span>
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          onClick={onNext}
+          disabled={nextAction === "done"}
+          className="h-8 shrink-0 rounded-md bg-indigo-600 px-3 text-[12px] font-medium text-white hover:bg-indigo-700 disabled:bg-slate-200 disabled:text-slate-500 dark:disabled:bg-slate-800"
+        >
+          {nextLabel[nextAction] || "下一步"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function StudioPreflightPanel({
+  issues,
+  setupMessage,
+  onResolve,
+}: {
+  issues: StudioWorkflowIssue[];
+  setupMessage: string | null;
+  onResolve: (issue: StudioWorkflowIssue) => void;
+}) {
+  if (issues.length === 0 && !setupMessage) return null;
+  return (
+    <section className="mb-4 rounded-lg border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900/60">
+      <div className="flex items-center gap-2 text-[11px] font-mono tracking-wider text-slate-500">
+        <ClipboardCheck className="size-3.5" strokeWidth={1.5} />
+        生成前检查
+      </div>
+      {issues.length > 0 && (
+        <div className="mt-2 space-y-1.5">
+          {issues.map((issue) => (
+            <button
+              key={issue.id}
+              type="button"
+              onClick={() => onResolve(issue)}
+              className="flex w-full items-center gap-2 rounded-md bg-amber-50 px-2.5 py-2 text-left text-[12px] text-amber-800 hover:bg-amber-100 dark:bg-amber-950/30 dark:text-amber-200 dark:hover:bg-amber-950/50"
+            >
+              <AlertTriangle className="size-3.5 shrink-0" strokeWidth={1.5} />
+              <span className="min-w-0 flex-1">{issue.message}</span>
+              <span className="shrink-0 text-[11px]">处理</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {setupMessage && (
+        <div className="mt-2 rounded-md bg-slate-50 px-2.5 py-2 text-[11.5px] text-slate-600 dark:bg-slate-800/60 dark:text-slate-300">
+          {setupMessage}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function modeForCanvas(canvas?: EditPlan["canvas"]): string {
   return canvas && canvas.height > canvas.width ? "竖屏 9:16" : "横屏 16:9";
 }
 
 function StudioEditorScreen() {
-  const { sessions, accounts, projects, upsertSession, setLocation } = useApp();
-  const sid = activeSessionId();
+  const { sessions, accounts, projects, upsertSession, setLocation, providers, getPipelineSlot } = useApp();
+  const sid = activeStudioSessionId();
   const session = sessions.find((x) => x.id === sid);
 
   const [goalDraft, setGoalDraft] = useState(session?.goal || "");
@@ -368,9 +480,39 @@ function StudioEditorScreen() {
   const [lutError, setLutError] = useState("");
   const [scriptReviewBusy, setScriptReviewBusy] = useState(false);
   const [scriptReviewError, setScriptReviewError] = useState("");
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const tasksById = useTaskQueueStore((state) => state.tasksById);
+  const goalInputRef = useRef<HTMLTextAreaElement>(null);
+  const assetSectionRef = useRef<HTMLDivElement>(null);
+  const { readyLocalIds } = useSidecarReadiness();
 
   const assetProjects = useMemo(() => projects.filter((p) => p.videoRole === "asset"), [projects]);
+  const planningAssignment = getPipelineSlot("pipeline", "complex_text")
+    || getPipelineSlot("pipeline", "medium_text");
+  const planningProvider = planningAssignment
+    ? providers.find((provider) => provider.id === planningAssignment.providerId)
+    : undefined;
+  const planningModel = planningAssignment
+    ? planningProvider?.models.find((model) => model.id === planningAssignment.modelId)
+    : undefined;
+  const planningModelReady = Boolean(
+    planningProvider
+    && planningModel
+    && (
+      planningProvider.source === "local_llama"
+      || (planningProvider.baseUrl && planningProvider.apiKeyRef)
+    ),
+  );
+  const planningModelMessage = !planningProvider || !planningModel
+    ? "配置可用的文本规划模型"
+    : planningProvider.source === "remote" && !planningProvider.apiKeyRef
+      ? `${planningProvider.name} 需要 API Key`
+      : "文本规划模型当前不可用";
+  const planningSetupMessage = planningProvider?.source === "local_llama"
+    && planningAssignment
+    && !readyLocalIds.has(planningAssignment.modelId)
+      ? `首次生成将自动下载 ${planningModel?.label || planningAssignment.modelId}`
+      : null;
   const previewTask = useMemo(() => {
     if (!session?.currentEditPlanId) return undefined;
     return Object.values(tasksById)
@@ -380,6 +522,15 @@ function StudioEditorScreen() {
   }, [session?.currentEditPlanId, tasksById]);
 
   const backToList: AppLocation = { module: "studio", screen: "list" };
+
+  useEffect(() => {
+    if (!inspectorOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setInspectorOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [inspectorOpen]);
 
   useEffect(() => {
     if (!session) return;
@@ -434,16 +585,68 @@ function StudioEditorScreen() {
     });
   };
 
+  const studioWorkflow = useMemo(() => deriveStudioWorkflow({
+    goal: goalDraft,
+    targetDurationSec: parseStudioDuration(duration),
+    selectedAssets: usedAssetIds.map((id) => {
+      const asset = assetProjects.find((item) => item.id === id);
+      return {
+        id,
+        title: asset?.title || id,
+        available: Boolean(asset && (asset.localPath || asset.localVideoPath)),
+      };
+    }),
+    planningModelReady,
+    planningModelMessage,
+    hasPlan: Boolean(currentPlan || session?.currentEditPlanId),
+    hasPreview: Boolean(preview),
+    hasExport: session?.output?.kind === "cut-list"
+      || Boolean(videoExportPath || jianyingExportResult || exportResult),
+  }), [
+    assetProjects,
+    currentPlan,
+    exportResult,
+    goalDraft,
+    duration,
+    jianyingExportResult,
+    planningModelMessage,
+    planningModelReady,
+    preview,
+    session?.currentEditPlanId,
+    session?.output?.kind,
+    usedAssetIds,
+    videoExportPath,
+  ]);
+  const studioCapabilities = useMemo(() => {
+    const api = window.videoAnalyzer;
+    return deriveStudioCapabilities({
+      hasPlan: Boolean(currentPlan),
+      planValid: currentPlan?.validation.valid === true,
+      previewSupported: Boolean(api?.renderEditPlanPreview),
+      videoExportSupported: Boolean(api?.exportEditPlanVideo),
+      packageExportSupported: Boolean(api?.exportEditPlanPackage),
+      jianyingExportSupported: Boolean(api?.exportEditPlanJianyingDraft),
+    });
+  }, [currentPlan]);
+
   const regenerateSteps = async (variantCount: 1 | 3 = 1) => {
     if (!session) return;
-    if (!goalDraft.trim()) {
-      setGenError("先填剪辑目标");
+    if (!studioWorkflow.canGenerate) {
+      setGenError(`生成前还需：${studioWorkflow.issues.map((issue) => issue.message).join("；")}`);
+      const firstIssue = studioWorkflow.issues[0];
+      if (firstIssue?.id === "brief") {
+        goalInputRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+        goalInputRef.current?.focus();
+      } else if (firstIssue?.id === "assets") {
+        assetSectionRef.current?.scrollIntoView({ block: "start", behavior: "smooth" });
+      } else if (firstIssue?.id === "model") {
+        setLocation({ module: "settings" });
+      }
       return;
     }
     setGenError("");
     setGenProgress("");
     setGenerating(true);
-    const totalSec = parseStudioDuration(duration);
     try {
       if (!window.videoAnalyzer?.generateEditPlan) {
         throw new Error("浏览器预览环境不能生成真实粗剪");
@@ -454,10 +657,10 @@ function StudioEditorScreen() {
       for (let index = 0; index < selectedAssets.length; index += 1) {
         const asset = selectedAssets[index];
         setGenProgress(`准备素材 ${index + 1}/${selectedAssets.length} · ${asset.title}`);
-        await ensureVideoAnalyzed(window.videoAnalyzer, asset, {
-          pipelineId: "builtin-pipeline",
+        await ensureVideoUnderstood(window.videoAnalyzer, asset.id, {
+          level: "editing",
           onProgress: (event) => {
-            const detail = [event.stage, event.message]
+            const detail = [event.capability, event.message]
               .map((value) => String(value || "").trim())
               .filter(Boolean)
               .join(" · ");
@@ -474,11 +677,12 @@ function StudioEditorScreen() {
           queryClient.invalidateQueries({ queryKey: IDENTITY_QUERY_KEY }),
         ]);
       }
-      setGenProgress("正在生成剪辑脚本");
+      setGenProgress("筛选有效内容、发现主题并生成剪辑脚本");
       const result = await window.videoAnalyzer.generateEditPlan({
         sessionId: session.id,
         goal: goalDraft,
-        targetDurationSec: totalSec,
+        durationMode: "manual",
+        targetDurationSec: parseStudioDuration(duration),
         videoIds: usedAssetIds,
         methodologyIds: appliedMethodologies,
         canvas: canvasForMode(canvasMode),
@@ -491,9 +695,9 @@ function StudioEditorScreen() {
       setPreviewError("");
       upsertSession({
         ...session,
-        goal: goalDraft,
+        goal: result.plan.provenance.goal,
         targetPlatform: platform,
-        targetDurationSec: totalSec,
+        targetDurationSec: result.plan.targetDurationUs / 1_000_000,
         canvas: canvasForMode(canvasMode),
         appliedMethodologies,
         usedAssetIds,
@@ -551,18 +755,15 @@ function StudioEditorScreen() {
 
   const renderPreview = async () => {
     const planId = session?.currentEditPlanId;
-    if (!planId) {
-      setPreviewError("先生成真实粗剪方案");
-      return;
-    }
-    if (!window.videoAnalyzer?.renderEditPlanPreview) {
-      setPreviewError("浏览器预览环境不能运行 FFmpeg");
+    const api = window.videoAnalyzer;
+    if (studioCapabilities.preview.state !== "ready" || !planId || !api?.renderEditPlanPreview) {
+      setPreviewError(studioCapabilities.preview.message);
       return;
     }
     setPreviewError("");
     setRenderingPreview(true);
     try {
-      const result = await window.videoAnalyzer.renderEditPlanPreview({
+      const result = await api.renderEditPlanPreview({
         planId,
         subtitleMode,
       });
@@ -736,16 +937,20 @@ function StudioEditorScreen() {
 
   const exportPackage = async () => {
     const planId = currentPlan?.id || session?.currentEditPlanId;
-    if (!planId || !window.videoAnalyzer?.exportEditPlanPackage) {
-      setExportError("当前环境不能导出素材包");
+    const api = window.videoAnalyzer;
+    if (studioCapabilities.packageExport.state !== "ready" || !planId || !api?.exportEditPlanPackage) {
+      setExportError(studioCapabilities.packageExport.message);
       return;
     }
     setExportError("");
     setExportResult(null);
     setExportingPackage(true);
     try {
-      const result = await window.videoAnalyzer.exportEditPlanPackage({ planId });
-      if (!result.cancelled) setExportResult(result);
+      const result = await api.exportEditPlanPackage({ planId });
+      if (!result.cancelled) {
+        setExportResult(result);
+        if (session) save({ output: { ...session.output, kind: "cut-list" } });
+      }
     } catch (error) {
       setExportError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -755,16 +960,20 @@ function StudioEditorScreen() {
 
   const exportVideo = async () => {
     const planId = currentPlan?.id || session?.currentEditPlanId;
-    if (!planId || !window.videoAnalyzer?.exportEditPlanVideo) {
-      setVideoExportError("当前环境不能导出最终成片");
+    const api = window.videoAnalyzer;
+    if (studioCapabilities.videoExport.state !== "ready" || !planId || !api?.exportEditPlanVideo) {
+      setVideoExportError(studioCapabilities.videoExport.message);
       return;
     }
     setVideoExportError("");
     setVideoExportPath("");
     setExportingVideo(true);
     try {
-      const result = await window.videoAnalyzer.exportEditPlanVideo({ planId });
-      if ("outputPath" in result) setVideoExportPath(result.outputPath);
+      const result = await api.exportEditPlanVideo({ planId });
+      if ("outputPath" in result) {
+        setVideoExportPath(result.outputPath);
+        if (session) save({ output: { ...session.output, kind: "cut-list" } });
+      }
     } catch (error) {
       setVideoExportError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -774,18 +983,20 @@ function StudioEditorScreen() {
 
   const exportJianyingDraft = async () => {
     const planId = currentPlan?.id || session?.currentEditPlanId;
-    if (!planId || !window.videoAnalyzer?.exportEditPlanJianyingDraft) {
-      setJianyingExportError("当前环境不能导出剪映草稿");
+    const api = window.videoAnalyzer;
+    if (studioCapabilities.jianyingExport.state !== "ready" || !planId || !api?.exportEditPlanJianyingDraft) {
+      setJianyingExportError(studioCapabilities.jianyingExport.message);
       return;
     }
     setJianyingExportError("");
     setJianyingExportResult(null);
     setExportingJianying(true);
     try {
-      const result = await window.videoAnalyzer.exportEditPlanJianyingDraft({
+      const result = await api.exportEditPlanJianyingDraft({
         planId,
       });
       setJianyingExportResult(result);
+      if (session) save({ output: { ...session.output, kind: "cut-list" } });
     } catch (error) {
       setJianyingExportError(
         error instanceof Error ? error.message : String(error),
@@ -933,6 +1144,56 @@ function StudioEditorScreen() {
     - pendingBeatSuggestions.length;
   const evidenceQuality = currentPlan?.provenance.evidenceQuality;
 
+  const resolveWorkflowIssue = (issue: StudioWorkflowIssue) => {
+    if (issue.id === "brief") {
+      goalInputRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+      goalInputRef.current?.focus();
+      return;
+    }
+    if (issue.id === "assets") {
+      if (assetProjects.length === 0) {
+        setLocation({ module: "library", screen: "list" });
+      } else {
+        assetSectionRef.current?.scrollIntoView({ block: "start", behavior: "smooth" });
+      }
+      return;
+    }
+    setLocation({ module: "settings" });
+  };
+
+  const runWorkflowNext = () => {
+    switch (studioWorkflow.nextAction) {
+      case "complete_brief":
+        resolveWorkflowIssue({ id: "brief", message: "填写剪辑目标" });
+        break;
+      case "select_assets":
+        resolveWorkflowIssue({ id: "assets", message: "选择素材" });
+        break;
+      case "fix_model":
+        resolveWorkflowIssue({ id: "model", message: planningModelMessage });
+        break;
+      case "generate_plan":
+        regenerateSteps(1);
+        break;
+      case "render_preview":
+        renderPreview();
+        break;
+      case "export":
+        exportVideo();
+        break;
+    }
+  };
+
+  const openWorkflowStage = (stage: StudioWorkflowStage) => {
+    if (stage.id === "brief") return resolveWorkflowIssue({ id: "brief", message: "填写剪辑目标" });
+    if (stage.id === "assets") return resolveWorkflowIssue({ id: "assets", message: "选择素材" });
+    if (stage.id === "plan" && !currentPlan) return regenerateSteps(1);
+    if (stage.id === "finish") {
+      if (!preview) return renderPreview();
+      setInspectorOpen(true);
+    }
+  };
+
   return (
     <div className="flex-1 flex flex-col bg-slate-50 dark:bg-[#0A0A0B] overflow-hidden">
       <header className="flex shrink-0 items-center gap-3 border-b border-slate-200 bg-white/70 px-6 py-3 dark:border-slate-800 dark:bg-slate-900/40">
@@ -985,21 +1246,29 @@ function StudioEditorScreen() {
           <HeaderIconButton
             label={exportingPackage ? "正在导出素材包" : "导出素材包"}
             onClick={exportPackage}
-            disabled={!currentPlan || exportingPackage}
+            disabled={studioCapabilities.packageExport.state !== "ready" || exportingPackage}
           >
             <PackageOpen className="size-3" strokeWidth={1.5} />
           </HeaderIconButton>
           <HeaderIconButton
             label={exportingJianying ? "正在导出剪映草稿" : "导出剪映草稿"}
             onClick={exportJianyingDraft}
-            disabled={!currentPlan || exportingJianying}
+            disabled={studioCapabilities.jianyingExport.state !== "ready" || exportingJianying}
           >
             <FileDown className="size-3" strokeWidth={1.5} />
           </HeaderIconButton>
+          <div className="xl:hidden">
+            <HeaderIconButton
+              label="打开精修面板"
+              onClick={() => setInspectorOpen(true)}
+            >
+              <PanelRight className="size-3" strokeWidth={1.5} />
+            </HeaderIconButton>
+          </div>
           <button
             type="button"
             onClick={exportVideo}
-            disabled={!currentPlan || exportingVideo}
+            disabled={studioCapabilities.videoExport.state !== "ready" || exportingVideo}
             className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-indigo-600 px-3 text-[12.5px] text-white hover:bg-indigo-700 disabled:opacity-50"
           >
             <Download className="size-3" strokeWidth={1.5} />
@@ -1008,7 +1277,22 @@ function StudioEditorScreen() {
         </div>
       </header>
 
-      <div className="flex-1 grid grid-cols-[320px_1fr_280px] min-h-0">
+      <StudioWorkflowBar
+        stages={studioWorkflow.stages}
+        nextAction={studioWorkflow.nextAction}
+        onStage={openWorkflowStage}
+        onNext={runWorkflowNext}
+      />
+
+      <div className="relative flex-1 grid min-h-0 grid-cols-[280px_minmax(0,1fr)] xl:grid-cols-[320px_minmax(0,1fr)_280px]">
+        {inspectorOpen && (
+          <button
+            type="button"
+            aria-label="关闭精修面板"
+            onClick={() => setInspectorOpen(false)}
+            className="absolute inset-0 z-30 bg-black/10 xl:hidden"
+          />
+        )}
         {/* 左栏 输入设置 */}
         <aside className="overflow-y-auto p-5 border-r border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/30">
           <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500 mb-2">输入设置</div>
@@ -1016,6 +1300,7 @@ function StudioEditorScreen() {
           <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 mb-3.5">
             <label className="block text-[10.5px] font-mono tracking-wider uppercase text-slate-500 mb-1.5">剪辑目标</label>
             <textarea
+              ref={goalInputRef}
               value={goalDraft}
               onChange={(e) => setGoalDraft(e.target.value)}
               onBlur={() => save()}
@@ -1079,7 +1364,7 @@ function StudioEditorScreen() {
             );
           })}
 
-          <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500 mt-5 mb-2">
+          <div ref={assetSectionRef} className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500 mt-5 mb-2">
             引用素材池 · {usedAssetIds.length}
           </div>
           {assetProjects.length === 0 && (
@@ -1121,6 +1406,41 @@ function StudioEditorScreen() {
           <h2 className="text-[18px] font-semibold tracking-tight text-slate-900 dark:text-slate-100 mb-2">
             剪辑脚本 {steps.length > 0 ? `· ${steps.length} 个镜头` : "· 尚未生成"}
           </h2>
+          <StudioPreflightPanel
+            issues={studioWorkflow.issues}
+            setupMessage={planningSetupMessage}
+            onResolve={resolveWorkflowIssue}
+          />
+          {currentPlan && (
+            <section className="mb-4 rounded-lg border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900/60">
+              <div className="text-[10.5px] font-mono tracking-wider text-slate-500">交付兼容性</div>
+              <div className="mt-2 grid grid-cols-2 gap-2 lg:grid-cols-4">
+                {([
+                  ["预览", studioCapabilities.preview],
+                  ["成片", studioCapabilities.videoExport],
+                  ["素材包", studioCapabilities.packageExport],
+                  ["剪映草稿", studioCapabilities.jianyingExport],
+                ] as const).map(([label, capability]) => (
+                  <div
+                    key={label}
+                    title={capability.message}
+                    className={`rounded-md px-2 py-1.5 ${
+                      capability.state === "ready"
+                        ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300"
+                        : capability.state === "blocked"
+                          ? "bg-amber-50 text-amber-700 dark:bg-amber-950/30 dark:text-amber-300"
+                          : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+                    }`}
+                  >
+                    <div className="text-[10px] font-mono">{label}</div>
+                    <div className="mt-0.5 truncate text-[11.5px]">
+                      {capability.state === "ready" ? "可用" : capability.message}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
           {genError && (
             <div className="mb-3 rounded-md border border-amber-200 dark:border-amber-900/50 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-300">
               {genError}
@@ -1276,7 +1596,7 @@ function StudioEditorScreen() {
                   ) : (
                     <button
                       onClick={renderPreview}
-                      disabled={renderingPreview}
+                      disabled={studioCapabilities.preview.state !== "ready" || renderingPreview}
                       className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-[12px]"
                     >
                       <Play className="w-3 h-3" strokeWidth={1.5} />
@@ -1435,17 +1755,17 @@ function StudioEditorScreen() {
           {steps.length === 0 ? (
             <div className="border border-dashed border-slate-300 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-900/30 px-8 py-12 text-center">
               <Wand2 className="w-5 h-5 mx-auto text-slate-400 dark:text-slate-500 mb-3" strokeWidth={1.5} />
-              <p className="text-[13.5px] text-slate-700 dark:text-slate-300 font-medium">先填好剪辑目标 + 应用方法论</p>
+              <p className="text-[13.5px] text-slate-700 dark:text-slate-300 font-medium">填写 Brief 并选择素材</p>
               <p className="text-[12.5px] text-slate-500 dark:text-slate-400 mt-2 max-w-md mx-auto">
                 选择素材后生成镜头顺序、字幕和去留理由
               </p>
               <button
                 onClick={() => regenerateSteps(1)}
-                disabled={!goalDraft.trim()}
+                disabled={generating}
                 className="mt-5 inline-flex items-center gap-1.5 h-9 px-4 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 text-white text-[13px] font-medium"
               >
                 <RefreshCw className="w-3.5 h-3.5" strokeWidth={2} />
-                生成剪辑脚本
+                {generating ? "正在生成" : "生成粗剪方案"}
               </button>
             </div>
           ) : (
@@ -1741,9 +2061,19 @@ function StudioEditorScreen() {
           )}
         </main>
 
-        {/* 右栏 引用面板 */}
-        <aside className="overflow-y-auto p-4 border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/30">
-          <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500 mb-2">引用面板</div>
+        {/* 右栏 精修面板：宽屏常驻，窄屏作为可收起 Inspector。 */}
+        <aside className={`${inspectorOpen ? "absolute inset-y-0 right-0 z-40 block w-[300px]" : "hidden"} overflow-y-auto border-l border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900 xl:static xl:block xl:w-auto xl:bg-white xl:dark:bg-slate-900/30`}>
+          <div className="mb-2 flex items-center gap-2">
+            <div className="min-w-0 flex-1 text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500">精修面板</div>
+            <button
+              type="button"
+              aria-label="关闭精修面板"
+              onClick={() => setInspectorOpen(false)}
+              className="grid size-7 place-items-center rounded-md text-slate-500 hover:bg-slate-100 xl:hidden dark:hover:bg-slate-800"
+            >
+              <X className="size-3.5" strokeWidth={1.5} />
+            </button>
+          </div>
 
           {appliedMethodologies.length > 0 && (
             <div className="rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-3 mb-3">

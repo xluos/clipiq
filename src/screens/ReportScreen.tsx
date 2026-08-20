@@ -8,6 +8,7 @@ import { Fragment, useEffect, useMemo, useRef, useState, type FC, type PointerEv
 import type { ExportFormat } from "../electron-api";
 import type { AnalysisNode, AnalysisTiming, DanmakuReport, VideoGenre, MethodologyTag, MethodologyMiss, TokenUsageSummary, StageTokenUsage } from "../types";
 import { useVideoFrames } from "@/lib/use-video-frames";
+import { useAnalysis } from "../queries/analyses";
 
 const REPORT_SECTIONS = [
   { id: "summary", label: "整体摘要" },
@@ -111,7 +112,7 @@ function formatDuration(ms: number) {
 }
 
 export function ReportScreen() {
-  const { setCurrentScreen, reportByAnalysis, activeProjectId, activeAnalysisId, projects, setProjects, nodesByAnalysis, providers, startAnalysisForProject, analysisRecordsByProject, analysesByVideo, switchAnalysis } = useApp();
+  const { setCurrentScreen, reportByAnalysis, activeProjectId, activeAnalysisId, projects, setProjects, nodesByAnalysis, providers, startAnalysisForProject, analysisRecordsByProject, analysesByVideo } = useApp();
   const [exportStatus, setExportStatus] = useState("");
   const [activeSection, setActiveSection] = useState<string>("summary");
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -122,23 +123,16 @@ export function ReportScreen() {
     || project?.currentAnalysisId
     || (analysesByVideo[activeProjectId || ""] || [])[0]?.id
     || "";
-  // 从 analysesByVideo 找到完整分析记录（含 result）
+  // 列表只保留轻量预览；进入报告页后按 analysisId 获取完整 result。
   const analysisRecord = (analysesByVideo[activeProjectId || ""] || []).find((a) => a.id === resolvedAnalysisId);
   const isContentPipeline = analysisRecord?.pipelineId === "builtin-content";
-  const analysisResult = analysisRecord?.result as any;
+  const analysisDetailQuery = useAnalysis(resolvedAnalysisId);
+  const analysisResult = analysisDetailQuery.data?.result as any;
 
   const report = reportByAnalysis[resolvedAnalysisId] || analysisResult?.report;
   const nodes = nodesByAnalysis[resolvedAnalysisId] || analysisResult?.nodes || [];
   const currentRecord = (analysisRecordsByProject[project?.id || ""] || []).find((r) => r.id === resolvedAnalysisId);
   const provider = providers.find(p => p.id === currentRecord?.providerId);
-
-  // 冷加载:analyses 列表已不含 result,缓存里没有 report 就按需取(switchAnalysis → getAnalysis)。
-  useEffect(() => {
-    if (resolvedAnalysisId && activeProjectId && !reportByAnalysis[resolvedAnalysisId]) {
-      switchAnalysis(activeProjectId, resolvedAnalysisId);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resolvedAnalysisId, activeProjectId]);
 
   useEffect(() => {
     const container = scrollContainerRef.current;
@@ -193,6 +187,17 @@ export function ReportScreen() {
     container.scrollTo({ top: target.offsetTop - 24, behavior: "smooth" });
     setActiveSection(id);
   };
+
+  if (project && resolvedAnalysisId && analysisDetailQuery.isLoading && !report) {
+    return (
+      <div className="flex-1 flex items-center justify-center bg-slate-50 dark:bg-[#0A0A0B]">
+        <div className="flex items-center gap-2 text-sm text-slate-500">
+          <RefreshCw className="h-4 w-4 animate-spin" />
+          正在读取报告
+        </div>
+      </div>
+    );
+  }
 
   // 内容分析管线: 复用 SummaryDetail 展示摘要结果
   if (isContentPipeline && analysisResult && project) {

@@ -49,6 +49,13 @@ function timeRange(startSec: number, endSec: number): string {
   return `${stamp(startSec)}–${stamp(endSec)}`;
 }
 
+function durationLabel(seconds: number | undefined): string {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  return total >= 60
+    ? `${Math.floor(total / 60)}m ${String(total % 60).padStart(2, "0")}s`
+    : `${total}s`;
+}
+
 function newManualPerson(): Person {
   const random = globalThis.crypto?.randomUUID?.()
     || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -278,7 +285,7 @@ export function PeopleManager({ videos }: PeopleManagerProps) {
                     {personLabel(person, index)}
                   </span>
                   <span className="mt-0.5 block font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
-                    {person.appearanceCount || 0} 段出镜
+                    {person.videoCount || 0} 条素材 · {durationLabel(person.totalScreenTimeSec)}
                   </span>
                 </span>
               </button>
@@ -316,6 +323,12 @@ export function PeopleManager({ videos }: PeopleManagerProps) {
               </div>
               <div className="mt-2 truncate font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
                 {selectedPerson.id}
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2 font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                <span>{selectedPerson.videoCount || 0} 条素材</span>
+                <span>{selectedPerson.appearanceCount || 0} 段出镜</span>
+                <span>出镜 {durationLabel(selectedPerson.totalScreenTimeSec)}</span>
+                <span>说话 {durationLabel(selectedPerson.speakingTimeSec)}</span>
               </div>
             </div>
           </div>

@@ -1,4 +1,10 @@
-const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, protocol, session, shell } = require("electron");
+const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, protocol, safeStorage, session, shell } = require("electron");
+if (process.env.VIDEO_ANALYZER_DISABLE_GPU === "1") {
+  app.disableHardwareAcceleration();
+  app.commandLine.appendSwitch("disable-gpu");
+  app.commandLine.appendSwitch("disable-gpu-compositing");
+  app.commandLine.appendSwitch("disable-gpu-sandbox");
+}
 // 渐进式 TS:非打包(dev / electron:preview)时挂 tsx 的 require-hook,
 // 让 require("./foo")(无后缀)能解析到 foo.ts。打包后 isPackaged 为 true,
 // 走的是 build 阶段 esbuild 预编译出的同名 foo.js,不依赖 tsx(devDep 已被剥离)。
@@ -62,6 +68,7 @@ const cacheStore = require("./cache-store.cjs");
 const extensionBridge = require("./extension-bridge.cjs");
 const douyinSpider = require("./douyin-spider-sidecar.cjs");
 const log = require("./logger.cjs");
+const { redactSensitiveText, redactSensitiveValue } = require("./redaction.cjs");
 const { createTaskScheduler } = require("./task-queue");
 const { routeAnalysisProviders } = require("./analysis-provider-routing");
 const {
@@ -77,6 +84,32 @@ const {
   createShotRepository,
   migrateShotSchema,
 } = require("./repositories/shot-repository");
+const { createAnalysisRepository } = require("./repositories/analysis-repository");
+const { withIpcErrorBoundary } = require("./ipc-error");
+const { buildBetaFeedbackBundle } = require("./beta-feedback");
+const {
+  createVideoUnderstandingRepository,
+  migrateVideoUnderstandingSchema,
+} = require("./repositories/video-understanding-repository");
+const {
+  createUnderstandingSearchRepository,
+  migrateUnderstandingSearchSchema,
+} = require("./repositories/understanding-search-repository");
+const { runIndexCapability } = require("./understanding/index-capability");
+const { adaptLegacyAnalysisToUnderstanding } = require("./understanding/legacy-analysis-adapter");
+const { alignEvidenceToShots, fusedTextHasCompleteEvidence } = require("./understanding/time-alignment");
+const { describeMissingShots } = require("./understanding/semantic-shot-descriptor");
+const { createUnderstandingPerformanceBudget } = require("./understanding/performance-budget");
+const { deriveEventSegments } = require("./understanding/event-segmentation");
+const { buildDeterministicChapters } = require("./understanding/chapters");
+const {
+  buildVideoUnderstandingText,
+  formatVideoUnderstandingText,
+} = require("./understanding/text-projection");
+const {
+  createCapabilityCacheKey,
+  mergeCapabilityArtifact,
+} = require("./understanding/contracts");
 const {
   createIdentityRepository,
   migrateIdentitySchema,
@@ -114,6 +147,13 @@ const {
 const {
   recommendAutomaticTargetDurationUs,
 } = require("./editing/automatic-edit-settings");
+const {
+  auditPersonContinuity,
+  buildCreativeBriefPrompt,
+  buildPersonStoryProfiles,
+  parseCreativeBrief,
+  CREATIVE_BRIEF_SCHEMA,
+} = require("./editing/story-development");
 const {
   buildRenderedPreviewAnalysisPrompt,
   buildVlogReviewPrompt,
@@ -187,8 +227,10 @@ const {
   normalizeTranscriptSegments,
 } = require("./transcribe/transcript-normalizer.cjs");
 const ElectronStore = require("electron-store");
+const { createSecureConfigStore } = require("./secure-config-store");
 
 let _cfgStore = null;
+let _secureCfgStore = null;
 
 async function callJsonCompletionWithRetry(provider, options, maximumAttempts = 2) {
   let lastError;
@@ -210,11 +252,21 @@ function cfgStore() {
   if (!_cfgStore) _cfgStore = new ElectronStore({ name: "config" });
   return _cfgStore;
 }
+function secureCfgStore() {
+  if (!_secureCfgStore) {
+    _secureCfgStore = createSecureConfigStore({
+      store: cfgStore(),
+      safeStorage,
+      onWarning: (message) => log.warn("config:secrets", message),
+    });
+  }
+  return _secureCfgStore;
+}
 function readConfig() {
-  return cfgStore().store;
+  return secureCfgStore().read();
 }
 function writeConfig(data) {
-  cfgStore().store = data;
+  secureCfgStore().write(data);
 }
 const { getTranscriber } = require("./transcribe/index.cjs");
 const OpenCC = require("opencc-js");
@@ -1055,6 +1107,26 @@ function createVideoMediaUrl(projectId, framePath) {
   return `media://project/${encodeURIComponent(projectId)}/${encoded}`;
 }
 
+function resolveUnderstandingImagePath(value) {
+  if (!value || typeof value !== "string") return undefined;
+  if (!value.startsWith("media://")) {
+    return value.startsWith("file://")
+      ? decodeURIComponent(new URL(value).pathname)
+      : value;
+  }
+  const externalMatch = value.match(/^media:\/\/external\/(.+)$/);
+  if (externalMatch) return decodeURIComponent(externalMatch[1]);
+  const projectMatch = value.match(/^media:\/\/project\/([^/]+)\/(.+)$/);
+  if (!projectMatch) return undefined;
+  const videoId = decodeURIComponent(projectMatch[1]);
+  const videoDir = path.resolve(getVideoDir(videoId));
+  const relativePath = projectMatch[2].split("/").map(decodeURIComponent).join(path.sep);
+  const resolved = path.resolve(videoDir, relativePath);
+  return resolved === videoDir || resolved.startsWith(`${videoDir}${path.sep}`)
+    ? resolved
+    : undefined;
+}
+
 function getYtDlpVersionCachePath() {
   return path.join(getBinDir(), "yt-dlp.version.json");
 }
@@ -1219,29 +1291,6 @@ function getAnalysisDir(videoId, analysisId) {
 }
 
 // --- row → object 转换 (SQLite 列 → JS 对象) ---
-
-function rowToAnalysis(r) {
-  return {
-    id: r.id,
-    videoId: r.video_id,
-    pipelineId: r.pipeline_id,
-    status: r.status || "analyzing",
-    options: r.options ? JSON.parse(r.options) : undefined,
-    providerSnapshot: r.provider_snapshot ? JSON.parse(r.provider_snapshot) : undefined,
-    result: r.result ? JSON.parse(r.result) : undefined,
-    tokenUsage: r.token_usage ? JSON.parse(r.token_usage) : undefined,
-    durationMs: r.duration_ms || undefined,
-    errorMessage: r.error_message || undefined,
-    progress: r.progress ?? undefined,
-    stage: r.stage || undefined,
-    stageIndex: r.stage_index ?? undefined,
-    message: r.message || undefined,
-    heartbeatAt: r.heartbeat_at || undefined,
-    startedAt: new Date(r.started_at).toISOString(),
-    completedAt: r.completed_at ? new Date(r.completed_at).toISOString() : undefined,
-    createdAt: new Date(r.created_at).toISOString(),
-  };
-}
 
 function rowToCollection(r) {
   return {
@@ -1441,6 +1490,10 @@ function getDb() {
       end_sec REAL DEFAULT 0,
       thumbnail_url TEXT,
       description TEXT,
+      understanding_id TEXT,
+      boundary_source TEXT,
+      description_confidence REAL,
+      evidence TEXT,
       shot_type TEXT,
       camera_movement TEXT,
       usage_tags TEXT,
@@ -1454,6 +1507,29 @@ function getDb() {
       FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_shots_video ON shots(video_id);
+
+    CREATE TABLE IF NOT EXISTS video_understandings (
+      id TEXT PRIMARY KEY,
+      video_id TEXT NOT NULL,
+      schema_version INTEGER NOT NULL,
+      pipeline_version TEXT NOT NULL,
+      source_fingerprint TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      requested_level TEXT NOT NULL,
+      completed_capabilities TEXT NOT NULL DEFAULT '[]',
+      summary TEXT,
+      language TEXT,
+      manifest_path TEXT NOT NULL,
+      duration_ms INTEGER,
+      error_message TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_video_understandings_video
+      ON video_understandings(video_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_video_understandings_reuse
+      ON video_understandings(video_id, schema_version, pipeline_version);
 
     CREATE TABLE IF NOT EXISTS studio_sessions (
       id TEXT PRIMARY KEY,
@@ -1514,6 +1590,8 @@ function getDb() {
   migrateVideoRole(db);
   migrateStudioSessionSchema(db);
   migrateShotSchema(db);
+  migrateVideoUnderstandingSchema(db);
+  migrateUnderstandingSearchSchema(db);
   migrateIdentitySchema(db);
   migrateEditPlanSchema(db);
   migrateEditFeedbackSchema(db);
@@ -1587,6 +1665,858 @@ let _shotRepository = null;
 function getShotRepository() {
   if (!_shotRepository) _shotRepository = createShotRepository(getDb());
   return _shotRepository;
+}
+
+let _analysisRepository = null;
+function getAnalysisRepository() {
+  if (!_analysisRepository) _analysisRepository = createAnalysisRepository(getDb());
+  return _analysisRepository;
+}
+
+let _videoUnderstandingRepository = null;
+function getVideoUnderstandingRepository() {
+  if (!_videoUnderstandingRepository) {
+    _videoUnderstandingRepository = createVideoUnderstandingRepository(getDb());
+  }
+  return _videoUnderstandingRepository;
+}
+
+let _understandingSearchRepository = null;
+function getUnderstandingSearchRepository() {
+  if (!_understandingSearchRepository) {
+    _understandingSearchRepository = createUnderstandingSearchRepository(getDb());
+  }
+  return _understandingSearchRepository;
+}
+
+const VIDEO_UNDERSTANDING_PIPELINE_VERSION = "video-understanding-v1";
+const activeUnderstandingTasks = new Map();
+
+function understandingLevelRank(level) {
+  return level === "editing" ? 2 : level === "semantic" ? 1 : 0;
+}
+
+function requiredUnderstandingCapabilities(level) {
+  if (level === "index") return ["media", "shots"];
+  if (level === "editing") {
+    return ["media", "shots", "transcript", "shot_descriptions", "chapters", "events"];
+  }
+  return ["media", "shots", "transcript", "shot_descriptions", "chapters"];
+}
+
+function understandingPendingLimitations(level, completedCapabilities) {
+  const completed = new Set(completedCapabilities || []);
+  const required = level === "index"
+    ? []
+    : level === "semantic"
+      ? ["transcript", "shot_descriptions", "chapters"]
+      : ["transcript", "shot_descriptions", "chapters", "events"];
+  return required
+    .filter((capability) => !completed.has(capability))
+    .map((capability) => ({
+      capability,
+      code: "CAPABILITY_NOT_YET_MATERIALIZED",
+      message: `${capability} 将由后续增量 capability 补全。`,
+    }));
+}
+
+async function hydrateVideoUnderstanding(record) {
+  if (!record) return null;
+  const artifactDir = path.dirname(record.manifestPath);
+  const [media, shotArtifact, chapters] = await Promise.all([
+    readJson(path.join(artifactDir, "media-inspection.json"), null),
+    readJson(path.join(artifactDir, "shot-boundaries.json"), null),
+    readJson(path.join(artifactDir, "chapters.json"), []),
+  ]);
+  if (!media || !shotArtifact?.shots) return null;
+  const pendingLimitations = understandingPendingLimitations(
+    record.requestedLevel,
+    record.completedCapabilities,
+  );
+  const appearances = getIdentityRepository().listAppearances(record.videoId);
+  const appearanceCountByPerson = new Map();
+  for (const appearance of appearances) {
+    if (!appearance.personId) continue;
+    appearanceCountByPerson.set(
+      appearance.personId,
+      (appearanceCountByPerson.get(appearance.personId) || 0) + 1,
+    );
+  }
+  const persons = getIdentityRepository().listPeople()
+    .filter((person) => appearanceCountByPerson.has(person.id))
+    .map((person) => ({
+      personId: person.id,
+      representativeThumbnailUrl: person.representativeThumbnailUrl,
+      appearanceCount: appearanceCountByPerson.get(person.id),
+    }));
+  return {
+    id: record.id,
+    videoId: record.videoId,
+    schemaVersion: 1,
+    pipelineVersion: record.pipelineVersion,
+    sourceFingerprint: record.sourceFingerprint,
+    status: pendingLimitations.length > 0 && record.status === "completed"
+      ? "partial"
+      : record.status,
+    requestedLevel: record.requestedLevel,
+    completedCapabilities: record.completedCapabilities,
+    durationSec: media.durationSec,
+    language: record.language,
+    summary: record.summary,
+    shots: shotArtifact.shots,
+    chapters,
+    persons,
+    limitations: [...(shotArtifact.limitations || []), ...pendingLimitations],
+    generatedAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+async function materializeUnderstandingSearch(record) {
+  let understanding = await hydrateVideoUnderstanding(record);
+  if (!understanding || understanding.requestedLevel === "index") return understanding;
+  await writeJson(
+    path.join(path.dirname(record.manifestPath), "text-projection.json"),
+    buildVideoUnderstandingText(understanding),
+  );
+  const video = getDb().prepare("SELECT title FROM videos WHERE id = ?").get(record.videoId);
+  const personNames = Object.fromEntries(
+    getIdentityRepository().listPeople().map((person) => [person.id, person.displayName || person.id]),
+  );
+  getUnderstandingSearchRepository().replaceUnderstanding(
+    understanding,
+    video?.title || "",
+    personNames,
+  );
+  const indexedRecord = record.completedCapabilities.includes("search_index")
+    ? record
+    : getVideoUnderstandingRepository().completeCapability(record.id, "search_index");
+  understanding = await hydrateVideoUnderstanding(indexedRecord);
+  return understanding;
+}
+
+function overlapRatio(left, right) {
+  const overlap = Math.max(
+    0,
+    Math.min(left.endSec, right.endSec) - Math.max(left.startSec, right.startSec),
+  );
+  const union = Math.max(left.endSec, right.endSec) - Math.min(left.startSec, right.startSec);
+  return union > 0 ? overlap / union : 0;
+}
+
+async function enrichUnderstandingFromCachedEvidence({
+  videoId,
+  understandingId,
+  artifactDir,
+  sourceStat,
+  media,
+  shots,
+  sourceFingerprint,
+  initialLimitations = [],
+  requestedLevel = "semantic",
+  personsCompleted = false,
+  ffmpeg,
+  sourcePath,
+}) {
+  const semanticStartedAt = Date.now();
+  const limitations = [...initialLimitations];
+  const completedCapabilities = [];
+  let language;
+  let transcriptSegments = [];
+  const cachedTranscriptPath = path.join(getVideoDir(videoId), "artifacts", "transcript.json");
+  const [cachedTranscript, transcriptStat] = await Promise.all([
+    readJson(cachedTranscriptPath, null),
+    fs.stat(cachedTranscriptPath).catch(() => null),
+  ]);
+  const transcriptDuration = Number(cachedTranscript?.duration) || media.durationSec;
+  const transcriptReusable = cachedTranscript
+    && transcriptStat
+    && transcriptStat.mtimeMs >= sourceStat.mtimeMs
+    && Math.abs(transcriptDuration - media.durationSec) <= 2;
+  if (transcriptReusable) {
+    const normalized = normalizeTranscriptSegments(cachedTranscript.segments || []);
+    transcriptSegments = normalized.map((segment, index) => ({
+      id: `${understandingId}:transcript:${index}`,
+      startSec: segment.start,
+      endSec: segment.end,
+      text: segment.text,
+      speakerId: segment.speakerId,
+      words: segment.words?.map((word) => ({
+        text: word.text,
+        startSec: word.start,
+        endSec: word.end,
+        confidence: word.confidence,
+        speakerId: word.speakerId,
+      })),
+    }));
+    language = cachedTranscript.language;
+    completedCapabilities.push("transcript");
+    if (
+      transcriptSegments.length
+      && transcriptSegments.every((segment) => segment.words?.length)
+    ) {
+      completedCapabilities.push("word_timing");
+    }
+    await writeJson(path.join(artifactDir, "transcript.json"), {
+      schemaVersion: 1,
+      language,
+      segments: transcriptSegments,
+      source: "whisper-cache",
+    });
+  } else if (media.hasAudio) {
+    const config = migrateConfigV1ToV2(readConfig());
+    const audioProvider = resolveAudioProvider(config);
+    if (audioProvider && ffmpeg && sourcePath) {
+      try {
+        broadcastToWindows("understanding:progress", {
+          videoId,
+          understandingId,
+          capability: "transcript",
+          progress: 0,
+          message: "生成带时间码的字幕",
+          fromCache: false,
+        });
+        const wavPath = path.join(artifactDir, "audio.wav");
+        await extractAudioWav(ffmpeg, sourcePath, wavPath, null);
+        const generated = await transcribeAudio(
+          audioProvider,
+          wavPath,
+          null,
+          (progress) => broadcastToWindows("understanding:progress", {
+            videoId,
+            understandingId,
+            capability: "transcript",
+            progress: Math.max(0, Math.min(1, Number(progress?.progress) || 0)),
+            message: "生成带时间码的字幕",
+            fromCache: false,
+          }),
+        );
+        const normalized = normalizeTranscriptSegments(generated?.segments || []);
+        transcriptSegments = normalized.map((segment, index) => ({
+          id: `${understandingId}:transcript:${index}`,
+          startSec: segment.start,
+          endSec: segment.end,
+          text: segment.text,
+          speakerId: segment.speakerId,
+          words: segment.words?.map((word) => ({
+            text: word.text,
+            startSec: word.start,
+            endSec: word.end,
+            confidence: word.confidence,
+            speakerId: word.speakerId,
+          })),
+        }));
+        language = generated?.language;
+        completedCapabilities.push("transcript");
+        if (transcriptSegments.length && transcriptSegments.every((segment) => segment.words?.length)) {
+          completedCapabilities.push("word_timing");
+        }
+        const transcriptArtifact = {
+          schemaVersion: 1,
+          language,
+          duration: media.durationSec,
+          text: transcriptSegments.map((segment) => segment.text).join(" "),
+          segments: transcriptSegments,
+          source: "asr",
+        };
+        await Promise.all([
+          writeJson(path.join(artifactDir, "transcript.json"), transcriptArtifact),
+          writeJson(cachedTranscriptPath, transcriptArtifact),
+        ]);
+      } catch (error) {
+        limitations.push({
+          capability: "transcript",
+          code: "TRANSCRIPT_GENERATION_FAILED",
+          message: `字幕生成失败：${error?.message || error}`,
+        });
+      }
+    } else {
+      limitations.push({
+        capability: "transcript",
+        code: "TRANSCRIPT_PROVIDER_UNAVAILABLE",
+        message: "未配置可用的音频识别模型。",
+      });
+    }
+  } else {
+    completedCapabilities.push("transcript");
+    limitations.push({
+      capability: "transcript",
+      code: "NO_AUDIO_TRACK",
+      message: "素材没有音轨。",
+    });
+  }
+
+  const db = getDb();
+  const legacyRow = db.prepare(`
+    SELECT id, result FROM analyses
+    WHERE video_id = ? AND status = 'completed' AND result IS NOT NULL
+    ORDER BY completed_at DESC, created_at DESC
+    LIMIT 1
+  `).get(videoId);
+  let legacyResult = null;
+  try {
+    legacyResult = legacyRow?.result ? JSON.parse(legacyRow.result) : null;
+  } catch {
+    legacyResult = null;
+  }
+  const legacyContexts = legacyResult?.report?.shotContexts || [];
+  let describedShots = shots.map((shot) => {
+    const context = legacyContexts
+      .map((candidate) => ({ candidate, ratio: overlapRatio(shot, candidate) }))
+      .filter((match) => match.ratio >= 0.6)
+      .sort((left, right) => right.ratio - left.ratio)[0]?.candidate;
+    if (!context?.shotDescription) return shot;
+    const evidenceId = `${understandingId}:shot:${shot.index}:legacy-description`;
+    return {
+      ...shot,
+      description: context.shotDescription,
+      evidence: [
+        ...shot.evidence,
+        {
+          id: evidenceId,
+          source: "legacy_analysis",
+          artifactRef: legacyRow?.id,
+          startSec: shot.startSec,
+          endSec: shot.endSec,
+        },
+      ],
+    };
+  });
+  let descriptionModelId = "legacy-analysis-adapter";
+  if (describedShots.some((shot) => !shot.description)) {
+    const config = migrateConfigV1ToV2(readConfig());
+    const provider = resolveSlotProvider(config, "simple_vision")
+      || resolveSlotProvider(config, "complex_vision");
+    if (provider?.source === "remote" && provider.baseUrl && provider.apiKeyRef && provider.model) {
+      const performanceBudget = createUnderstandingPerformanceBudget(media.durationSec, "semantic");
+      const remote = await describeMissingShots({
+        shots: describedShots,
+        provider: {
+          baseUrl: provider.baseUrl,
+          apiKey: provider.apiKeyRef,
+          model: provider.model,
+        },
+        budgetMs: Math.max(
+          1_000,
+          (performanceBudget.capabilityDeadlineMs.shot_descriptions || 30_000)
+            - (Date.now() - semanticStartedAt),
+        ),
+        // 两张一批能显著降低部分 OpenAI-compatible 视觉模型漏回最后一个 shotId 的概率；
+        // 保持两路并发后吞吐仍为每轮四张代表帧。
+        batchSize: 2,
+        concurrency: 2,
+        maximumImages: performanceBudget.maximumVisualFrames,
+        resolveImagePath: resolveUnderstandingImagePath,
+      });
+      describedShots = remote.shots;
+      limitations.push(...remote.limitations);
+      await writeJson(path.join(artifactDir, "model-usage.json"), {
+        generatedAt: new Date().toISOString(),
+        shotDescriptions: remote.modelUsage,
+      });
+      if (remote.describedCount > 0) descriptionModelId = provider.model;
+    }
+  }
+  if (describedShots.length && describedShots.every((shot) => shot.description)) {
+    completedCapabilities.push("shot_descriptions");
+  } else {
+    limitations.push({
+      capability: "shot_descriptions",
+      code: "SHOT_DESCRIPTION_PENDING",
+      message: "部分镜头仍需代表帧 + 字幕直达描述器补全。",
+    });
+  }
+  if (describedShots.some((shot) => shot.onScreenTextSegments?.length)) {
+    completedCapabilities.push("onscreen_text");
+    await writeJson(path.join(artifactDir, "onscreen-text.json"), describedShots.flatMap((shot) =>
+      (shot.onScreenTextSegments || []).map((segment) => ({ ...segment, shotId: shot.id }))
+    ));
+  }
+
+  const identityRepository = getIdentityRepository();
+  const appearances = identityRepository.listAppearances(videoId);
+  if (personsCompleted || legacyResult?.report?.personAnalysis?.status === "completed") {
+    completedCapabilities.push("persons");
+  } else {
+    limitations.push({
+      capability: "persons",
+      code: "PERSON_CLUSTERING_PENDING",
+      message: "人物聚类尚未完成。",
+    });
+  }
+  let alignedShots = alignEvidenceToShots({
+    understandingId,
+    shots: describedShots,
+    transcriptSegments,
+    personAppearances: appearances,
+  });
+  if (!alignedShots.every(fusedTextHasCompleteEvidence)) {
+    throw new Error("fusedText 存在无法回溯的 evidence 引用");
+  }
+
+  const chapters = buildDeterministicChapters(videoId, alignedShots);
+  completedCapabilities.push("chapters");
+
+  if (requestedLevel === "editing") {
+    const events = deriveEventSegments(alignedShots);
+    alignedShots = events.shots;
+    limitations.push(...events.limitations);
+    completedCapabilities.push("events");
+    const speakerTracks = identityRepository.listSpeakerTracks(videoId);
+    if (!media.hasAudio || speakerTracks.length > 0) {
+      completedCapabilities.push("speakers");
+    } else {
+      limitations.push({
+        capability: "speakers",
+        code: "SPEAKER_DIARIZATION_PENDING",
+        message: "当前没有可复用的说话人轨迹，剪辑候选将仅使用字幕时间。",
+      });
+    }
+    await Promise.all([
+      writeJson(path.join(artifactDir, "events.json"), alignedShots.map((shot) => ({
+        shotId: shot.id,
+        events: shot.eventSegments || [],
+      }))),
+      writeJson(path.join(artifactDir, "speakers.json"), speakerTracks),
+    ]);
+  }
+
+  const generatedAt = new Date().toISOString();
+  await Promise.all([
+    writeJson(path.join(artifactDir, "shot-descriptions.json"), alignedShots.map((shot) => ({
+      shotId: shot.id,
+      description: shot.description,
+      confidence: shot.descriptionConfidence,
+    }))),
+    writeJson(path.join(artifactDir, "fused-text.json"), alignedShots.map((shot) => ({
+      shotId: shot.id,
+      fusedText: shot.fusedText,
+    }))),
+    writeJson(path.join(artifactDir, "chapters.json"), chapters),
+    writeJson(path.join(artifactDir, "shot-boundaries.json"), {
+      shots: alignedShots,
+      limitations,
+    }),
+  ]);
+  const manifestPath = path.join(artifactDir, "manifest.json");
+  let manifest = await readJson(manifestPath, null);
+  for (const capability of completedCapabilities) {
+    if (!manifest || capability === "word_timing") continue;
+    const artifactPath = capability === "transcript"
+      ? path.join(artifactDir, "transcript.json")
+      : capability === "shot_descriptions"
+        ? path.join(artifactDir, "shot-descriptions.json")
+      : capability === "onscreen_text"
+          ? path.join(artifactDir, "onscreen-text.json")
+        : capability === "persons"
+          ? path.join(artifactDir, "persons.json")
+        : capability === "events"
+          ? path.join(artifactDir, "events.json")
+        : capability === "speakers"
+          ? path.join(artifactDir, "speakers.json")
+        : capability === "chapters"
+          ? path.join(artifactDir, "chapters.json")
+        : path.join(artifactDir, "fused-text.json");
+    manifest = mergeCapabilityArtifact(manifest, {
+      capability,
+      version: "1",
+      cacheKey: createCapabilityCacheKey({
+        sourceFingerprint,
+        capability,
+        capabilityVersion: "1",
+        modelId: capability === "shot_descriptions" ? descriptionModelId : undefined,
+      }),
+      path: artifactPath,
+      status: "completed",
+      generatedAt,
+    });
+  }
+  if (manifest) await writeJson(manifestPath, manifest);
+  return { shots: alignedShots, limitations, completedCapabilities, language };
+}
+
+async function ensureUnderstandingPersonEvidence({
+  videoId,
+  understandingId,
+  shots,
+  ffmpeg,
+  inputPath,
+  artifactDir,
+  force = false,
+}) {
+  const cached = await readJson(path.join(artifactDir, "persons.json"), null);
+  if (!force && cached?.status === "completed") return true;
+  if (!force && getIdentityRepository().listAppearances(videoId).length > 0) return true;
+  try {
+    const daemonClient = require("./daemon-client.cjs");
+    const [yunet, sface] = await Promise.all([
+      daemonClient.getModelStatus("yunet"),
+      daemonClient.getModelStatus("sface"),
+    ]);
+    if (!yunet?.ready || !sface?.ready) return false;
+    const result = await runLocalPersonAppearanceAnalysis({
+      videoId,
+      analysisId: understandingId,
+      shots: shots.map((shot) => ({
+        id: shot.id,
+        videoId,
+        assetProjectId: videoId,
+        shotIndex: shot.index + 1,
+        startSec: shot.startSec,
+        endSec: shot.endSec,
+        description: shot.description || "",
+        usageTags: [],
+      })),
+      ffmpeg,
+      inputPath,
+      artifactDir,
+      handle: null,
+      send: (progress, stage, message) => broadcastToWindows("understanding:progress", {
+        videoId,
+        understandingId,
+        capability: "persons",
+        progress: Math.max(0, Math.min(1, Number(progress) / 100)),
+        message: `${stage} · ${message}`,
+        fromCache: false,
+      }),
+    });
+    await writeJson(path.join(artifactDir, "persons.json"), result);
+    return result.status === "completed";
+  } catch (error) {
+    log.warn("understanding:persons", `人物 capability 降级: ${error?.message || error}`);
+    return false;
+  }
+}
+
+async function ensureVideoUnderstanding({ videoId, level = "semantic", forceCapabilities = [] } = {}) {
+  if (!videoId) throw new Error("ensureVideoUnderstanding 需要 videoId");
+  if (!["index", "semantic", "editing"].includes(level)) {
+    throw new Error(`不支持的 understanding level: ${level}`);
+  }
+  const inFlight = activeUnderstandingTasks.get(videoId);
+  if (inFlight) {
+    const result = await inFlight;
+    if (understandingLevelRank(level) > understandingLevelRank(result.requestedLevel)) {
+      activeUnderstandingTasks.delete(videoId);
+      return ensureVideoUnderstanding({ videoId, level, forceCapabilities });
+    }
+    return result;
+  }
+
+  const task = (async () => {
+    const db = getDb();
+    const row = db.prepare("SELECT * FROM videos WHERE id = ?").get(videoId);
+    if (!row) throw new Error(`视频 ${videoId} 不存在`);
+    const sourcePath = row.local_path;
+    if (!sourcePath || !fsSync.existsSync(sourcePath)) {
+      throw new Error("视频本地文件不存在，无法建立理解索引");
+    }
+    const sourceStat = await fs.stat(sourcePath);
+    const fingerprint = { size: sourceStat.size, mtimeMs: sourceStat.mtimeMs };
+    const repository = getVideoUnderstandingRepository();
+    const latest = repository.getLatest(videoId);
+    const forceIndex = forceCapabilities.includes("media") || forceCapabilities.includes("shots");
+    const cacheMatches = latest
+      && latest.pipelineVersion === VIDEO_UNDERSTANDING_PIPELINE_VERSION
+      && latest.sourceFingerprint.size === fingerprint.size
+      && latest.sourceFingerprint.mtimeMs === fingerprint.mtimeMs
+      && latest.completedCapabilities.includes("media")
+      && latest.completedCapabilities.includes("shots")
+      && fsSync.existsSync(latest.manifestPath);
+    if (cacheMatches && !forceIndex) {
+      const record = understandingLevelRank(level) > understandingLevelRank(latest.requestedLevel)
+        ? repository.patch(latest.id, { requestedLevel: level })
+        : latest;
+      const cached = await hydrateVideoUnderstanding(record);
+      if (cached) {
+        const semanticRequired = requiredUnderstandingCapabilities(level)
+          .filter((capability) => capability !== "media" && capability !== "shots");
+        const needsSemantic = level !== "index"
+          && semanticRequired.some((capability) =>
+            !record.completedCapabilities.includes(capability)
+            || forceCapabilities.includes(capability));
+        if (!needsSemantic) return materializeUnderstandingSearch(record);
+        const cachedMedia = await readJson(
+          path.join(path.dirname(record.manifestPath), "media-inspection.json"),
+          { durationSec: cached.durationSec, hasAudio: true },
+        );
+        const ffmpeg = await commandPath("ffmpeg");
+        const personsCompleted = ffmpeg ? await ensureUnderstandingPersonEvidence({
+          videoId,
+          understandingId: record.id,
+          shots: cached.shots,
+          ffmpeg,
+          inputPath: sourcePath,
+          artifactDir: path.dirname(record.manifestPath),
+          force: forceCapabilities.includes("persons"),
+        }) : false;
+        const semantic = await enrichUnderstandingFromCachedEvidence({
+          videoId,
+          understandingId: record.id,
+          artifactDir: path.dirname(record.manifestPath),
+          sourceStat,
+          media: cachedMedia,
+          shots: cached.shots,
+          sourceFingerprint: record.sourceFingerprint,
+          initialLimitations: cached.limitations.filter((limitation) =>
+            limitation.code !== "CAPABILITY_NOT_YET_MATERIALIZED"
+            && !["transcript", "shot_descriptions", "persons", "chapters", "events", "speakers"]
+              .includes(limitation.capability)
+          ),
+          requestedLevel: level,
+          personsCompleted,
+          ffmpeg,
+          sourcePath,
+        });
+        const completedCapabilities = [...new Set([
+          ...record.completedCapabilities,
+          ...semantic.completedCapabilities,
+        ])];
+        getShotRepository().replaceForVideo(
+          videoId,
+          semantic.shots.map((shot) => ({
+            id: shot.id,
+            videoId,
+            assetProjectId: videoId,
+            shotIndex: shot.index + 1,
+            startSec: shot.startSec,
+            endSec: shot.endSec,
+            thumbnailUrl: shot.keyframes[0]?.thumbnailUrl,
+            description: shot.description || "",
+            understandingId: record.id,
+            boundarySource: shot.boundarySource,
+            descriptionConfidence: shot.descriptionConfidence,
+            evidence: shot.evidence,
+            fusedText: shot.fusedText,
+            usageTags: [],
+            subtitleText: shot.transcriptSegments.map((segment) => segment.text).join(" ") || undefined,
+            subtitleSegments: shot.transcriptSegments,
+            transcriptGranularity: shot.transcriptSegments.some((segment) => segment.words?.length)
+              ? "word"
+              : shot.transcriptSegments.length ? "segment" : undefined,
+          })),
+          { preserveFavorites: true },
+        );
+        const semanticComplete = semanticRequired.every((capability) =>
+          completedCapabilities.includes(capability)
+        );
+        const updated = repository.patch(record.id, {
+          status: semanticComplete ? "completed" : "partial",
+          completedCapabilities,
+          language: semantic.language,
+        });
+        return materializeUnderstandingSearch(updated);
+      }
+    }
+
+    const understandingId = `understanding-${_crypto.randomUUID()}`;
+    const artifactDir = path.join(getVideoDir(videoId), "understandings", understandingId);
+    const manifestPath = path.join(artifactDir, "manifest.json");
+    repository.create({
+      id: understandingId,
+      videoId,
+      pipelineVersion: VIDEO_UNDERSTANDING_PIPELINE_VERSION,
+      sourceFingerprint: fingerprint,
+      requestedLevel: level,
+      manifestPath,
+      status: "running",
+    });
+    const startedAt = Date.now();
+    try {
+      const [ffmpeg, ffprobe] = await Promise.all([
+        commandPath("ffmpeg"),
+        commandPath("ffprobe"),
+      ]);
+      if (!ffmpeg || !ffprobe) throw new Error("FFmpeg 或 ffprobe 不可用");
+      const inspected = await inspectVideo(sourcePath);
+      const analysisProxy = await ensureAnalysisProxyForSource({
+        ffmpeg,
+        sourcePath,
+        sourceInfo: inspected,
+        cacheRoot: path.join(getVideoDir(videoId), "analysis-proxy"),
+      });
+      const result = await runIndexCapability({
+        videoId,
+        understandingId,
+        pipelineVersion: VIDEO_UNDERSTANDING_PIPELINE_VERSION,
+        sourcePath,
+        analysisInputPath: analysisProxy.inputPath,
+        artifactDir,
+        ffmpegPath: ffmpeg,
+        ffprobePath: ffprobe,
+        toMediaUrl: (absolutePath) => createVideoMediaUrl(videoId, absolutePath),
+        onProgress: (progress) => broadcastToWindows("understanding:progress", {
+          videoId,
+          understandingId,
+          capability: progress.capability,
+          progress: progress.progress,
+          message: progress.message,
+          fromCache: false,
+        }),
+      });
+      const indexComplete = result.shots.length > 0
+        && result.shots.every((shot) => shot.keyframes.length > 0);
+      let canonicalShots = result.shots;
+      let completedCapabilities = indexComplete ? ["media", "shots"] : ["media"];
+      let language;
+      if (level !== "index") {
+        const personsCompleted = await ensureUnderstandingPersonEvidence({
+          videoId,
+          understandingId,
+          shots: canonicalShots,
+          ffmpeg,
+          inputPath: analysisProxy.inputPath,
+          artifactDir,
+          force: forceCapabilities.includes("persons"),
+        });
+        const semantic = await enrichUnderstandingFromCachedEvidence({
+          videoId,
+          understandingId,
+          artifactDir,
+          sourceStat,
+          media: result.media,
+          shots: canonicalShots,
+          sourceFingerprint: result.sourceFingerprint,
+          initialLimitations: result.limitations,
+          requestedLevel: level,
+          personsCompleted,
+          ffmpeg,
+          sourcePath,
+        });
+        canonicalShots = semantic.shots;
+        language = semantic.language;
+        completedCapabilities = [...new Set([
+          ...completedCapabilities,
+          ...semantic.completedCapabilities,
+        ])];
+      }
+      getShotRepository().replaceForVideo(
+        videoId,
+        canonicalShots.map((shot) => ({
+          id: shot.id,
+          videoId,
+          assetProjectId: videoId,
+          shotIndex: shot.index + 1,
+          startSec: shot.startSec,
+          endSec: shot.endSec,
+          thumbnailUrl: shot.keyframes[0]?.thumbnailUrl,
+          description: shot.description || "",
+          understandingId,
+          boundarySource: shot.boundarySource,
+          descriptionConfidence: shot.descriptionConfidence,
+          evidence: shot.evidence,
+          fusedText: shot.fusedText,
+          usageTags: [],
+          isFavorite: false,
+          subtitleText: shot.transcriptSegments.map((segment) => segment.text).join(" ") || undefined,
+          subtitleSegments: shot.transcriptSegments,
+          transcriptGranularity: shot.transcriptSegments.some((segment) => segment.words?.length)
+            ? "word"
+            : shot.transcriptSegments.length ? "segment" : undefined,
+          createdAt: new Date().toISOString(),
+        })),
+        { preserveFavorites: true },
+      );
+      const requiredCapabilities = requiredUnderstandingCapabilities(level);
+      const levelComplete = requiredCapabilities.every((capability) =>
+        completedCapabilities.includes(capability)
+      );
+      const record = repository.patch(understandingId, {
+        status: levelComplete ? "completed" : "partial",
+        completedCapabilities,
+        durationMs: Date.now() - startedAt,
+        manifestPath: result.manifestPath,
+        language,
+        errorMessage: undefined,
+      });
+      return materializeUnderstandingSearch(record);
+    } catch (error) {
+      repository.markFailed(understandingId, error?.message || String(error));
+      throw error;
+    }
+  })();
+
+  activeUnderstandingTasks.set(videoId, task);
+  try {
+    return await task;
+  } finally {
+    activeUnderstandingTasks.delete(videoId);
+  }
+}
+
+async function getVideoUnderstanding(videoId) {
+  if (!videoId) throw new Error("getVideoUnderstanding 需要 videoId");
+  const latest = getVideoUnderstandingRepository().getLatest(videoId);
+  const canonical = await hydrateVideoUnderstanding(latest);
+  if (canonical) return canonical;
+
+  const db = getDb();
+  const videoRow = db.prepare("SELECT * FROM videos WHERE id = ?").get(videoId);
+  if (!videoRow) return null;
+  const analysisRow = db.prepare(`
+    SELECT * FROM analyses
+    WHERE video_id = ? AND status = 'completed' AND result IS NOT NULL
+    ORDER BY completed_at DESC, created_at DESC
+    LIMIT 1
+  `).get(videoId);
+  if (!analysisRow?.result) return null;
+  let result;
+  try {
+    result = JSON.parse(analysisRow.result);
+  } catch {
+    return null;
+  }
+  const sourcePath = videoRow.local_path;
+  const sourceStat = sourcePath
+    ? await fs.stat(sourcePath).catch(() => null)
+    : null;
+  const identityRepository = getIdentityRepository();
+  const appearances = identityRepository.listAppearances(videoId);
+  const personIds = new Set(appearances.map((appearance) => appearance.personId).filter(Boolean));
+  const people = identityRepository.listPeople()
+    .filter((person) => personIds.has(person.id))
+    .map((person) => ({
+      personId: person.id,
+      representativeThumbnailUrl: person.representativeThumbnailUrl,
+      appearanceCount: appearances.filter((appearance) => appearance.personId === person.id).length,
+    }));
+  return adaptLegacyAnalysisToUnderstanding({
+    analysisId: analysisRow.id,
+    videoId,
+    durationSec: Number(videoRow.duration_sec) || 0,
+    sourceFingerprint: {
+      size: sourceStat?.size || 0,
+      mtimeMs: sourceStat?.mtimeMs || 0,
+    },
+    report: result.report || {},
+    nodes: result.nodes || [],
+    personAppearances: appearances,
+    persons: people,
+    pipelineVersion: result.report?.pipelineVersion || "legacy-analysis-v1",
+    generatedAt: analysisRow.completed_at
+      ? new Date(analysisRow.completed_at).toISOString()
+      : new Date(analysisRow.created_at).toISOString(),
+  });
+}
+
+async function ensureVideoUnderstandingsForEditing(videoIds, concurrency = 2) {
+  const queue = [...new Set((videoIds || []).map(String).filter(Boolean))];
+  let cursor = 0;
+  const results = [];
+  const worker = async () => {
+    while (cursor < queue.length) {
+      const index = cursor++;
+      results[index] = await ensureVideoUnderstanding({
+        videoId: queue[index],
+        level: "editing",
+      });
+    }
+  };
+  await Promise.all(Array.from(
+    { length: Math.min(Math.max(1, concurrency), queue.length) },
+    () => worker(),
+  ));
+  return results;
 }
 
 let _identityRepository = null;
@@ -1727,7 +2657,7 @@ async function appendPersistErrorLog(projectId, where, err) {
   try {
     const dir = getVideoDir(projectId);
     await fs.mkdir(dir, { recursive: true });
-    const msg = err?.stack || err?.message || String(err);
+    const msg = redactSensitiveText(err?.stack || err?.message || String(err));
     await fs.appendFile(
       path.join(dir, "persist-error.log"),
       `[${new Date().toISOString()}] [${where}] ${msg}\n\n`,
@@ -2211,11 +3141,11 @@ function migrateConfigV1ToV2(raw) {
       audioProvider = findProvider("builtin-local-whisper");
     }
 
+    const defaultLocalSlot = { providerId: "builtin-local-llama", modelId: cfg.lastLlamaModelKey || DEFAULT_VISION_MODEL_KEY };
     const complexVisionSlot = videoProvider
       ? { providerId: videoProvider.id, modelId: videoProvider.models[0]?.id }
-      : null;
-    const lastLlamaKey = cfg.lastLlamaModelKey || DEFAULT_VISION_MODEL_KEY;
-    const simpleVisionSlot = { providerId: "builtin-local-llama", modelId: lastLlamaKey };
+      : defaultLocalSlot;
+    const simpleVisionSlot = defaultLocalSlot;
 
     taskSlots.complex_vision = complexVisionSlot;
     taskSlots.simple_vision = simpleVisionSlot;
@@ -4069,6 +4999,15 @@ function attachShotEvidenceToNodes(nodes, shots, projectId) {
       }
     }
     if (!best) continue;
+    if (best.id) node.shotId = best.id;
+    const bestEvent = (best.eventSegments || [])
+      .map((event, index) => ({
+        event,
+        index,
+        overlap: Math.max(0, Math.min(event.endSec, ne) - Math.max(event.startSec, ns)),
+      }))
+      .sort((left, right) => right.overlap - left.overlap)[0];
+    if (bestEvent?.overlap > 0 && best.id) node.eventId = `${best.id}:event:${bestEvent.index}`;
 
     const toFrameCtx = (f) => ({
       thumbnailUrl: createVideoMediaUrl(projectId, f.framePath),
@@ -5506,6 +6445,7 @@ async function callOpenAICompatible(provider, project, frames, transcript, scene
   if (provider.source === "local_llama") {
     preacquiredSlot = await llamaManager.acquire(provider.model, {
       signal: handle?.abortController?.signal,
+      onProgress: (progress) => sendProgress?.(0, 0, "runtime", progress),
     });
     effectiveProvider = {
       ...provider,
@@ -5789,7 +6729,7 @@ async function warmupLocalWhisperCpp(audioProvider) {
   return { modelId, elapsedMs: Date.now() - t0 };
 }
 
-async function analyzeProject(event, { project, provider: _legacyProvider, audioProvider: _legacyAudio, options, slotOverrides, resumeAnalysisId }) {
+async function analyzeProject(event, { project, provider: _legacyProvider, audioProvider: _legacyAudio, options, slotOverrides, resumeAnalysisId, understanding }) {
   // 只拦截同管线类型的重复分析，不同管线可以并行
   if (isTaskActiveForVideo(project.id, "builtin-pipeline")) {
     const stale = getTaskForVideo(project.id);
@@ -6172,10 +7112,22 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
       send(4, "生成分析代理", "源素材可直接分析，无需生成代理。");
     }
 
-    // 本地初筛预检(始终重新评估,不从 checkpoint 恢复)
+    const canonicalFrames = (understanding?.shots || []).flatMap((shot) => {
+      const framePath = shot.evidence?.find((item) => item.source === "ffmpeg_scene" && item.artifactRef)?.artifactRef;
+      if (!framePath || !fsSync.existsSync(framePath)) return [];
+      return [{
+        index: shot.index,
+        framePath,
+        midSec: shot.keyframes?.[0]?.timeSec ?? (shot.startSec + shot.endSec) / 2,
+        startSec: shot.startSec,
+        endSec: shot.endSec,
+      }];
+    });
+
+    // 本地初筛预检(已有 canonical 代表帧与描述时不重复运行)
     let localPrefilterReady = false;
     let prefilterModelKey = null;
-    {
+    if (canonicalFrames.length === 0) {
       const preferredModel = prefilterProvider?.source === "local_llama"
         ? prefilterProvider.model
         : null;
@@ -6212,7 +7164,15 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
       && savedManifest.analysisProxyCacheKey === analysisProxy.descriptor.cacheKey;
 
     let inspected, scenes, plan, finalCount, candidateCount, inputFileSize;
-    if (manifestValid) {
+    if (canonicalFrames.length > 0) {
+      inspected = sourceInspected;
+      scenes = understanding.shots.slice(1).map((shot) => shot.startSec);
+      inputFileSize = analysisProxy.descriptor.sourceFingerprint.size;
+      finalCount = canonicalFrames.length;
+      candidateCount = canonicalFrames.length;
+      plan = canonicalFrames.map((frame) => ({ sec: frame.midSec, startSec: frame.startSec, endSec: frame.endSec }));
+      send(5, "检测镜头切换", `复用理解底座的 ${understanding.shots.length} 个镜头边界。`, { fromCache: true });
+    } else if (manifestValid) {
       send(3, "读取视频信息", "已有可复用的检测结果，跳过。", { fromCache: true });
       send(5, "检测镜头切换", `${savedManifest.scenes.length} 个镜头 · 计划抽 ${savedManifest.candidateFrameCount || savedManifest.plan.length} 帧，复用缓存。`, { fromCache: true });
       inspected = {
@@ -6336,7 +7296,11 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
       && savedFrames.analysisProxyCacheKey === analysisProxy.descriptor.cacheKey
       && savedFrames.frames.every((f) => fsSync.existsSync(f.framePath));
     let candidateFrames, skipped;
-    if (framesValid) {
+    if (canonicalFrames.length > 0) {
+      candidateFrames = canonicalFrames;
+      skipped = 0;
+      send(14, "挑选关键画面", `复用理解底座的 ${candidateFrames.length} 张代表帧。`, { fromCache: true });
+    } else if (framesValid) {
       send(9, "挑选关键画面", `复用 ${savedFrames.frames.length} 张关键画面，跳过抽帧。`, { fromCache: true });
       candidateFrames = savedFrames.frames;
       skipped = savedFrames.skipped || 0;
@@ -6440,7 +7404,7 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
     // 预算内均匀覆盖镜头: 优先每镜头 1 帧, 剩余预算给长镜头多帧。
     let frames = candidateFrames;
     let prefilterStats = null;
-    if (localPrefilterReady && candidateFrames.length > 0) {
+    if (!understanding && localPrefilterReady && candidateFrames.length > 0) {
       try {
         const pfBudgetSec = prefilterBudgetSec(inspected.durationSec || project.durationSec || 1, options);
         const prefilterCap = Math.floor((pfBudgetSec * 1000) / PREFILTER_PER_FRAME_MS);
@@ -6591,7 +7555,19 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
     }
 
     // --- Checkpoint Phase 3: 音频转录 ---
-    let transcript = null;
+    let transcript = understanding?.completedCapabilities?.includes("transcript") ? {
+      schemaVersion: "v2",
+      language: understanding.language,
+      text: understanding.shots.flatMap((shot) => shot.transcriptSegments).map((segment) => segment.text).join(" "),
+      segments: understanding.shots.flatMap((shot) => shot.transcriptSegments).map((segment) => ({
+        start: segment.startSec,
+        end: segment.endSec,
+        text: segment.text,
+        speakerId: segment.speakerId,
+        words: segment.words?.map((word) => ({ ...word, start: word.startSec, end: word.endSec })),
+      })),
+      duration: understanding.durationSec,
+    } : null;
     let transcriptError = null;
     const transcriptPath = path.join(artifactDir, "transcript.json");
     const wavPath = path.join(artifactDir, "audio.wav");
@@ -6671,7 +7647,7 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
     }
 
     let speakerAnalysis = null;
-    if (inspected.hasAudio) {
+    if (inspected.hasAudio && !understanding?.completedCapabilities?.includes("speakers")) {
       try {
         ensureNotCancelled(handle);
         if (!fsSync.existsSync(wavPath)) {
@@ -6832,10 +7808,46 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
     // 金字塔管线 (PR2): 镜头合并 + 全局聚合, 输出 shotContexts/globalSummary 给主分析。
     // medium_text 不可用时整段跳过, 走 detectGenreLightweight 兜底; 失败一律降级不阻断。
     let shots = buildShotsFromFrames(frames, scenes, projectMeta.durationSec || project.durationSec || 1, transcript?.segments);
-    let shotContexts = null;
+    let shotContexts = understanding?.shots?.map((shot) => {
+      const framePath = shot.evidence?.find((item) => item.source === "ffmpeg_scene" && item.artifactRef)?.artifactRef;
+      const frames = shot.keyframes.map((frame) => ({
+        thumbnailUrl: frame.thumbnailUrl,
+        framePath,
+        midSec: frame.timeSec,
+      }));
+      return {
+        shotId: shot.id,
+        shotIndex: shot.index,
+        startSec: shot.startSec,
+        endSec: shot.endSec,
+        shotDescription: shot.description || "",
+        representativeFrames: frames,
+        frames,
+        subtitleSegments: shot.transcriptSegments.map((segment) => ({
+          start: segment.startSec, end: segment.endSec, text: segment.text,
+        })),
+        subtitleText: shot.transcriptSegments.map((segment) => segment.text).join(" ") || undefined,
+        framesInShot: frames.length,
+      };
+    }) || null;
+    if (understanding?.shots?.length) {
+      shots = understanding.shots.map((shot) => ({
+        id: shot.id,
+        shotIndex: shot.index,
+        startSec: shot.startSec,
+        endSec: shot.endSec,
+        shotDescription: shot.description || "",
+        subtitleText: shot.transcriptSegments.map((segment) => segment.text).join(" "),
+        subtitleSegments: shot.transcriptSegments.map((segment) => ({
+          start: segment.startSec, end: segment.endSec, text: segment.text,
+        })),
+        frames: canonicalFrames.filter((frame) => frame.index === shot.index),
+        eventSegments: shot.eventSegments || [],
+      }));
+    }
     let globalContext = null;
     const canUseMedium =
-      mediumTextProvider?.apiKeyRef &&
+      !understanding && mediumTextProvider?.apiKeyRef &&
       mediumTextProvider?.baseUrl &&
       mediumTextProvider?.model &&
       shots.length > 0;
@@ -7090,7 +8102,7 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
         description: shot.shotDescription || `镜头 ${index + 1}`,
         usageTags: [],
       }));
-    const personStage = personAnalysisShots.length > 0
+    const personStage = personAnalysisShots.length > 0 && !understanding?.completedCapabilities?.includes("persons")
       ? startParallelStage({
         stage: "人物分析",
         timings,
@@ -7245,6 +8257,15 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
                 );
               } else if (phase === "audit") {
                 send(pct("主分析(审计)", 0), "主分析(审计)", "全部分段拉片完成, 跑方法论审计与全局报告…");
+              } else if (phase === "runtime") {
+                const percent = Number(chunk?.pct ?? chunk?.percent);
+                const suffix = Number.isFinite(percent) && percent > 0 ? ` · ${Math.round(percent)}%` : "";
+                const scopeLabel = chunk?.scope === "binary" ? "本地推理引擎" : "本地模型";
+                send(
+                  pct("模型分析画面", 0),
+                  "准备本地模型",
+                  `${chunk?.message || `正在准备${scopeLabel}`}${suffix}`,
+                );
               }
             },
           ),
@@ -7476,9 +8497,15 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
       }
     }
 
+    const canonicalUnderstanding = getVideoUnderstandingRepository().getLatest(project.id);
+    const hasCanonicalShots = canonicalUnderstanding
+      && canonicalUnderstanding.status !== "failed"
+      && canonicalUnderstanding.completedCapabilities.includes("shots");
     const syncedShots = mainAnalysisFailed
       ? []
-      : buildShotsFromAnalysis(project.id, { nodes, report });
+      : hasCanonicalShots
+        ? getShotRepository().list(project.id)
+        : buildShotsFromAnalysis(project.id, { nodes, report });
     if (personStage) {
       if (!personStage.settled && !mainAnalysisFailed) {
         send(98, "等待人物分析", "主分析已完成，正在等待后台人物分析。");
@@ -8551,6 +9578,83 @@ app.whenReady().then(async () => {
     return { ok: true };
   });
 
+  ipcMain.handle("feedback:exportBeta", withIpcErrorBoundary(async (_event, input = {}) => {
+    const description = String(input.description || "").trim();
+    if (description.length < 10) throw new Error("反馈内容至少需要 10 个字");
+    const category = ["problem", "suggestion", "experience"].includes(input.category)
+      ? input.category
+      : "experience";
+    const date = new Date().toISOString().replace(/[:.]/g, "-");
+    const selected = await dialog.showSaveDialog({
+      title: "导出 Beta 反馈包",
+      defaultPath: path.join(app.getPath("documents"), `ClipIQ-Beta-Feedback-${date}.json`),
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    });
+    if (selected.canceled || !selected.filePath) return { ok: true, cancelled: true };
+
+    const samplesPath = path.join(app.getPath("userData"), "eta-samples.jsonl");
+    const samples = [];
+    try {
+      const raw = await fs.readFile(samplesPath, "utf-8");
+      for (const line of raw.trim().split("\n").filter(Boolean)) {
+        try { samples.push(JSON.parse(line)); } catch { /* ignore malformed history */ }
+      }
+    } catch (error) {
+      if (error?.code !== "ENOENT") log.warn("feedback", `读取诊断摘要失败: ${error?.message || error}`);
+    }
+    const bundle = buildBetaFeedbackBundle(
+      { category, description, contact: input.contact },
+      {
+        appVersion: app.getVersion(),
+        platform: process.platform,
+        arch: process.arch,
+        electronVersion: process.versions.electron || "unknown",
+        samples,
+        sanitize: redactSensitiveValue,
+      },
+    );
+    await fs.writeFile(selected.filePath, `${JSON.stringify(bundle, null, 2)}\n`, "utf-8");
+    shell.showItemInFolder(selected.filePath);
+    return { ok: true, filePath: selected.filePath };
+  }, {
+    code: "BETA_FEEDBACK_EXPORT_FAILED",
+    userAction: "检查保存目录权限后重试",
+    sanitize: redactSensitiveText,
+  }));
+
+  ipcMain.handle("data:createBackup", withIpcErrorBoundary(async () => {
+    const selected = await dialog.showOpenDialog({
+      title: "选择 ClipIQ 备份保存位置",
+      properties: ["openDirectory", "createDirectory"],
+    });
+    if (selected.canceled || !selected.filePaths[0]) return { ok: true, cancelled: true };
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const backupPath = path.join(selected.filePaths[0], `ClipIQ-Backup-${stamp}`);
+    await fs.mkdir(backupPath, { recursive: false });
+    const dbBackupPath = path.join(backupPath, "data.db");
+    const escapedDbBackupPath = dbBackupPath.replace(/'/g, "''");
+    getDb().exec(`VACUUM INTO '${escapedDbBackupPath}'`);
+
+    const configPath = path.join(app.getPath("userData"), "config.json");
+    await fs.copyFile(configPath, path.join(backupPath, "config.json")).catch((error) => {
+      if (error?.code !== "ENOENT") throw error;
+    });
+    await fs.writeFile(path.join(backupPath, "manifest.json"), `${JSON.stringify({
+      schemaVersion: 1,
+      createdAt: new Date().toISOString(),
+      appVersion: app.getVersion(),
+      contents: ["data.db", "config.json"],
+      mediaIncluded: false,
+      note: "视频和分析 artifact 仍保留在原 userData/videos 目录；API Key 密文受当前操作系统账户保护。",
+    }, null, 2)}\n`, "utf-8");
+    shell.openPath(backupPath);
+    return { ok: true, backupPath };
+  }, {
+    code: "DATA_BACKUP_FAILED",
+    userAction: "选择可写目录并确认磁盘空间后重试",
+    sanitize: redactSensitiveText,
+  }));
+
   ipcMain.handle("config:save", async (_event, config) => {
     // 落盘前再过一次 migrate,保证 builtin 永远存在 + schema 永远是 v2
     // 合并磁盘上的 lastLlamaModelKey / localModelOverrides 等 renderer 可能不持有的字段,
@@ -8658,56 +9762,62 @@ app.whenReady().then(async () => {
   });
 
   // --- analyses (1:N per video, result 统一列) ---
-  ipcMain.handle("analyses:list", async (_event, videoId) => {
-    const db = getDb();
-    const rows = db.prepare(
-      "SELECT id, video_id, pipeline_id, status, options, provider_snapshot, result, token_usage, duration_ms, error_message, progress, stage, stage_index, message, heartbeat_at, started_at, completed_at, created_at FROM analyses WHERE video_id = ? ORDER BY created_at DESC"
-    ).all(videoId);
-    return rows.map(rowToAnalysis);
-  });
+  ipcMain.handle("analyses:list", withIpcErrorBoundary(async (_event, videoId) => {
+    return getAnalysisRepository().list(videoId);
+  }, { code: "ANALYSIS_LIST_FAILED", userAction: "重试", sanitize: redactSensitiveText }));
 
   // 一次性列出全部分析 — 前端用单个 useQuery(["analyses"]) 订阅,避免 N+1 + 让 invalidate 真正生效。
-  // 含 result(账号摘要 / 报告页 inline 读它);本地 IPC 无网络成本,可接受整表重传。
-  ipcMain.handle("analyses:listAll", async () => {
-    const db = getDb();
-    const rows = db.prepare(
-      "SELECT id, video_id, pipeline_id, status, options, provider_snapshot, result, token_usage, duration_ms, error_message, progress, stage, stage_index, message, heartbeat_at, started_at, completed_at, created_at FROM analyses ORDER BY created_at DESC"
-    ).all();
-    return rows.map(rowToAnalysis);
-  });
+  // 只返回列表摘要；完整 result 由 analyses:get 按需冷加载，避免启动时解析全部历史节点/字幕/帧。
+  ipcMain.handle("analyses:listAll", withIpcErrorBoundary(async () => {
+    return getAnalysisRepository().list();
+  }, { code: "ANALYSIS_LIST_FAILED", userAction: "重试", sanitize: redactSensitiveText }));
 
-  ipcMain.handle("analyses:get", async (_event, analysisId) => {
-    const db = getDb();
-    const row = db.prepare("SELECT * FROM analyses WHERE id = ?").get(analysisId);
-    return row ? rowToAnalysis(row) : null;
-  });
+  ipcMain.handle("analyses:get", withIpcErrorBoundary(async (_event, analysisId) => {
+    return getAnalysisRepository().get(analysisId);
+  }, { code: "ANALYSIS_GET_FAILED", userAction: "重试", sanitize: redactSensitiveText }));
 
-  ipcMain.handle("analyses:delete", async (_event, analysisId) => {
-    const db = getDb();
-    const row = db.prepare("SELECT video_id FROM analyses WHERE id = ?").get(analysisId);
-    if (row) {
-      db.prepare("DELETE FROM analyses WHERE id = ?").run(analysisId);
-      try { await fs.rm(getAnalysisDir(row.video_id, analysisId), { recursive: true, force: true }); } catch { /* best-effort */ }
+  ipcMain.handle("analyses:delete", withIpcErrorBoundary(async (_event, analysisId) => {
+    const deleted = getAnalysisRepository().delete(analysisId);
+    if (deleted.videoId) {
+      try { await fs.rm(getAnalysisDir(deleted.videoId, analysisId), { recursive: true, force: true }); } catch { /* best-effort */ }
     }
     return { ok: true };
+  }, { code: "ANALYSIS_DELETE_FAILED", userAction: "重试", sanitize: redactSensitiveText }));
+
+  ipcMain.handle("analyses:updateResult", withIpcErrorBoundary(async (_event, analysisId, result) => {
+    getAnalysisRepository().mergeResult(analysisId, result);
+    return { ok: true };
+  }, { code: "ANALYSIS_UPDATE_FAILED", userAction: "重新打开项目后重试", sanitize: redactSensitiveText }));
+
+  // --- canonical video understanding（M2 影子入口）---
+  ipcMain.handle("understanding:ensure", async (_event, input) => {
+    return ensureVideoUnderstanding(input || {});
   });
 
-  ipcMain.handle("analyses:updateResult", async (_event, analysisId, result) => {
-    const db = getDb();
-    if (result == null) {
-      db.prepare("UPDATE analyses SET result = ? WHERE id = ?").run(null, analysisId);
-      return { ok: true };
-    }
-    // 合并而非覆盖:renderer 的缓存 store 分两次 partial 写 { nodes } / { report },
-    // 整列覆盖会让后写的把先写的冲掉(典型:写 report 把 nodes 抹没,下次冷加载节点全空)。
-    const row = db.prepare("SELECT result FROM analyses WHERE id = ?").get(analysisId);
-    let existing = {};
-    if (row?.result) {
-      try { existing = JSON.parse(row.result) || {}; } catch { existing = {}; }
-    }
-    const merged = { ...existing, ...result };
-    db.prepare("UPDATE analyses SET result = ? WHERE id = ?").run(JSON.stringify(merged), analysisId);
-    return { ok: true };
+  ipcMain.handle("understanding:get", async (_event, videoId) => {
+    return getVideoUnderstanding(videoId);
+  });
+
+  ipcMain.handle("understanding:listStatus", async (_event, videoIds) => {
+    const repository = getVideoUnderstandingRepository();
+    const records = Array.isArray(videoIds) && videoIds.length > 0
+      ? videoIds.map((videoId) => repository.getLatest(videoId)).filter(Boolean)
+      : repository.listLatest();
+    return records.map((record) => ({
+      videoId: record.videoId,
+      understandingId: record.id,
+      status: record.status,
+      requestedLevel: record.requestedLevel,
+      completedCapabilities: record.completedCapabilities,
+      updatedAt: record.updatedAt,
+    }));
+  });
+
+  ipcMain.handle("understanding:search", async (_event, input = {}) => {
+    return getUnderstandingSearchRepository().search(String(input.query || ""), {
+      videoId: input.videoId,
+      limit: input.limit,
+    });
   });
 
   // --- collections ---
@@ -9423,6 +10533,7 @@ app.whenReady().then(async () => {
         ? videoTrack.items.map((clip) => clip.videoId)
         : []),
     ])];
+    await ensureVideoUnderstandingsForEditing(videoIds);
     const videos = getVideoRepository().list({})
       .filter((video) => videoIds.includes(video.id))
       .sort((left, right) =>
@@ -10184,15 +11295,15 @@ app.whenReady().then(async () => {
     return { cancelled: false, ...exported };
   });
 
-  ipcMain.handle("editPlans:generate", async (_event, payload = {}) => {
+  const generateEditPlan = async (payload = {}) => {
     const sessionId = String(payload.sessionId || "").trim();
     if (!sessionId) throw new Error("生成粗剪需要 sessionId");
     const session = getStudioSessionRepository().get(sessionId);
     if (!session) throw new Error(`Studio 会话不存在: ${sessionId}`);
 
-    const goal = String(payload.goal || session.goal || "").trim();
-    if (!goal) throw new Error("生成粗剪需要剪辑目标");
-    const durationMode = payload.durationMode === "auto" ? "auto" : "manual";
+    const requestedDirection = String(payload.goal || session.goal || "").trim();
+    let goal = requestedDirection || "根据素材有效内容自动发现主题并形成完整故事";
+    const durationMode = payload.durationMode === "manual" ? "manual" : "auto";
     const requestedTargetDurationSec = Number(
       payload.targetDurationSec ?? session.targetDurationSec,
     );
@@ -10233,6 +11344,7 @@ app.whenReady().then(async () => {
       throw new Error("有用内容召回率必须在 0 到 1 之间");
     }
 
+    await ensureVideoUnderstandingsForEditing(videoIds);
     const allVideos = getVideoRepository().list({});
     const videos = allVideos
       .filter((video) => videoIds.includes(video.id))
@@ -10254,15 +11366,15 @@ app.whenReady().then(async () => {
     const missingVideos = videoIds.filter((videoId) =>
       !videos.some((video) => video.id === videoId));
     const incompleteVideos = videos.filter((video) =>
-      video.status !== "completed" || !(shotCountByVideoId.get(video.id) > 0));
+      !(shotCountByVideoId.get(video.id) > 0));
     if (missingVideos.length > 0 || incompleteVideos.length > 0) {
       const details = [
         ...missingVideos.map((videoId) => `${videoId}: 素材记录不存在`),
         ...incompleteVideos.map((video) =>
-          `${video.id}: status=${video.status || "unknown"}, shots=${shotCountByVideoId.get(video.id) || 0}`),
+          `${video.id}: understanding shots=${shotCountByVideoId.get(video.id) || 0}`),
       ];
       const error = new Error(
-        `MATERIAL_AUDIT_INCOMPLETE: 必须先完整分析全部 ${videoIds.length} 个源文件；`
+        `MATERIAL_AUDIT_INCOMPLETE: 必须先完成全部 ${videoIds.length} 个源文件的视频理解；`
         + `当前仍有 ${details.length} 个未完成：${details.slice(0, 12).join("；")}`,
       );
       error.code = "MATERIAL_AUDIT_INCOMPLETE";
@@ -10377,7 +11489,10 @@ app.whenReady().then(async () => {
     const inventoryAssessments = [];
     for (let offset = 0; offset < candidateResult.candidates.length; offset += curatorChunkSize) {
       const chunk = candidateResult.candidates.slice(offset, offset + curatorChunkSize);
-      const curatorPrompt = buildUsefulContentCuratorPrompt({ goal, candidates: chunk });
+      const curatorPrompt = buildUsefulContentCuratorPrompt({
+        goal: "不预设主题，判断片段本身是否包含真实行动、信息、变化、反应、因果或结果",
+        candidates: chunk,
+      });
       let parsedInventory = { inventory: null, errors: [] };
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const completion = await callJsonCompletionWithRetry(curatorProvider, {
@@ -10407,7 +11522,7 @@ app.whenReady().then(async () => {
           completion.parsed,
           chunk,
           {
-            goal,
+            goal: "素材驱动主题发现",
             assessedAt: evidenceGeneratedAt,
             minimumConfidence: 0.55,
           },
@@ -10423,7 +11538,7 @@ app.whenReady().then(async () => {
     }
     const inventoryCanonical = JSON.stringify({
       version: 1,
-      goal,
+      goal: "素材驱动主题发现",
       assessments: inventoryAssessments,
     });
     const usefulContentInventory = {
@@ -10443,6 +11558,36 @@ app.whenReady().then(async () => {
     if (usefulCandidates.length === 0) {
       throw new Error("独立内容裁判没有识别出可用于成片的真实片段");
     }
+    const personProfiles = buildPersonStoryProfiles(
+      getIdentityRepository().listPeople(),
+      appearances,
+    );
+    const creativePrompt = buildCreativeBriefPrompt({
+      candidates: usefulCandidates,
+      people: personProfiles,
+      userDirection: requestedDirection || undefined,
+    });
+    const creativeCompletion = await callJsonCompletionWithRetry(provider, {
+      ...creativePrompt,
+      temperature: 0.25,
+      responseFormat: {
+        type: "json_schema",
+        json_schema: {
+          name: "material_driven_creative_brief",
+          strict: false,
+          schema: CREATIVE_BRIEF_SCHEMA,
+        },
+      },
+    });
+    const creativeResult = parseCreativeBrief(
+      creativeCompletion.parsed,
+      personProfiles.map((person) => person.personId),
+    );
+    if (!creativeResult.brief) {
+      throw new Error(`素材主题提炼无效: ${creativeResult.errors.join("；")}`);
+    }
+    const creativeBrief = creativeResult.brief;
+    goal = creativeBrief.editingGoal;
     const feasibility = calculateUsefulRetention({
       id: "feasibility",
       version: 1,
@@ -10517,7 +11662,7 @@ app.whenReady().then(async () => {
 
     let storyOutline = null;
     let plannerCandidates = plannerPool;
-    if (targetDurationUs >= 90_000_000 && plannerPool.length >= 12) {
+    if (plannerPool.length >= 3) {
       const outlinePrompt = buildVlogOutlinePrompt({
         goal,
         targetDurationUs,
@@ -10630,6 +11775,8 @@ app.whenReady().then(async () => {
           reviewFeedback: [...requestedReviewFeedback, ...repairFeedback],
           methodologySummaries,
           evidenceQuality,
+          creativeBrief,
+          personProfiles,
           ...(storyOutline ? { storyOutline } : {}),
           ...(variantSpec ? {
             variant: {
@@ -10693,6 +11840,7 @@ app.whenReady().then(async () => {
         plannerProvider: provider.id,
         plannerModel: completionResult.model || provider.model,
         ...(storyOutline ? { storyOutline } : {}),
+        creativeBrief,
         ...(variant ? { variant } : {}),
         evidenceQuality,
         maxClipDurationUs: Math.round(
@@ -10789,6 +11937,10 @@ app.whenReady().then(async () => {
             maxRounds: 3,
             targetScore: 85,
           },
+          personContinuity: auditPersonContinuity(
+            selectedClips,
+            creativeBrief.primaryPersonIds,
+          ),
         },
       };
       plans.push(plan);
@@ -10826,6 +11978,7 @@ app.whenReady().then(async () => {
       rejectedCount: candidateResult.rejected.length,
       plannerCandidateCount: plannerCandidates.length,
       ...(storyOutline ? { storyOutline } : {}),
+      creativeBrief,
       usefulContentInventory,
       usefulRetention: plans[0]?.provenance?.usefulContent?.retention,
       materialAudit: plans[0]?.provenance?.materialAudit,
@@ -10836,6 +11989,68 @@ app.whenReady().then(async () => {
         ? { recommendedTargetDurationSec: targetDurationUs / 1_000_000 }
         : {}),
       evidenceQuality,
+    };
+  };
+
+  ipcMain.handle("editPlans:generate", async (_event, payload = {}) =>
+    generateEditPlan(payload));
+
+  ipcMain.handle("editPlans:regenerateLegacy", async (_event, payload = {}) => {
+    const requestedSessionIds = Array.isArray(payload.sessionIds)
+      ? new Set(payload.sessionIds.map((value) => String(value)))
+      : null;
+    const force = payload.force === true;
+    const activate = payload.activate === true;
+    const sessions = getStudioSessionRepository().list().filter((session) =>
+      (!requestedSessionIds || requestedSessionIds.has(session.id))
+      && (session.usedAssetIds || []).length > 0);
+    const results = [];
+    for (const session of sessions) {
+      const currentPlan = session.currentEditPlanId
+        ? getEditPlanRepository().get(session.currentEditPlanId)
+        : null;
+      if (!force && currentPlan?.provenance?.creativeBrief) {
+        results.push({ sessionId: session.id, status: "skipped_current" });
+        continue;
+      }
+      try {
+        const generated = await generateEditPlan({
+          sessionId: session.id,
+          goal: "",
+          durationMode: "auto",
+          videoIds: session.usedAssetIds,
+          methodologyIds: session.appliedMethodologies,
+          variantCount: 1,
+        });
+        const plan = generated.plan;
+        if (!activate && currentPlan) {
+          getStudioSessionRepository().upsert({
+            id: session.id,
+            currentEditPlanId: currentPlan.id,
+          });
+        }
+        results.push({
+          sessionId: session.id,
+          status: "regenerated",
+          previousPlanId: currentPlan?.id,
+          planId: plan.id,
+          activated: activate || !currentPlan,
+        });
+      } catch (error) {
+        results.push({
+          sessionId: session.id,
+          status: "failed",
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return {
+      ok: true,
+      total: sessions.length,
+      regenerated: results.filter((result) => result.status === "regenerated").length,
+      skipped: results.filter((result) => result.status === "skipped_current").length,
+      failed: results.filter((result) => result.status === "failed").length,
+      results,
     };
   });
 
@@ -11840,8 +13055,94 @@ app.whenReady().then(async () => {
     if (existingAnalysis?.result) {
       log.info("summary", `已有完成的内容分析 ${existingAnalysis.id}，直接返回`);
       const cached = JSON.parse(existingAnalysis.result);
-      emitTaskProgress(`cached-${existingAnalysis.id}`, { progress: 100, stage: "完成", message: "已有结果" });
-      return { ok: true, summary: cached };
+      if (cached?.understandingId) {
+        emitTaskProgress(`cached-${existingAnalysis.id}`, { progress: 100, stage: "完成", message: "已有结果" });
+        return { ok: true, summary: cached };
+      }
+      log.info("summary", "旧摘要没有 understandingId，基于统一理解重新派生一次");
+    }
+
+    // 统一理解已经包含代表帧、带时间码字幕、画面描述和事件。内容摘要只做文本派生。
+    try {
+      const understanding = await ensureVideoUnderstanding({ videoId, level: "semantic" });
+      const document = buildVideoUnderstandingText(understanding);
+      let summaryConfig = migrateConfigV1ToV2(readConfig());
+      const contentConfig = resolvePipelineConfig(summaryConfig, "content");
+      summaryConfig = {
+        ...summaryConfig,
+        taskSlots: contentConfig.taskSlots,
+        audioSlot: contentConfig.audioSlot,
+      };
+      if (slotOverrides) {
+        summaryConfig = await applyAvailableSlotOverrides(
+          summaryConfig,
+          slotOverrides,
+          "content",
+        );
+      }
+      const provider = resolveSlotProvider(summaryConfig, "medium_text")
+        || resolveSlotProvider(summaryConfig, "complex_text")
+        || await loadMediumTextProvider();
+      if (!provider?.model) throw new Error("未配置 medium_text 任务槽位");
+      const systemParts = [
+        "你是短视频内容分析师。仅根据带时间码和证据引用的视频文本理解，输出结构化 JSON。",
+        "字段：summary 为 200-300 字内容描述；topic 为一句核心主题；target 为一句目标受众；tags 为 3-5 个分类标签。",
+        "不得补充文本理解中没有的事实。直接返回 JSON。",
+      ];
+      if (customPrompt) systemParts.push(`用户补充方向：${customPrompt}`);
+      const completion = await openaiClient.callJsonCompletion(provider, {
+        systemText: systemParts.join("\n"),
+        userText: `标题：${av.title || "未命名"}\n${formatVideoUnderstandingText(document, { maximumCharacters: 24_000 })}`,
+        temperature: 0.25,
+      });
+      const parsed = completion.parsed || {};
+      const transcriptSegments = understanding.shots.flatMap((shot) =>
+        shot.transcriptSegments.map((segment) => ({
+          text: segment.text,
+          startSec: segment.startSec,
+          endSec: segment.endSec,
+        })),
+      );
+      const videoSummary = {
+        summary: String(parsed.summary || document.summary || "").trim(),
+        topic: String(parsed.topic || "").trim(),
+        target: String(parsed.target || "").trim(),
+        tags: Array.isArray(parsed.tags) ? parsed.tags.map(String).slice(0, 8) : [],
+        frames: understanding.shots.flatMap((shot) => shot.keyframes.slice(0, 1).map((frame) => ({
+          url: frame.thumbnailUrl,
+          timeSec: frame.timeSec,
+        }))),
+        transcript: transcriptSegments.length ? {
+          text: transcriptSegments.map((segment) => segment.text).join(" "),
+          segments: transcriptSegments,
+        } : null,
+        durationSec: understanding.durationSec,
+        understandingId: understanding.id,
+      };
+      const completedAt = Date.now();
+      const derivedAnalysisId = `content-${videoId}-${completedAt}`;
+      db.prepare(`
+        INSERT INTO analyses (
+          id, video_id, pipeline_id, status, result, started_at, completed_at, created_at
+        ) VALUES (?, ?, 'builtin-content', 'completed', ?, ?, ?, ?)
+      `).run(
+        derivedAnalysisId,
+        videoId,
+        JSON.stringify(videoSummary),
+        completedAt,
+        completedAt,
+        completedAt,
+      );
+      emitTaskProgress(derivedAnalysisId, { progress: 100, stage: "完成", message: "复用视频理解生成内容分析" });
+      broadcastToWindows("analysis:summary:status", {
+        videoId,
+        status: "done",
+        summary: videoSummary,
+        progress: 100,
+      });
+      return { ok: true, summary: videoSummary };
+    } catch (error) {
+      log.warn("summary", `统一理解派生失败，回退旧摘要流程: ${error?.message || error}`);
     }
 
     const analysisId = `content-${videoId}-${Date.now()}`;
@@ -12361,6 +13662,17 @@ app.whenReady().then(async () => {
   ipcMain.handle("shots:analyze", async (_event, { videoId, assetProjectId, filePath, durationSec } = {}) => {
     const vid = videoId || assetProjectId;
     if (!vid || !filePath) throw new Error("shots:analyze 需要 videoId + filePath");
+    getVideoRepository().upsert({
+      id: vid,
+      localPath: filePath,
+      ...(Number.isFinite(Number(durationSec)) ? { durationSec: Number(durationSec) } : {}),
+    });
+    const understanding = await ensureVideoUnderstanding({ videoId: vid, level: "index" });
+    return getShotRepository().list(vid).map((shot) => ({
+      ...shot,
+      understandingId: understanding.id,
+    }));
+    /* istanbul ignore next -- 旧分镜实现待 main.cjs 分段迁移，运行时不再进入。 */
     const ffmpeg = await commandPath("ffmpeg");
     if (!ffmpeg) throw new Error("未找到 ffmpeg");
     const inspected = await inspectVideo(filePath);
@@ -12473,6 +13785,16 @@ app.whenReady().then(async () => {
       videoTitle = args?.project?.videoName || args?.project?.title || videoTitle;
     }
     try {
+      if (videoId && !effectiveArgs?.understanding) {
+        try {
+          effectiveArgs = {
+            ...effectiveArgs,
+            understanding: await ensureVideoUnderstanding({ videoId, level: "semantic" }),
+          };
+        } catch (error) {
+          log.warn("analyze:understanding", `事实底座不可用，使用兼容分析路径: ${error?.message || error}`);
+        }
+      }
       const result = await analyzeProject(event, effectiveArgs);
       notifyIfBackground({
         title: "ClipIQ · 分析完成",
@@ -12599,13 +13921,11 @@ app.whenReady().then(async () => {
     if (!analysisId) {
       throw new Error("分析任务已结束，但没有返回 analysisId");
     }
-    const row = getDb().prepare("SELECT * FROM analyses WHERE id = ?").get(
-      analysisId,
-    );
-    if (!row) {
+    const analysis = getAnalysisRepository().get(analysisId);
+    if (!analysis) {
       throw new Error(`分析任务已结束，但找不到分析记录: ${analysisId}`);
     }
-    return rowToAnalysis(row);
+    return analysis;
   };
 
   ipcMain.handle("analysis:start", async (event, args) => {
@@ -13241,10 +14561,10 @@ app.whenReady().then(async () => {
       }
       if (response.status !== 404 && response.status !== 405) {
         const detail = (await response.text()).slice(0, 300);
-        return { ok: false, message: `GET /models 返回 ${response.status}: ${detail}` };
+        return { ok: false, message: redactSensitiveText(`GET /models 返回 ${response.status}: ${detail}`) };
       }
     } catch (error) {
-      return { ok: false, message: `连接失败: ${error?.message || error}` };
+      return { ok: false, message: redactSensitiveText(`连接失败: ${error?.message || error}`) };
     }
 
     if (!provider?.model) {
@@ -13271,9 +14591,9 @@ app.whenReady().then(async () => {
         if (audioResponse.status === 400) {
           return { ok: true, message: `endpoint 可达 (${audioResponse.status})，但服务拒绝了静音探测包；模型本身待真实音频验证。` };
         }
-        return { ok: false, message: `/audio/transcriptions ${audioResponse.status}: ${detail}` };
+        return { ok: false, message: redactSensitiveText(`/audio/transcriptions ${audioResponse.status}: ${detail}`) };
       } catch (error) {
-        return { ok: false, message: `连接失败: ${error?.message || error}` };
+        return { ok: false, message: redactSensitiveText(`连接失败: ${error?.message || error}`) };
       }
     }
 
@@ -13290,9 +14610,9 @@ app.whenReady().then(async () => {
       });
       if (chatResponse.ok) return { ok: true, message: `连接成功 (${provider.model} 可用)。` };
       const detail = (await chatResponse.text()).slice(0, 300);
-      return { ok: false, message: `chat/completions ${chatResponse.status}: ${detail}` };
+      return { ok: false, message: redactSensitiveText(`chat/completions ${chatResponse.status}: ${detail}`) };
     } catch (error) {
-      return { ok: false, message: `连接失败: ${error?.message || error}` };
+      return { ok: false, message: redactSensitiveText(`连接失败: ${error?.message || error}`) };
     }
   });
 
@@ -13782,7 +15102,7 @@ app.whenReady().then(async () => {
       for (const line of lines) {
         try { samples.push(JSON.parse(line)); } catch { /* skip malformed */ }
       }
-      return { ok: true, samples };
+      return { ok: true, samples: redactSensitiveValue(samples) };
     } catch (err) {
       if (err?.code === "ENOENT") return { ok: true, samples: [] };
       return { ok: false, error: err?.message || String(err), samples: [] };

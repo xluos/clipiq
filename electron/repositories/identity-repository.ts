@@ -63,6 +63,17 @@ function rowToPerson(row: Row): Person {
     status: row.status || "auto",
     mergedIntoPersonId: row.merged_into_person_id || undefined,
     appearanceCount: Number(row.appearance_count) || 0,
+    videoCount: Number(row.video_count) || 0,
+    totalScreenTimeSec: Number(row.total_screen_time_sec) || 0,
+    speakingTimeSec: Number(row.speaking_time_sec) || 0,
+    firstSeenAt: row.first_video_id ? {
+      videoId: row.first_video_id,
+      timeSec: Number(row.first_time_sec) || 0,
+    } : undefined,
+    lastSeenAt: row.last_video_id ? {
+      videoId: row.last_video_id,
+      timeSec: Number(row.last_time_sec) || 0,
+    } : undefined,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   };
@@ -233,7 +244,14 @@ export function createIdentityRepository(db: DatabaseSync) {
 
   const listPeopleStatement = db.prepare(`
     SELECT p.*,
-      (SELECT COUNT(*) FROM person_appearances a WHERE a.person_id = p.id) AS appearance_count
+      (SELECT COUNT(*) FROM person_appearances a WHERE a.person_id = p.id) AS appearance_count,
+      (SELECT COUNT(DISTINCT a.video_id) FROM person_appearances a WHERE a.person_id = p.id) AS video_count,
+      (SELECT COALESCE(SUM(MAX(0, a.end_sec - a.start_sec)), 0) FROM person_appearances a WHERE a.person_id = p.id) AS total_screen_time_sec,
+      (SELECT COALESCE(SUM(MAX(0, s.end_sec - s.start_sec)), 0) FROM speaker_tracks s WHERE s.person_id = p.id) AS speaking_time_sec,
+      (SELECT a.video_id FROM person_appearances a WHERE a.person_id = p.id ORDER BY a.created_at, a.start_sec LIMIT 1) AS first_video_id,
+      (SELECT a.start_sec FROM person_appearances a WHERE a.person_id = p.id ORDER BY a.created_at, a.start_sec LIMIT 1) AS first_time_sec,
+      (SELECT a.video_id FROM person_appearances a WHERE a.person_id = p.id ORDER BY a.created_at DESC, a.end_sec DESC LIMIT 1) AS last_video_id,
+      (SELECT a.end_sec FROM person_appearances a WHERE a.person_id = p.id ORDER BY a.created_at DESC, a.end_sec DESC LIMIT 1) AS last_time_sec
     FROM people p
     WHERE p.status <> 'auto'
       OR EXISTS (

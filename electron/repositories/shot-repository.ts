@@ -39,6 +39,11 @@ export function migrateShotSchema(db: DatabaseSync): void {
     "subtitle_segments TEXT",
     "transcript_granularity TEXT",
     "audio_summary TEXT",
+    "understanding_id TEXT",
+    "boundary_source TEXT",
+    "description_confidence REAL",
+    "evidence TEXT",
+    "fused_text TEXT",
   ]) {
     try {
       db.exec(`ALTER TABLE shots ADD COLUMN ${column}`);
@@ -58,6 +63,11 @@ export function rowToShot(row: ShotRow): Shot {
     endSec: row.end_sec || 0,
     thumbnailUrl: row.thumbnail_url || undefined,
     description: row.description || "",
+    understandingId: row.understanding_id || undefined,
+    boundarySource: row.boundary_source || undefined,
+    descriptionConfidence: row.description_confidence ?? undefined,
+    evidence: parseJson<Shot["evidence"]>(row.evidence),
+    fusedText: parseJson<Shot["fusedText"]>(row.fused_text),
     shotType: row.shot_type || undefined,
     cameraMovement: row.camera_movement || undefined,
     usageTags: parseStringArray(row.usage_tags),
@@ -81,10 +91,11 @@ export function createShotRepository(db: DatabaseSync) {
   const insertStatement = db.prepare(`
     INSERT INTO shots (
       id, video_id, shot_index, start_sec, end_sec, thumbnail_url, description,
+      understanding_id, boundary_source, description_confidence, evidence, fused_text,
       shot_type, camera_movement, usage_tags, is_favorite, subtitle_text,
       event_segments, subtitle_segments, transcript_granularity, audio_summary, created_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const list = (videoId?: string): Shot[] => {
@@ -129,6 +140,11 @@ export function createShotRepository(db: DatabaseSync) {
             shot.endSec ?? 0,
             shot.thumbnailUrl || null,
             shot.description || null,
+            shot.understandingId || null,
+            shot.boundarySource || null,
+            shot.descriptionConfidence ?? null,
+            shot.evidence ? JSON.stringify(shot.evidence) : null,
+            shot.fusedText ? JSON.stringify(shot.fusedText) : null,
             shot.shotType || null,
             shot.cameraMovement || null,
             JSON.stringify(shot.usageTags || []),

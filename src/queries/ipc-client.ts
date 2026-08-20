@@ -15,6 +15,7 @@ import type {
   Video,
   VideoRole,
 } from "../types";
+import { withStructuredIpcError } from "../lib/ipc-error";
 
 type VideoFilter = {
   accountId?: string;
@@ -38,15 +39,15 @@ export const ipc = {
 
   // analyses
   listAnalyses: (videoId: string): Promise<Analysis[]> =>
-    api()?.listAnalyses(videoId) ?? Promise.resolve([]),
+    withStructuredIpcError(api()?.listAnalyses(videoId) ?? Promise.resolve([])),
   listAllAnalyses: (): Promise<Analysis[]> =>
-    api()?.listAllAnalyses() ?? Promise.resolve([]),
+    withStructuredIpcError(api()?.listAllAnalyses() ?? Promise.resolve([])),
   getAnalysis: (analysisId: string): Promise<Analysis | null> =>
-    api()?.getAnalysis(analysisId) ?? Promise.resolve(null),
+    withStructuredIpcError(api()?.getAnalysis(analysisId) ?? Promise.resolve(null)),
   deleteAnalysis: (analysisId: string) =>
-    api()?.deleteAnalysis(analysisId) ?? Promise.resolve({ ok: true as const }),
+    withStructuredIpcError(api()?.deleteAnalysis(analysisId) ?? Promise.resolve({ ok: true as const })),
   updateAnalysisResult: (analysisId: string, result: unknown) =>
-    api()?.updateAnalysisResult(analysisId, result) ?? Promise.resolve({ ok: true as const }),
+    withStructuredIpcError(api()?.updateAnalysisResult(analysisId, result) ?? Promise.resolve({ ok: true as const })),
 
   // accounts
   listAccounts: (): Promise<Account[]> =>

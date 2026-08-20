@@ -7,11 +7,11 @@ import {
   type PersonPrototype,
 } from "./person-clusterer";
 
-// OpenCV 的 0.363 LFW 示例值在本地 18 条真人固定集中产生了误合并；
-// 0.5 保留 75% 同人 pair 召回且错误合并为 0。变更前必须重跑固定集。
+// OpenCV 的 0.363 LFW 示例值不能直接用于真实拍摄素材。固定集与 23 素材
+// 历史回放都显示前向阈值需要更保守；库级永久合并另用 0.7。
 export const SFACE_AUTO_IDENTITY_POLICY: PersonMatchPolicy = {
   minimumQuality: 0.5,
-  autoMergeThreshold: 0.5,
+  autoMergeThreshold: 0.6,
   minimumMargin: 0.08,
 };
 

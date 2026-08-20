@@ -70,6 +70,26 @@ function emotion(
 }
 
 describe("Vlog Candidate Builder", () => {
+  it("优先把统一理解的融合文本和证据传给剪辑候选", () => {
+    const result = buildVlogCandidates([
+      shot({
+        understandingId: "understanding-1",
+        fusedText: {
+          caption: "人物整理露营装备；对白：先把装备整理好",
+          keywords: ["露营", "装备"],
+          evidenceIds: ["frame-1", "transcript-1"],
+        },
+        evidence: [{ id: "frame-1", source: "vision_model" }],
+      }),
+    ], [video({})], [], []);
+
+    expect(result.candidates[0]).toMatchObject({
+      description: "人物整理露营装备；对白：先把装备整理好",
+      understandingId: "understanding-1",
+      evidenceIds: ["frame-1", "transcript-1"],
+    });
+  });
+
   it("只产出有真实路径和有效时间的候选，并保守过滤人物身份", () => {
     const appearances: PersonAppearance[] = [
       {
@@ -651,6 +671,7 @@ describe("Vlog Planner 契约", () => {
         shotId: "shot-1",
         intent: "开场钩子",
         confidence: 0.9,
+        transition: "cut",
         emotion: {
           ...emotion(),
           source: "planner",

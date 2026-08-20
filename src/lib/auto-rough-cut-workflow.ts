@@ -4,8 +4,6 @@ import type {
   SelectedVideoDirectory,
 } from "../electron-api";
 import type {
-  Analysis,
-  AnalysisProgressEvent,
   AutoRoughCutRunSummary,
   AutoRoughCutVariantRun,
   EditPlan,
@@ -13,7 +11,8 @@ import type {
   StudioSession,
   Video,
 } from "../types";
-import { ensureVideoAnalyzed } from "./video-analysis-service";
+import type { UnderstandingProgressEvent } from "../electron-api";
+import { ensureVideoUnderstood } from "./video-understanding-service";
 
 export type AutoRoughCutSettings = {
   mode?: "auto" | "advanced";
@@ -62,10 +61,8 @@ export type AutoRoughCutApi = {
   inspectVideoPath(filePath: string): Promise<InspectedVideo>;
   upsertVideo(video: Video): Promise<{ ok: true }>;
   listShots(videoId?: string): Promise<Shot[]>;
-  analyzeVideo(payload: {
-    videoId: string;
-    pipelineId: string;
-  }): Promise<Analysis>;
+  getVideoUnderstanding: import("./video-understanding-service").SharedVideoUnderstandingApi["getVideoUnderstanding"];
+  ensureVideoUnderstanding: import("./video-understanding-service").SharedVideoUnderstandingApi["ensureVideoUnderstanding"];
   upsertSession(session: StudioSession): Promise<{ ok: true }>;
   generateEditPlan(payload: {
     sessionId: string;
@@ -92,8 +89,8 @@ export type AutoRoughCutApi = {
     sessionId: string;
     planId: string;
   }): Promise<{ ok: true; plan: EditPlan }>;
-  onAnalysisProgress?(
-    callback: (event: AnalysisProgressEvent) => void,
+  onUnderstandingProgress?(
+    callback: (event: UnderstandingProgressEvent) => void,
   ): () => void;
 };
 
@@ -111,6 +108,7 @@ type RunOptions = {
 };
 
 const ANALYSIS_CONCURRENCY = 2;
+const VARIANT_CONCURRENCY = 2;
 
 function normalizedLocalPath(value: string | undefined): string {
   return String(value || "")
@@ -121,20 +119,6 @@ function normalizedLocalPath(value: string | undefined): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function directoryName(directoryPath: string): string {
-  return String(directoryPath || "")
-    .replace(/[\\/]+$/, "")
-    .split(/[\\/]/)
-    .filter(Boolean)
-    .at(-1) || "当前素材";
-}
-
-function automaticGoal(selection: SelectedVideoDirectory): string {
-  return `完整理解“${directoryName(selection.directoryPath)}”中的全部素材，`
-    + "依据真实内容识别主题、事件顺序和叙事重点，"
-    + "保留关键行动、环境变化、对白与结果，剪成结构完整且不重复的成片。";
 }
 
 function automaticCanvas(videos: Video[]): EditPlan["canvas"] {
@@ -167,7 +151,7 @@ export function resolveAutoRoughCutSettings(
   if (mode === "auto") {
     return {
       mode,
-      goal: automaticGoal(selection),
+      goal: "",
       canvas: automaticCanvas(videos),
       variantCount: selection.files.length >= 40 ? 3 : 2,
     };
@@ -297,10 +281,10 @@ export async function runAutoRoughCutWorkflow(
       const index = nextAnalysisIndex;
       nextAnalysisIndex += 1;
       let video = importedVideos[index];
-      const ensured = await ensureVideoAnalyzed(api, video, {
-        pipelineId: settings.pipelineId || "builtin-pipeline",
+      const ensured = await ensureVideoUnderstood(api, video.id, {
+        level: "editing",
         onProgress: (event) => {
-          const detail = [event.stage, event.message]
+          const detail = [event.capability, event.message]
             .map((value) => String(value || "").trim())
             .filter(Boolean)
             .join(" · ");
@@ -308,9 +292,9 @@ export async function runAutoRoughCutWorkflow(
             stage: "analysis",
             current: index + 1,
             total: importedVideos.length,
-            message: `完整分析 ${index + 1}/${importedVideos.length} · ${video.title}`
+            message: `准备剪辑证据 ${index + 1}/${importedVideos.length} · ${video.title}`
               + (detail ? ` · ${detail}` : ""),
-            itemProgress: Math.max(0, Math.min(100, Number(event.progress) || 0)),
+            itemProgress: Math.max(0, Math.min(100, (Number(event.progress) || 0) * 100)),
           });
         },
       });
@@ -320,7 +304,7 @@ export async function runAutoRoughCutWorkflow(
           "analysis",
           analyzedFileCount + reusedAnalysisCount,
           importedVideos.length,
-          `复用分析 · ${video.title}`,
+          `复用理解结果 · ${video.title}`,
         );
         continue;
       }
@@ -329,12 +313,10 @@ export async function runAutoRoughCutWorkflow(
         "analysis",
         analyzedFileCount + reusedAnalysisCount,
         importedVideos.length,
-        `分析完成 · ${video.title}`,
+        `剪辑证据就绪 · ${video.title}`,
       );
       video = {
         ...video,
-        status: "completed",
-        currentAnalysisId: ensured.analysis?.id,
         updatedAt: new Date(now()).toISOString(),
       };
       importedVideos[index] = video;
@@ -409,9 +391,13 @@ export async function runAutoRoughCutWorkflow(
   }
   stageDurationMs.planning = now() - stageStartedAt;
 
-  const variantRuns: AutoRoughCutVariantRun[] = [];
-  const finalPlans: EditPlan[] = [];
-  for (let index = 0; index < sourcePlans.length; index += 1) {
+  const variantRuns: AutoRoughCutVariantRun[] = new Array(sourcePlans.length);
+  const finalPlans: EditPlan[] = new Array(sourcePlans.length);
+  let nextVariantIndex = 0;
+  const processNextVariant = async (): Promise<void> => {
+    while (nextVariantIndex < sourcePlans.length) {
+      const index = nextVariantIndex;
+      nextVariantIndex += 1;
     const sourcePlan = sourcePlans[index];
     let finalPlan = sourcePlan;
     let criticStatus: AutoRoughCutVariantRun["criticStatus"] = "failed";
@@ -419,7 +405,7 @@ export async function runAutoRoughCutWorkflow(
     let rounds = 0;
     let criticError: string | undefined;
 
-    stageStartedAt = now();
+    const criticStartedAt = now();
     progress(
       "critic",
       index + 1,
@@ -439,9 +425,9 @@ export async function runAutoRoughCutWorkflow(
     } catch (error) {
       criticError = errorMessage(error);
     }
-    stageDurationMs.critic += now() - stageStartedAt;
+    stageDurationMs.critic += now() - criticStartedAt;
 
-    stageStartedAt = now();
+    const renderStartedAt = now();
     progress(
       "render",
       index + 1,
@@ -460,9 +446,9 @@ export async function runAutoRoughCutWorkflow(
     } catch (error) {
       renderError = errorMessage(error);
     }
-    stageDurationMs.render += now() - stageStartedAt;
-    finalPlans.push(finalPlan);
-    variantRuns.push({
+    stageDurationMs.render += now() - renderStartedAt;
+    finalPlans[index] = finalPlan;
+    variantRuns[index] = {
       sourcePlanId: sourcePlan.id,
       finalPlanId: finalPlan.id,
       variantKey:
@@ -476,8 +462,13 @@ export async function runAutoRoughCutWorkflow(
       rounds,
       preview,
       error: [criticError, renderError].filter(Boolean).join("；") || undefined,
-    });
-  }
+    };
+    }
+  };
+  await Promise.all(Array.from(
+    { length: Math.min(VARIANT_CONCURRENCY, sourcePlans.length) },
+    () => processNextVariant(),
+  ));
 
   const playableCount = variantRuns.filter((variant) => variant.preview).length;
   if (playableCount < resolved.variantCount) {
@@ -494,7 +485,7 @@ export async function runAutoRoughCutWorkflow(
   const summary: AutoRoughCutRunSummary = {
     version: 1,
     directoryPath: selection.directoryPath,
-    goal,
+    goal: finalPlans[0].provenance.goal,
     mode: resolved.mode,
     targetDurationSec: finalPlans[0].targetDurationUs / 1_000_000,
     canvas: resolved.canvas,
@@ -512,6 +503,7 @@ export async function runAutoRoughCutWorkflow(
   };
   const completedSession: StudioSession = {
     ...session,
+    goal: summary.goal,
     targetDurationSec: summary.targetDurationSec,
     canvas: summary.canvas,
     currentEditPlanId: finalPlans[0].id,

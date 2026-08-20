@@ -11,6 +11,7 @@ import {
   ClipIQVideoPlayer,
   type ClipIQVideoPlayerProps,
 } from "./ClipIQVideoPlayer";
+import { trackFirstUseEvent } from "../product/first-use-funnel";
 
 export type PlayableVideoPlayerProps = Omit<ClipIQVideoPlayerProps, "src"> & {
   videoId?: string;
@@ -31,6 +32,7 @@ export const PlayableVideoPlayer = forwardRef<
     controllerClassName,
     onError,
     onLoadedMetadata,
+    onPlay,
     ...props
   },
   forwardedRef,
@@ -130,6 +132,10 @@ export const PlayableVideoPlayer = forwardRef<
         }
         if (shouldResumeRef.current) void video.play().catch(() => {});
         onLoadedMetadata?.(event);
+      }}
+      onPlay={(event) => {
+        trackFirstUseEvent("first_playback");
+        onPlay?.(event);
       }}
     />
   );

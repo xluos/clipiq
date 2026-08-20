@@ -2,7 +2,7 @@ import { useApp } from "../AppContext";
 import {
   Plus, ArrowUp, ChevronDown, Link as LinkIcon, FileVideo,
   CheckCircle2, Clock, XCircle, Trash2, Film, Loader2, AlertTriangle, Sparkles, RefreshCw,
-  Upload, BarChart3, Folder, UserSquare, Wand2, ChevronRight,
+  Upload, BarChart3, Folder, UserSquare, Wand2, ChevronRight, Captions, Cpu, Timer, ShieldCheck,
 } from "lucide-react";
 import { type ChangeEvent, type DragEvent, type FunctionComponent, type KeyboardEvent, type MouseEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type { InspectedVideo } from "../electron-api";
@@ -11,6 +11,9 @@ import { useConfirm } from "../components/ConfirmDialog";
 import type { AnalysisOptions, SlotAssignment, SlotOverrides, TaskSlotKey, ModelProvider, Video, ProjectSource, VideoGenre } from "../types";
 import { PipelineRow, type PipelineStage, type SlotMeta } from "../components/PipelineSlotPicker";
 import { useSidecarReadiness } from "../hooks/useSidecarReadiness";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { openAppTarget } from "../navigation/open-app-target";
+import { trackFirstUseEvent } from "../product/first-use-funnel";
 
 type PresetKey = "quick" | "standard" | "deep" | "custom";
 
@@ -23,9 +26,9 @@ type PresetDef = {
 };
 
 const PRESETS: PresetDef[] = [
-  { key: "quick",    title: "轻拉片",   est: "~ 45s",  description: "只识别镜头切换和关键叙事点,不做方法论审计。", options: { mode: "quick",    density: "sparse",   focus: "all" } },
-  { key: "standard", title: "标准拉片", est: "~ 2 min", description: "识别节点、情绪曲线、字幕,跑方法论 audit。",       options: { mode: "standard", density: "standard", focus: "all" } },
-  { key: "deep",     title: "深度拉片", est: "~ 5 min", description: "每个镜头独立分析,加做剪辑意图反推和构图分析。",     options: { mode: "detailed", density: "dense",    focus: "all" } },
+  { key: "quick",    title: "轻拉片",   est: "约 45 秒",  description: "只识别镜头切换和关键叙事点,不做方法论审计。", options: { mode: "quick",    density: "sparse",   focus: "all" } },
+  { key: "standard", title: "标准拉片", est: "约 2 分钟", description: "识别节点、情绪曲线、字幕和方法论审计。",       options: { mode: "standard", density: "standard", focus: "all" } },
+  { key: "deep",     title: "深度拉片", est: "约 5 分钟", description: "每个镜头独立分析,加做剪辑意图反推和构图分析。",     options: { mode: "detailed", density: "dense",    focus: "all" } },
 ];
 
 function matchPreset(opts: { mode: AnalysisOptions["mode"]; density: AnalysisOptions["density"]; focus: AnalysisOptions["focus"] }): PresetKey {
@@ -120,7 +123,7 @@ function projectSourceLabel(source: ProjectSource): string {
 }
 
 export function HomeScreen() {
-  const { setCurrentScreen, goModule, projects, setActiveProjectId, setProjects, removeProject, startAnalysisForProject, setPendingSlotOverrides, providers } = useApp();
+  const { goModule, projects, setProjects, removeProject, startAnalysisForProject, setPendingSlotOverrides, providers, getPipelineSlot } = useApp();
   const confirm = useConfirm();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -136,24 +139,13 @@ export function HomeScreen() {
   const [focus, setFocus] = useState<AnalysisOptions["focus"]>("all");
   const [manualGenre, setManualGenre] = useState<VideoGenre | "auto">("auto");
   const [presetOpen, setPresetOpen] = useState(false);
-  const presetRef = useRef<HTMLDivElement>(null);
   const [modelConfigOpen, setModelConfigOpen] = useState(false);
-  const modelConfigRef = useRef<HTMLDivElement>(null);
   const [pendingOverrides, setPendingOverrides] = useState<SlotOverrides | undefined>(undefined);
+  const { readyLocalIds, readyWhisperIds } = useSidecarReadiness();
 
   const currentPreset = matchPreset({ mode, density, focus });
   const presetMeta = PRESETS.find(p => p.key === currentPreset);
   const presetLabel = presetMeta?.title ?? "自定义";
-
-  useEffect(() => {
-    if (!presetOpen && !modelConfigOpen) return;
-    const onDown = (e: globalThis.MouseEvent) => {
-      if (presetOpen && presetRef.current && !presetRef.current.contains(e.target as Node)) setPresetOpen(false);
-      if (modelConfigOpen && modelConfigRef.current && !modelConfigRef.current.contains(e.target as Node)) setModelConfigOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [presetOpen, modelConfigOpen]);
 
   const pickPreset = (preset: PresetDef) => {
     setMode(preset.options.mode);
@@ -164,6 +156,69 @@ export function HomeScreen() {
 
   const source = useMemo(() => detectSource(inputValue), [inputValue]);
   const canSubmit = source.kind === "url" || source.kind === "file";
+
+  useEffect(() => {
+    if (canSubmit) trackFirstUseEvent("first_task_imported", { source: source.kind });
+  }, [canSubmit, source.kind]);
+
+  const readiness = useMemo(() => {
+    const assigned = (key: "simple_vision" | "medium_text" | "complex_vision" | "audio") => {
+      const override = pendingOverrides?.[key];
+      if (override !== undefined) return override;
+      return key === "audio"
+        ? getPipelineSlot("pipeline", "__audio__")
+        : getPipelineSlot("pipeline", key);
+    };
+    const providerFor = (assignment: SlotAssignment) =>
+      assignment ? providers.find((provider) => provider.id === assignment.providerId) : undefined;
+    const assignmentLabel = (assignment: SlotAssignment) => {
+      if (!assignment) return null;
+      const provider = providerFor(assignment);
+      const model = provider?.models.find((item) => item.id === assignment.modelId);
+      return model?.label || assignment.modelId || provider?.name || null;
+    };
+
+    const audio = assigned("audio");
+    const audioProvider = providerFor(audio);
+    const modelAssignments = [assigned("simple_vision"), assigned("medium_text"), assigned("complex_vision")];
+    const modelLabels = [...new Set(modelAssignments.map(assignmentLabel).filter((label): label is string => Boolean(label)))];
+    const usedProviders = [...modelAssignments, audio].map(providerFor).filter((provider): provider is ModelProvider => Boolean(provider));
+    const remoteProviders = [...new Map(
+      usedProviders.filter((provider) => provider.source === "remote").map((provider) => [provider.id, provider]),
+    ).values()];
+    const remoteMissingKey = remoteProviders.some((provider) => !provider.apiKeyRef);
+    const pendingLocalLabels = [...modelAssignments, audio]
+      .map((assignment) => {
+        if (!assignment) return null;
+        const provider = providerFor(assignment);
+        const isReady = provider?.source === "local_llama"
+          ? readyLocalIds.has(assignment.modelId)
+          : provider?.source === "local_whisper"
+            ? readyWhisperIds.has(assignment.modelId)
+            : true;
+        return isReady ? null : assignmentLabel(assignment);
+      })
+      .filter((label): label is string => Boolean(label));
+    const uniquePendingLocalLabels = [...new Set(pendingLocalLabels)];
+
+    return {
+      source: source.label,
+      captions: !audio
+        ? "未启用"
+        : audioProvider?.source === "local_whisper" ? "本地 Whisper" : `远程 · ${audioProvider?.name || "字幕服务"}`,
+      models: modelLabels.length > 0 ? modelLabels.slice(0, 2).join(" + ") : "未配置",
+      estimate: presetMeta?.est || "按自定义配置",
+      remote: remoteProviders.length === 0
+        ? "媒体不发送到远程模型"
+        : remoteMissingKey
+          ? "远程模型需 API Key"
+          : `请求 ${remoteProviders.map((provider) => provider.name).join("、")}`,
+      remoteActive: remoteProviders.length > 0,
+      setup: uniquePendingLocalLabels.length > 0
+        ? `首次运行将自动下载 ${uniquePendingLocalLabels.join("、")}`
+        : null,
+    };
+  }, [getPipelineSlot, pendingOverrides, presetMeta?.est, providers, readyLocalIds, readyWhisperIds, source.label]);
 
   const { analysesByVideo } = useApp();
 
@@ -220,19 +275,16 @@ export function HomeScreen() {
 
   const goToProject = (proj: Video) => {
     if (proj.status === "completed") {
-      setActiveProjectId(proj.id);
-      setCurrentScreen("workspace");
+      openAppTarget({ location: { module: "analysis", screen: "workspace" }, videoId: proj.id });
       return;
     }
     if (proj.status === "analyzing" || proj.status === "downloading") {
-      setActiveProjectId(proj.id);
-      setCurrentScreen("progress");
+      openAppTarget({ location: { module: "analysis", screen: "progress" }, videoId: proj.id });
       return;
     }
     // failed / download_failed: 跳 progress 屏让用户先看错误,再点重试,不再自动重跑。
     if (proj.status === "failed" || proj.status === "download_failed") {
-      setActiveProjectId(proj.id);
-      setCurrentScreen("progress");
+      openAppTarget({ location: { module: "analysis", screen: "progress" }, videoId: proj.id });
       return;
     }
     // not_analyzed: 直接跑
@@ -302,13 +354,13 @@ export function HomeScreen() {
         createdAt: now,
         updatedAt: now,
       }, ...prev]);
-      setActiveProjectId(newProjectId);
-      setCurrentScreen("progress");
+      openAppTarget({ location: { module: "analysis", screen: "progress" }, videoId: newProjectId });
     };
   };
 
   const handleSubmit = async () => {
     if (!canSubmit || status === "downloading") return;
+    trackFirstUseEvent("first_task_confirmed", { source: source.kind, preset: currentPreset });
     setError("");
 
     if (source.kind === "file") {
@@ -355,10 +407,9 @@ export function HomeScreen() {
         createdAt: now,
         updatedAt: now,
       }, ...prev]);
-      setActiveProjectId(handle.videoId);
       setStatus("idle");
       setInputValue("");
-      setCurrentScreen("progress");
+      openAppTarget({ location: { module: "analysis", screen: "progress" }, videoId: handle.videoId });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setStatus("failed");
@@ -453,8 +504,7 @@ export function HomeScreen() {
         createdAt: now,
         updatedAt: now,
       }, ...prev]);
-      setActiveProjectId(newProjectId);
-      setCurrentScreen("progress");
+      openAppTarget({ location: { module: "analysis", screen: "progress" }, videoId: newProjectId });
     };
   };
 
@@ -478,13 +528,13 @@ export function HomeScreen() {
         {/* Brand header — editorial */}
         <header className="select-none">
           <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500 dark:text-slate-400 mb-2">
-            CLIPIQ · 创作者剪辑助手
+            CLIPIQ · 工作台
           </div>
           <h1 className="text-[28px] font-semibold tracking-tight text-slate-900 dark:text-slate-100 leading-tight">
-            从哪里开始?
+            工作台
           </h1>
           <p className="text-[15px] text-slate-600 dark:text-slate-400 mt-2.5 max-w-xl">
-            分析一条视频,或者进其它三个模块继续上次的工作。
+            新建分析,或继续最近任务。
           </p>
         </header>
 
@@ -497,14 +547,14 @@ export function HomeScreen() {
               </div>
               <div className="flex-1">
                 <div className="flex items-baseline gap-2.5">
-                  <h2 className="text-[17px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">分析一条视频</h2>
+                  <h2 className="text-[17px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">新建分析</h2>
                   <span className="text-[10.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">
                     · {all.length} 条已有项目
                     {inProgress.length > 0 ? ` · ${inProgress.length} 条正在跑` : ""}
                   </span>
                 </div>
                 <p className="text-[12.5px] text-slate-600 dark:text-slate-400 mt-1">
-                  粘贴 B 站链接、拖入本地视频,或输入本地路径。Cmd + Enter 直接开跑。
+                  粘贴 B 站链接、拖入本地视频,或输入本地路径。Enter 开始,Shift + Enter 换行。
                 </p>
               </div>
             </div>
@@ -541,10 +591,15 @@ export function HomeScreen() {
             <div className="flex justify-between items-center gap-2 pl-3 pr-2 pb-2">
               <div className="flex gap-1.5 flex-wrap min-w-0 items-center">
                 <SourceChip source={source} status={status} />
-                <div ref={presetRef} className="relative">
-                  <button
-                    type="button"
-                    onClick={() => setPresetOpen(o => !o)}
+                <Popover
+                  open={presetOpen}
+                  onOpenChange={(open) => {
+                    setPresetOpen(open);
+                    if (open) setModelConfigOpen(false);
+                  }}
+                >
+                  <PopoverTrigger
+                    render={<button type="button" />}
                     className={`inline-flex items-center gap-1.5 h-[30px] px-3 rounded-full border text-[12.5px] whitespace-nowrap transition-colors ${
                       presetOpen
                         ? "border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300"
@@ -554,7 +609,7 @@ export function HomeScreen() {
                     <Sparkles className="w-3.5 h-3.5" />
                     <span>{presetLabel}</span>
                     <ChevronDown className={`w-3 h-3 opacity-60 transition-transform ${presetOpen ? "rotate-180" : ""}`} />
-                  </button>
+                  </PopoverTrigger>
                   {presetOpen && (
                     <PresetPopover
                       currentPreset={currentPreset}
@@ -569,11 +624,16 @@ export function HomeScreen() {
                       setManualGenre={setManualGenre}
                     />
                   )}
-                </div>
-                <div ref={modelConfigRef} className="relative">
-                  <button
-                    type="button"
-                    onClick={() => setModelConfigOpen((o) => !o)}
+                </Popover>
+                <Popover
+                  open={modelConfigOpen}
+                  onOpenChange={(open) => {
+                    setModelConfigOpen(open);
+                    if (open) setPresetOpen(false);
+                  }}
+                >
+                  <PopoverTrigger
+                    render={<button type="button" />}
                     className={`inline-flex items-center gap-1 h-[30px] px-2.5 rounded-full border text-[12px] whitespace-nowrap transition-colors ${
                       modelConfigOpen || pendingOverrides
                         ? "border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300"
@@ -584,29 +644,31 @@ export function HomeScreen() {
                     <Wand2 className="w-3 h-3" />
                     {pendingOverrides ? "已配置" : "高级"}
                     <ChevronDown className={`w-3 h-3 opacity-60 transition-transform ${modelConfigOpen ? "rotate-180" : ""}`} />
-                  </button>
+                  </PopoverTrigger>
                   {modelConfigOpen && (
                     <ModelSlotPopover
                       providers={providers}
                       initial={pendingOverrides}
                       onApply={(ov) => { setPendingOverrides(ov); setModelConfigOpen(false); }}
-                      onClose={() => setModelConfigOpen(false)}
                     />
                   )}
-                </div>
+                </Popover>
               </div>
               <button
                 type="button"
                 onClick={handleSubmit}
                 disabled={!canSubmit || status === "downloading"}
                 title="开始分析"
-                className="w-9 h-9 rounded-full bg-indigo-600 hover:bg-indigo-700 active:scale-95 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 dark:disabled:text-slate-600 text-white grid place-items-center transition-all shrink-0"
+                className="h-9 px-3 rounded-md bg-indigo-600 hover:bg-indigo-700 active:scale-[0.98] disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 dark:disabled:text-slate-600 text-white inline-flex items-center gap-1.5 text-[12.5px] font-medium transition-all shrink-0"
               >
                 {status === "downloading" ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowUp className="w-4 h-4" />}
+                <span>{canSubmit ? "确认并开始" : "开始分析"}</span>
               </button>
             </div>
           </div>
           </div>{/* end hero card */}
+
+          {canSubmit && <ReadinessPanel readiness={readiness} />}
 
           {!window.videoAnalyzer && (
             <div className="flex justify-end text-[11px] font-mono uppercase tracking-wider text-amber-600 dark:text-amber-400 px-1">
@@ -626,19 +688,19 @@ export function HomeScreen() {
         <section className="grid grid-cols-3 gap-2.5">
           <ModuleLaunchCard
             icon={<Folder className="w-3.5 h-3.5" strokeWidth={1.5} />}
-            label="上传素材入库"
+            label="素材库"
             desc="把拍摄素材自动分镜,建可检索的镜头索引。"
             onClick={() => goModule("library")}
           />
           <ModuleLaunchCard
             icon={<UserSquare className="w-3.5 h-3.5" strokeWidth={1.5} />}
-            label="账号分析"
+            label="研究库"
             desc="输入 UP 主链接,批量分析热门视频,汇总方法论。"
             onClick={() => goModule("account")}
           />
           <ModuleLaunchCard
             icon={<Wand2 className="w-3.5 h-3.5" strokeWidth={1.5} />}
-            label="新建剪辑会话"
+            label="剪辑"
             desc="从目标出发,结合素材库与方法论生成剪辑思路。"
             onClick={() => goModule("studio")}
           />
@@ -684,13 +746,18 @@ export function HomeScreen() {
                       key={analysis.id || proj.id}
                       project={proj}
                       onOpen={() => {
-                        setActiveProjectId(proj.id);
                         if (analysis.id && analysis.status === "completed") {
-                          setActiveAnalysisId(analysis.id);
-                          // 结构拆解完成 → 先到工作台(节点时间轴),不是直接报告页。
-                          setCurrentScreen("workspace");
+                          openAppTarget({
+                            location: { module: "analysis", screen: "workspace" },
+                            videoId: proj.id,
+                            analysisId: analysis.id,
+                          });
                         } else {
-                          setCurrentScreen("progress");
+                          openAppTarget({
+                            location: { module: "analysis", screen: "progress" },
+                            videoId: proj.id,
+                            analysisId: analysis.id || null,
+                          });
                         }
                       }}
                       onDelete={(e) => handleDeleteAnalysis(e, analysis.id)}
@@ -728,6 +795,55 @@ export function HomeScreen() {
       )}
 
     </main>
+  );
+}
+
+type ReadinessFacts = {
+  source: string;
+  captions: string;
+  models: string;
+  estimate: string;
+  remote: string;
+  remoteActive: boolean;
+  setup: string | null;
+};
+
+function ReadinessPanel({ readiness }: { readiness: ReadinessFacts }) {
+  const facts = [
+    { icon: <FileVideo className="w-3.5 h-3.5" />, label: "来源", value: readiness.source },
+    { icon: <Captions className="w-3.5 h-3.5" />, label: "字幕", value: readiness.captions },
+    { icon: <Cpu className="w-3.5 h-3.5" />, label: "模型", value: readiness.models },
+    { icon: <Timer className="w-3.5 h-3.5" />, label: "预计", value: readiness.estimate },
+  ];
+
+  return (
+    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/40 px-4 py-3">
+      <div className="grid grid-cols-2 gap-x-6 gap-y-2 md:grid-cols-4">
+        {facts.map((fact) => (
+          <div key={fact.label} className="min-w-0 flex items-center gap-2">
+            <span className="text-slate-400 dark:text-slate-500">{fact.icon}</span>
+            <span className="min-w-0">
+              <span className="block text-[10px] font-mono uppercase tracking-wider text-slate-400 dark:text-slate-500">{fact.label}</span>
+              <span className="block truncate text-[12px] text-slate-700 dark:text-slate-300">{fact.value}</span>
+            </span>
+          </div>
+        ))}
+      </div>
+      {readiness.setup && (
+        <div className="mt-2.5 flex items-center gap-1.5 text-[11.5px] text-amber-700 dark:text-amber-300">
+          <Clock className="w-3.5 h-3.5" />
+          <span>{readiness.setup}</span>
+        </div>
+      )}
+      <div className={`mt-2.5 flex items-center gap-1.5 text-[11.5px] ${
+        readiness.remoteActive
+          ? "text-amber-700 dark:text-amber-300"
+          : "text-emerald-700 dark:text-emerald-300"
+      }`}>
+        <ShieldCheck className="w-3.5 h-3.5" />
+        <span>{readiness.remote}</span>
+      </div>
+    </div>
   );
 }
 
@@ -996,11 +1112,10 @@ const POPOVER_METAS: Record<string, SlotMeta> = {
   __audio__: { key: "__audio__" as unknown as TaskSlotKey, label: "字幕识别", difficulty: "simple", axis: "text", hint: "", used: true },
 };
 
-function ModelSlotPopover({ providers, initial, onApply, onClose }: {
+function ModelSlotPopover({ providers, initial, onApply }: {
   providers: ModelProvider[];
   initial?: SlotOverrides;
   onApply: (ov: SlotOverrides | undefined) => void;
-  onClose: () => void;
 }) {
   const { getPipelineSlot } = useApp();
   const { readyLocalIds, readyWhisperIds } = useSidecarReadiness();
@@ -1025,8 +1140,9 @@ function ModelSlotPopover({ providers, initial, onApply, onClose }: {
   };
 
   return (
-    <div
-      className="absolute z-30 top-full mt-2 right-0 w-[520px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#14151a] shadow-lg shadow-slate-900/5 dark:shadow-black/40 p-3 space-y-1"
+    <PopoverContent
+      align="end"
+      className="w-[520px] space-y-1"
       onClick={(e) => e.stopPropagation()}
     >
       <div className="text-[10.5px] font-mono uppercase tracking-wider text-slate-500 mb-1">模型配置 · 本次生效</div>
@@ -1055,7 +1171,7 @@ function ModelSlotPopover({ providers, initial, onApply, onClose }: {
           应用
         </button>
       </div>
-    </div>
+    </PopoverContent>
   );
 }
 
@@ -1075,8 +1191,9 @@ function PresetPopover({
   setManualGenre: (v: VideoGenre | "auto") => void;
 }) {
   return (
-    <div
-      className="absolute z-30 top-full mt-2 left-0 w-[460px] rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#14151a] shadow-lg shadow-slate-900/5 dark:shadow-black/40 p-3 space-y-3"
+    <PopoverContent
+      align="start"
+      className="w-[460px] space-y-3"
       onClick={(e) => e.stopPropagation()}
     >
       <div>
@@ -1184,7 +1301,7 @@ function PresetPopover({
           </PopoverField>
         </div>
       </div>
-    </div>
+    </PopoverContent>
   );
 }
 

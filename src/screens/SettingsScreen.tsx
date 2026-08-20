@@ -18,6 +18,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   Copy,
+  DatabaseBackup,
   DownloadCloud,
   FolderOpen,
   Loader2,
@@ -50,15 +51,25 @@ import type { CachePolicy, CacheScopeStats, CacheStats, ExtensionBridgeStatus, L
 type Section = "providers" | "tasks" | "deps" | "local" | "analysis" | "douyin" | "bridge" | "data";
 
 
-const SECTIONS: { key: Section; label: string }[] = [
-  { key: "providers", label: "供应商" },
-  { key: "tasks", label: "任务分配" },
-  { key: "local", label: "本地推理" },
-  { key: "deps", label: "本地依赖" },
-  { key: "analysis", label: "默认分析" },
-  { key: "douyin", label: "抖音账号" },
-  { key: "bridge", label: "浏览器插件桥" },
-  { key: "data", label: "项目数据" },
+const SECTION_GROUPS: Array<{ label: string; sections: Array<{ key: Section; label: string }> }> = [
+  {
+    label: "推荐配置",
+    sections: [
+      { key: "providers", label: "模型服务" },
+      { key: "analysis", label: "默认分析" },
+    ],
+  },
+  {
+    label: "高级配置",
+    sections: [
+      { key: "tasks", label: "任务分配" },
+      { key: "local", label: "本地推理" },
+      { key: "deps", label: "本地依赖" },
+      { key: "douyin", label: "抖音账号" },
+      { key: "bridge", label: "浏览器插件桥" },
+      { key: "data", label: "项目数据" },
+    ],
+  },
 ];
 
 const SCOPE_LABELS_ZH: Record<string, string> = {
@@ -122,19 +133,28 @@ export function SettingsScreen() {
             </button>
             <div className="text-xs font-bold text-slate-500 uppercase tracking-widest">设置</div>
           </div>
-          {SECTIONS.map((s) => (
-            <button
-              key={s.key}
-              type="button"
-              onClick={() => setSection(s.key)}
-              className={`w-full text-left px-3 py-2 rounded-md text-sm transition-colors ${
-                section === s.key
-                  ? "bg-indigo-50 dark:bg-indigo-600/20 text-indigo-600 dark:text-indigo-400 font-medium"
-                  : "text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800/50"
-              }`}
-            >
-              {s.label}
-            </button>
+          {SECTION_GROUPS.map((group, groupIndex) => (
+            <div key={group.label} className={groupIndex > 0 ? "pt-4" : ""}>
+              <div className="px-3 pb-1.5 text-[10px] font-mono uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                {group.label}
+              </div>
+              <div className="space-y-1">
+                {group.sections.map((s) => (
+                  <button
+                    key={s.key}
+                    type="button"
+                    onClick={() => setSection(s.key)}
+                    className={`w-full text-left px-3 py-2 rounded-md text-sm transition-colors ${
+                      section === s.key
+                        ? "bg-indigo-50 dark:bg-indigo-600/20 text-indigo-600 dark:text-indigo-400 font-medium"
+                        : "text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800/50"
+                    }`}
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           ))}
         </aside>
 
@@ -2966,6 +2986,8 @@ function DataSection() {
   } | null>(null);
   const [purging, setPurging] = useState(false);
   const [proxyBusy, setProxyBusy] = useState<"prepare" | "clear" | "">("");
+  const [roughCutMigrationBusy, setRoughCutMigrationBusy] = useState(false);
+  const [backupBusy, setBackupBusy] = useState(false);
   const [proxyStats, setProxyStats] = useState<{
     bytes: number;
     files: number;
@@ -3043,6 +3065,44 @@ function DataSection() {
     }
   };
 
+  const handleRegenerateLegacyRoughCuts = async () => {
+    if (!window.videoAnalyzer?.regenerateLegacyEditPlans) return;
+    const ok = await confirm({
+      title: "重剪旧粗剪方案",
+      description: "将按素材驱动的新流程生成新版方案。旧方案与当前选中方案都会保留。",
+      confirmLabel: "开始重剪",
+    });
+    if (!ok) return;
+    setRoughCutMigrationBusy(true);
+    setStatusMessage("正在重剪旧方案…");
+    try {
+      const result = await window.videoAnalyzer.regenerateLegacyEditPlans({
+        activate: false,
+      });
+      setStatusMessage(
+        `已重剪 ${result.regenerated} 个，跳过 ${result.skipped} 个，失败 ${result.failed} 个`,
+      );
+    } catch (error) {
+      setStatusMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRoughCutMigrationBusy(false);
+    }
+  };
+
+  const handleCreateBackup = async () => {
+    if (!window.videoAnalyzer?.createDataBackup) return;
+    setBackupBusy(true);
+    setStatusMessage("");
+    try {
+      const result = await window.videoAnalyzer.createDataBackup();
+      if (!result.cancelled) setStatusMessage("元数据备份已创建");
+    } catch (error) {
+      setStatusMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
   return (
     <>
       <h2 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">项目数据</h2>
@@ -3072,9 +3132,29 @@ function DataSection() {
             刷新
           </Button>
           <Button
+            variant="outline"
+            size="sm"
+            disabled={backupBusy || !window.videoAnalyzer?.createDataBackup}
+            onClick={handleCreateBackup}
+            className="border-slate-200 dark:border-slate-800"
+          >
+            <DatabaseBackup className="mr-1.5 h-4 w-4" />
+            {backupBusy ? "正在备份" : "创建元数据备份"}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={roughCutMigrationBusy || !window.videoAnalyzer?.regenerateLegacyEditPlans}
+            onClick={handleRegenerateLegacyRoughCuts}
+            className="border-slate-200 dark:border-slate-800"
+          >
+            <RefreshCw className={`mr-1.5 h-4 w-4 ${roughCutMigrationBusy ? "animate-spin" : ""}`} />
+            重剪旧粗剪
+          </Button>
+          <Button
             variant="ghost"
             size="sm"
-            disabled={purging}
+            disabled={purging || !window.videoAnalyzer}
             onClick={handlePurge}
             className="text-red-600 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-500/10"
           >
@@ -3083,6 +3163,14 @@ function DataSection() {
           </Button>
         </div>
         {statusMessage && <p className="text-xs text-slate-500">{statusMessage}</p>}
+      </section>
+      <section className="rounded-xl border border-slate-200 bg-white p-6 text-sm dark:border-slate-800 dark:bg-[#0E0E10]">
+        <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">隐私与恢复</h3>
+        <div className="mt-3 space-y-2 text-[12.5px] text-slate-600 dark:text-slate-300">
+          <p>视频、字幕和分析 artifact 保存在本机项目目录。</p>
+          <p>远程模型只在对应任务被分配到远程供应商时接收该任务所需内容。</p>
+          <p>元数据备份包含 SQLite 与加密配置，不包含视频和分析 artifact。</p>
+        </div>
       </section>
       <section className="rounded-xl border border-slate-200 bg-white p-6 text-sm dark:border-slate-800 dark:bg-[#0E0E10]">
         <div className="flex items-start justify-between gap-6">

@@ -1,18 +1,22 @@
 import { useCallback } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useNavigationStore } from "../stores/navigation";
 import { useSelectionStore } from "../stores/selection";
 import { useAnalysisCacheStore } from "../stores/analysis-cache";
 import type { AnalysisOptions } from "../types";
+import { openAppTarget } from "../navigation/open-app-target";
+import { trackFirstUseEvent } from "../product/first-use-funnel";
 
 export function useStartAnalysis() {
   const qc = useQueryClient();
 
   return useCallback(
     (videoId: string, pipelineId: string = "builtin-pipeline", optionsOverride?: AnalysisOptions) => {
-      useSelectionStore.getState().setActiveVideoId(videoId);
-      useSelectionStore.getState().setActiveAnalysisId(null);
-      useNavigationStore.getState().setLocation({ module: "analysis", screen: "progress" });
+      openAppTarget({
+        location: { module: "analysis", screen: "progress" },
+        videoId,
+        analysisId: null,
+      });
+      trackFirstUseEvent("first_task_started", { pipeline: pipelineId });
 
       // 乐观把视频切到 analyzing,让进度屏立刻进入"分析中"视图(失败/取消/中断重试都走这里)。
       // 不切的话 status 仍是 failed/cancelled,ProgressScreen 头部会卡在终态、按钮显示"重试"。

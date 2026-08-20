@@ -6,6 +6,9 @@ import './index.css';
 import { AppProvider } from './AppContext.tsx';
 import { ThemeProvider } from './components/theme-provider.tsx';
 import { queryClient } from './queries/client.ts';
+import { markRendererBootstrap } from './product/performance.ts';
+
+markRendererBootstrap();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

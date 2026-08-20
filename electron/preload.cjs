@@ -43,6 +43,7 @@ const CHANNELS = [
   { method: "saveConfig", channel: "config:save", kind: "invoke" },
   { method: "getConfigField", channel: "config:getField", kind: "invoke" },
   { method: "saveConfigField", channel: "config:setField", kind: "invoke" },
+  { method: "exportBetaFeedback", channel: "feedback:exportBeta", kind: "invoke" },
 
   // ── videos ──
   { method: "listVideos", channel: "videos:list", kind: "invoke" }, // 默认 {} ,见 OVERRIDES
@@ -55,6 +56,13 @@ const CHANNELS = [
   { method: "getAnalysis", channel: "analyses:get", kind: "invoke" },
   { method: "deleteAnalysis", channel: "analyses:delete", kind: "invoke" },
   { method: "updateAnalysisResult", channel: "analyses:updateResult", kind: "invoke" },
+
+  // ── canonical video understanding ──
+  { method: "ensureVideoUnderstanding", channel: "understanding:ensure", kind: "invoke" },
+  { method: "getVideoUnderstanding", channel: "understanding:get", kind: "invoke" },
+  { method: "listVideoUnderstandingStatus", channel: "understanding:listStatus", kind: "invoke" },
+  { method: "onUnderstandingProgress", channel: "understanding:progress", kind: "event" },
+  { method: "searchUnderstanding", channel: "understanding:search", kind: "invoke" },
 
   // ── collections ──
   { method: "listCollections", channel: "collections:list", kind: "invoke" },
@@ -119,6 +127,7 @@ const CHANNELS = [
   { method: "saveEditPlan", channel: "editPlans:save", kind: "invoke" },
   { method: "deleteEditPlan", channel: "editPlans:delete", kind: "invoke" },
   { method: "generateEditPlan", channel: "editPlans:generate", kind: "invoke" },
+  { method: "regenerateLegacyEditPlans", channel: "editPlans:regenerateLegacy", kind: "invoke" },
   { method: "getEditPlanPreview", channel: "editPlans:getPreview", kind: "invoke" },
   { method: "renderEditPlanPreview", channel: "editPlans:renderPreview", kind: "invoke" },
   { method: "exportEditPlanVideo", channel: "editPlans:exportVideo", kind: "invoke" },
@@ -170,6 +179,7 @@ const CHANNELS = [
   // ── 数据管理 ──
   { method: "getDataInfo", channel: "data:getInfo", kind: "invoke" },
   { method: "openDataFolder", channel: "data:openFolder", kind: "invoke" },
+  { method: "createDataBackup", channel: "data:createBackup", kind: "invoke" },
   { method: "purgeAllData", channel: "data:purgeAll", kind: "invoke" },
 
   // ── 扩展桥 (ns: extensionBridge) ──

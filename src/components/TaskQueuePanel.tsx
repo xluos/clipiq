@@ -5,10 +5,11 @@
 import { type FunctionComponent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useApp, type ModelDownloadProgress } from "../AppContext";
 import { useTaskQueueStore } from "../stores/tasks";
-import { setActiveCollectionId } from "../screens/ContentLibraryScreen";
+import { setActiveCollectionId } from "../product/active-collection";
 import type { QueueTask } from "../electron-api";
 import type { Account, Collection, Video } from "../types";
 import { Cpu, X, ChevronRight, AlertTriangle, UserSquare2, Download, Sparkles, Clock } from "lucide-react";
+import { openAppTarget } from "../navigation/open-app-target";
 
 // ─── 通用任务条目类型 ─────────────────────────────────
 
@@ -238,18 +239,16 @@ export const TaskQueueButton: FunctionComponent<{ collapsed: boolean }> = ({ col
 // ─── Drawer ────────────────────────────────────────────
 
 const TaskQueueDrawer: FunctionComponent<{ onClose: () => void; sidebarWidth: number }> = ({ onClose, sidebarWidth }) => {
-  const { setLocation, setActiveProjectId, setCurrentScreen, refreshAnalyses, videos } = useApp();
+  const { setLocation, setCurrentScreen, refreshAnalyses, videos } = useApp();
   const { analysisTasks, contentTasks, accountTasks, downloadTasks, methodologyTasks, failedAnalyses, totalRunning, queued } = useTaskQueueData();
 
   const openProject = (videoId: string) => {
-    setActiveProjectId(videoId);
-    setLocation({ module: "analysis", screen: "progress" });
+    openAppTarget({ location: { module: "analysis", screen: "progress" }, videoId });
     onClose();
   };
 
   const openAccount = (accountId: string) => {
-    try { window.sessionStorage.setItem("clipiq-active-account-id", accountId); } catch { /* noop */ }
-    setLocation({ module: "account", screen: "detail" });
+    openAppTarget({ location: { module: "account", screen: "detail" }, accountId });
     onClose();
   };
 

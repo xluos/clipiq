@@ -44,6 +44,10 @@ if (process.platform === "win32") {
       const mappedDriveRoot = driveRoot.replace(/[\\/]+$/, "");
 
       if (nativeRoot.startsWith("\\\\")) {
+        // Vite's default fs.watch backend is unreliable on Windows drive
+        // letters mapped to WSL shares (it can report a regular file as
+        // EISDIR). Let vite.config.ts switch only these workspaces to polling.
+        process.env.CLIPIQ_WSL_MAPPED_WORKSPACE = "1";
         fs.realpathSync.native = (input, options) => {
           const resolved = originalNativeRealpath(input, options);
           return remapWslNetworkPath(resolved, nativeRoot, mappedDriveRoot);

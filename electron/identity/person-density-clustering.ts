@@ -8,6 +8,7 @@ export type PersonDensityClusterPolicy = {
   neighborThreshold: number;
   minimumCoreObservations: number;
   minimumClusterSimilarity: number;
+  materializeSingletons: boolean;
 };
 
 export const SFACE_DENSITY_CLUSTER_POLICY: PersonDensityClusterPolicy = {
@@ -15,6 +16,7 @@ export const SFACE_DENSITY_CLUSTER_POLICY: PersonDensityClusterPolicy = {
   neighborThreshold: 0.7,
   minimumCoreObservations: 3,
   minimumClusterSimilarity: 0.5,
+  materializeSingletons: true,
 };
 
 export type AutomaticPersonCluster = {
@@ -263,6 +265,25 @@ export function planUnassignedPersonClusters(input: {
     });
     indexes.forEach((index) => usedObservationIndexes.add(index));
     plannedPersonIds.add(personId);
+  }
+  if (policy.materializeSingletons) {
+    for (let index = 0; index < observations.length; index += 1) {
+      if (usedObservationIndexes.has(index)) continue;
+      const observation = observations[index];
+      const personId = stableAutomaticPersonId(observation);
+      if (unavailablePersonIds.has(personId) || plannedPersonIds.has(personId)) continue;
+      clusters.push({
+        person: {
+          id: personId,
+          representativeThumbnailUrl: observation.representativeThumbnailUrl,
+          status: "auto",
+        },
+        appearanceIds: observation.appearanceIds,
+        observationCount: 1,
+        minimumSimilarity: 1,
+      });
+      plannedPersonIds.add(personId);
+    }
   }
   return clusters;
 }

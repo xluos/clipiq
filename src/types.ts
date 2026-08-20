@@ -382,6 +382,8 @@ export type AudienceReaction = {
 
 export type AnalysisNode = {
   id: string;
+  shotId?: string;
+  eventId?: string;
   startSec: number;
   endSec: number;
   title: string;
@@ -417,6 +419,7 @@ export type AnalysisNode = {
 
 // PR2 金字塔管线: medium_text 合并出来的镜头级上下文, 喂给主分析做评审 + UI 镜头时间线渲染
 export type ShotContext = {
+  shotId?: string;
   shotIndex: number;
   startSec: number;
   endSec: number;
@@ -696,7 +699,7 @@ export type AppLocation =
   | { module: "video";     screen: "list" | "detail" }
   | { module: "library";   screen: "list" | "upload" | "shot-list" | "shot-detail" }
   | { module: "account";   screen: "hub" | "list" | "detail" | "methodology" | "collection" }
-  | { module: "studio";    screen: "list" | "editor" }
+  | { module: "studio";    screen: "list" | "automatic" | "editor" }
   | { module: "settings" }
   | { module: "diagnostics" };
 
@@ -760,6 +763,11 @@ export type Shot = {
   endSec: number;
   thumbnailUrl?: string;
   description: string;             // 自动镜头描述
+  understandingId?: string;
+  boundarySource?: UnderstoodShot["boundarySource"];
+  descriptionConfidence?: number;
+  evidence?: UnderstandingEvidence[];
+  fusedText?: UnderstoodShot["fusedText"];
   shotType?: string;
   cameraMovement?: string;
   usageTags: string[];             // 用户/LLM 标的用途标签: ["开场","转场","B-roll"]
@@ -781,6 +789,11 @@ export type Person = {
   status: PersonStatus;
   mergedIntoPersonId?: string;
   appearanceCount?: number;
+  videoCount?: number;
+  totalScreenTimeSec?: number;
+  speakingTimeSec?: number;
+  firstSeenAt?: { videoId: string; timeSec: number };
+  lastSeenAt?: { videoId: string; timeSec: number };
   createdAt?: string;
   updatedAt?: string;
 };
@@ -1174,6 +1187,206 @@ export type EditPlanStoryOutline = {
     purpose: string;
     candidateIds: string[];
   }>;
+};
+
+export type EditPlanCreativeBrief = {
+  title: string;
+  theme: string;
+  logline: string;
+  audiencePromise: string;
+  hookStrategy: string;
+  endingStrategy: string;
+  styleKeywords: string[];
+  primaryPersonIds: string[];
+  editingGoal: string;
+};
+
+export type PersonContinuityAudit = {
+  primaryPersonIds: string[];
+  representedPersonIds: string[];
+  unknownIdentityClipCount: number;
+  protagonistClipCount: number;
+  longestProtagonistGap: number;
+  continuityScore: number;
+};
+
+export type UnderstandingLevel = "index" | "semantic" | "editing";
+
+export type UnderstandingCapability =
+  | "media"
+  | "shots"
+  | "transcript"
+  | "onscreen_text"
+  | "shot_descriptions"
+  | "persons"
+  | "events"
+  | "speakers"
+  | "word_timing"
+  | "chapters"
+  | "search_index";
+
+export type EvidenceSource =
+  | "ffprobe"
+  | "ffmpeg_scene"
+  | "whisper"
+  | "ocr"
+  | "vision_model"
+  | "yunet"
+  | "sface"
+  | "sherpa"
+  | "manual"
+  | "legacy_analysis";
+
+export type UnderstandingSourceFingerprint = {
+  size: number;
+  mtimeMs: number;
+  sha256?: string;
+};
+
+export type UnderstandingEvidence = {
+  id: string;
+  source: EvidenceSource;
+  modelId?: string;
+  artifactRef?: string;
+  startSec?: number;
+  endSec?: number;
+  confidence?: number;
+};
+
+export type UnderstandingLimitation = {
+  capability: UnderstandingCapability;
+  code: string;
+  message: string;
+};
+
+export type OnScreenTextSegment = {
+  id: string;
+  startSec: number;
+  endSec: number;
+  text: string;
+  normalizedText?: string;
+  box?: [number, number, number, number];
+  confidence?: number;
+  evidenceId: string;
+};
+
+export type UnderstandingChapter = {
+  id: string;
+  startSec: number;
+  endSec: number;
+  shotIds: string[];
+  title?: string;
+  summary: string;
+  evidenceIds: string[];
+};
+
+export type PersonClusterRef = {
+  personId: string;
+  representativeThumbnailUrl?: string;
+  appearanceCount: number;
+  confidence?: number;
+};
+
+export type UnderstoodShot = {
+  id: string;
+  videoId: string;
+  understandingId: string;
+  index: number;
+  startSec: number;
+  endSec: number;
+  boundarySource: "scene_cut" | "fallback_partition" | "manual";
+  description?: string;
+  descriptionConfidence?: number;
+  keyframes: Array<{
+    timeSec: number;
+    thumbnailUrl: string;
+    role: "start" | "middle" | "end" | "salient";
+  }>;
+  transcriptSegments: ShotTranscriptSegment[];
+  onScreenTextSegments?: OnScreenTextSegment[];
+  fusedText?: {
+    caption: string;
+    keywords: string[];
+    evidenceIds: string[];
+  };
+  personIds: string[];
+  eventSegments?: ShotEventSegment[];
+  evidence: UnderstandingEvidence[];
+};
+
+export type VideoUnderstanding = {
+  id: string;
+  videoId: string;
+  schemaVersion: 1;
+  pipelineVersion: string;
+  sourceFingerprint: UnderstandingSourceFingerprint;
+  status: "pending" | "running" | "completed" | "partial" | "failed";
+  requestedLevel: UnderstandingLevel;
+  completedCapabilities: UnderstandingCapability[];
+  durationSec: number;
+  language?: string;
+  summary?: string;
+  shots: UnderstoodShot[];
+  chapters?: UnderstandingChapter[];
+  persons: PersonClusterRef[];
+  limitations: UnderstandingLimitation[];
+  generatedAt: string;
+  updatedAt: string;
+};
+
+/** 下游分析与剪辑共用的、可追溯到时间轴证据的文本投影。 */
+export type VideoUnderstandingText = {
+  schemaVersion: 1;
+  understandingId: string;
+  videoId: string;
+  summary: string;
+  chapters: Array<UnderstandingChapter>;
+  shots: Array<{
+    shotId: string;
+    startSec: number;
+    endSec: number;
+    text: string;
+    visualDescription?: string;
+    transcript?: string;
+    onScreenText?: string;
+    eventSummaries: string[];
+    personIds: string[];
+    evidenceIds: string[];
+  }>;
+  generatedAt: string;
+};
+
+/** SQLite 中的轻量 canonical 记录；大型证据与完整对象通过 manifest/artifact 装配。 */
+export type VideoUnderstandingRecord = Pick<
+  VideoUnderstanding,
+  | "id"
+  | "videoId"
+  | "schemaVersion"
+  | "pipelineVersion"
+  | "sourceFingerprint"
+  | "status"
+  | "requestedLevel"
+  | "completedCapabilities"
+  | "language"
+  | "summary"
+> & {
+  manifestPath: string;
+  durationMs?: number;
+  errorMessage?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type UnderstandingSearchResult = {
+  videoId: string;
+  understandingId: string;
+  entityType: "video" | "chapter" | "shot" | "event";
+  entityId: string;
+  startSec: number;
+  endSec: number;
+  evidenceIds: string[];
+  snippet: string;
+  score: number;
 };
 
 export type UsefulCandidateAssessment = {
@@ -1578,6 +1791,8 @@ export type EditPlan = {
      */
     plannerExecution?: EditorialModelExecutionTraceV1;
     storyOutline?: EditPlanStoryOutline;
+    creativeBrief?: EditPlanCreativeBrief;
+    personContinuity?: PersonContinuityAudit;
     usefulContent?: {
       inventoryDigest: string;
       retention: UsefulRetentionMetrics;

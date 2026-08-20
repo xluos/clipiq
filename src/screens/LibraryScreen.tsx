@@ -26,6 +26,7 @@ import {
   Check,
   Tags,
   X,
+  Scissors,
 } from "lucide-react";
 import { PeopleManager } from "../components/PeopleManager";
 import {
@@ -44,18 +45,18 @@ import {
   videoDirectoryName,
   videoDirectoryPath,
 } from "../lib/library-analysis-view";
-import {
-  ensureVideoAnalyzed,
-  needsVideoAnalysis,
-} from "../lib/video-analysis-service";
+import { ensureVideoUnderstood, needsVideoUnderstanding } from "../lib/video-understanding-service";
 import { PlayableVideoPlayer } from "../components/PlayableVideoPlayer";
+import { setActiveStudioSessionId } from "../product/active-studio-session";
+import { createStudioSessionFromAssets } from "../features/studio/create-session";
 
 export function LibraryScreen() {
   const { currentLocation } = useApp();
   if (currentLocation.module !== "library") return null;
   const screen = currentLocation.screen;
   if (screen === "shot-list") return <ShotListScreen />;
-  if (screen === "shot-detail") return <ShotDetailScreen />;
+  // 旧位置仍可能从持久化导航状态恢复；详情完成前安全回退到可用的镜头列表。
+  if (screen === "shot-detail") return <ShotListScreen />;
   if (screen === "upload") return <LibraryUploadScreen />;
   return <LibraryListScreen />;
 }
@@ -112,7 +113,7 @@ type LibraryAnalysisFilter =
   | "interrupted";
 
 function LibraryListScreen() {
-  const { projects, setLocation, shotsByAsset, analysesByVideo } = useApp();
+  const { projects, setLocation, shotsByAsset, analysesByVideo, upsertSession } = useApp();
   const identityEvidence = useIdentityEvidence();
   const [view, setView] = useState<"assets" | "people">("assets");
   const [analysisFilter, setAnalysisFilter] = useState<LibraryAnalysisFilter>("all");
@@ -121,6 +122,7 @@ function LibraryListScreen() {
   const [personFilter, setPersonFilter] = useState("");
   const [favoriteOnly, setFavoriteOnly] = useState(false);
   const [query, setQuery] = useState("");
+  const [searchMatchIds, setSearchMatchIds] = useState<Set<string> | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [tagDraft, setTagDraft] = useState("");
   const [analyzingIds, setAnalyzingIds] = useState<Set<string>>(new Set());
@@ -166,10 +168,32 @@ function LibraryListScreen() {
       );
   }, [appearances, assets, people]);
 
+  useEffect(() => {
+    const normalized = query.trim();
+    if (!normalized || !window.videoAnalyzer?.searchUnderstanding) {
+      setSearchMatchIds(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      window.videoAnalyzer!.searchUnderstanding({ query: normalized, limit: 100 })
+        .then((results) => {
+          if (!cancelled) setSearchMatchIds(new Set(results.map((result) => result.videoId)));
+        })
+        .catch(() => {
+          if (!cancelled) setSearchMatchIds(null);
+        });
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query]);
+
   const filtered = useMemo(() => {
     return assets.filter((a) => {
       const shots = shotsByAsset[a.id] || a.shots || [];
-      const needsAnalysis = needsVideoAnalysis(a, shots);
+      const needsAnalysis = needsVideoUnderstanding(shots);
       if (analysisFilter === "needs-analysis" && !needsAnalysis) return false;
       if (analysisFilter === "completed" && needsAnalysis) return false;
       if (analysisFilter === "analyzing" && a.status !== "analyzing") return false;
@@ -186,6 +210,7 @@ function LibraryListScreen() {
         if (!shots.some((s) => s.isFavorite)) return false;
       }
       if (query) {
+        if (searchMatchIds) return searchMatchIds.has(a.id);
         const q = query.toLowerCase();
         const searchable = [
           a.title,
@@ -210,12 +235,13 @@ function LibraryListScreen() {
     favoriteOnly,
     personFilter,
     query,
+    searchMatchIds,
     shotsByAsset,
     tagFilter,
   ]);
 
   const pendingFiltered = filtered.filter((asset) =>
-    needsVideoAnalysis(asset, shotsByAsset[asset.id] || asset.shots || [])
+    needsVideoUnderstanding(shotsByAsset[asset.id] || asset.shots || [])
   );
   const selectedAssets = assets.filter((asset) => selectedIds.has(asset.id));
 
@@ -251,16 +277,6 @@ function LibraryListScreen() {
     };
   }, [assets]);
 
-  const setLocalAnalysisStatus = (videoId: string, status: Video["status"]) => {
-    queryClient.setQueryData<Video[]>(["videos", {}], (current = []) =>
-      current.map((video) =>
-        video.id === videoId
-          ? { ...video, status, updatedAt: new Date().toISOString() }
-          : video
-      )
-    );
-  };
-
   const analyzeAssets = async (targets: Video[]) => {
     if (!window.videoAnalyzer || targets.length === 0) return;
     setActionError("");
@@ -268,18 +284,17 @@ function LibraryListScreen() {
     for (let index = 0; index < targets.length; index += 1) {
       const asset = targets[index];
       setAnalyzingIds((current) => new Set(current).add(asset.id));
-      setLocalAnalysisStatus(asset.id, "analyzing");
-      setBatchProgress(`分析 ${index + 1}/${targets.length} · ${asset.title}`);
+      setBatchProgress(`理解 ${index + 1}/${targets.length} · ${asset.title}`);
       try {
-        await ensureVideoAnalyzed(window.videoAnalyzer, asset, {
-          pipelineId: "builtin-pipeline",
+        await ensureVideoUnderstood(window.videoAnalyzer, asset.id, {
+          level: "semantic",
           onProgress: (event) => {
-            const detail = [event.stage, event.message]
+            const detail = [event.capability, event.message]
               .map((value) => String(value || "").trim())
               .filter(Boolean)
               .join(" · ");
             setBatchProgress(
-              `分析 ${index + 1}/${targets.length} · ${asset.title}`
+              `理解 ${index + 1}/${targets.length} · ${asset.title}`
               + (detail ? ` · ${detail}` : ""),
             );
           },
@@ -287,7 +302,6 @@ function LibraryListScreen() {
         await refreshLibraryAnalysisData();
       } catch (error) {
         failures.push(`${asset.title}：${error instanceof Error ? error.message : String(error)}`);
-        setLocalAnalysisStatus(asset.id, "failed");
       } finally {
         setAnalyzingIds((current) => {
           const next = new Set(current);
@@ -354,6 +368,14 @@ function LibraryListScreen() {
     }
   };
 
+  const createRoughCutFromSelection = () => {
+    if (selectedAssets.length === 0) return;
+    const session = createStudioSessionFromAssets(selectedAssets.map((asset) => asset.id));
+    upsertSession(session);
+    setActiveStudioSessionId(session.id);
+    setLocation({ module: "studio", screen: "editor" });
+  };
+
   const uploadLoc: AppLocation = { module: "library", screen: "upload" };
   const shotListLoc: AppLocation = { module: "library", screen: "shot-list" };
 
@@ -389,7 +411,7 @@ function LibraryListScreen() {
                   className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] disabled:opacity-50"
                 >
                   <Sparkles className="w-3.5 h-3.5" strokeWidth={1.5} />
-                  分析当前筛选 · {pendingFiltered.length}
+                  理解当前筛选 · {pendingFiltered.length}
                 </button>
               </div>
             )}
@@ -406,8 +428,8 @@ function LibraryListScreen() {
                   onChange={(value) => setAnalysisFilter(value as LibraryAnalysisFilter)}
                   options={[
                     ["all", "全部状态"],
-                    ["needs-analysis", "待分析"],
-                    ["completed", "已分析"],
+                    ["needs-analysis", "待理解"],
+                    ["completed", "可搜索"],
                     ["analyzing", "分析中"],
                     ["interrupted", "已中断"],
                   ]}
@@ -488,6 +510,13 @@ function LibraryListScreen() {
                 className="h-7 px-3 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11.5px] text-slate-700 dark:text-slate-200 disabled:opacity-40"
               >
                 添加标签
+              </button>
+              <button
+                onClick={createRoughCutFromSelection}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md bg-indigo-600 px-3 text-[11.5px] text-white hover:bg-indigo-700"
+              >
+                <Scissors className="h-3.5 w-3.5" strokeWidth={1.5} />
+                用已选素材新建粗剪
               </button>
               <button
                 onClick={() => setSelectedIds(new Set())}
@@ -607,7 +636,7 @@ function EmptyLibrary({ onUpload }: { onUpload: () => void }) {
       </div>
       <h2 className="text-[16px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">素材库还是空的</h2>
       <p className="mt-2 text-[13.5px] text-slate-600 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
-        把拍摄素材上传到素材库,会自动分镜并描述每个镜头,后续在剪辑助手里可以直接用。
+        把拍摄素材上传到素材库,会自动分镜并描述每个镜头,后续在剪辑中可以直接用。
       </p>
       <button
         onClick={onUpload}
@@ -644,14 +673,14 @@ const AssetCard: FunctionComponent<{
   const shotCount = shots.length;
   const displayTitle = assetContentTitle(asset, shots);
   const contentSummary = summary || shots[0]?.description;
-  const analyzed = !needsVideoAnalysis(asset, shots);
+  const analyzed = !needsVideoUnderstanding(shots);
   const statusLabel = analyzed
-    ? "已分析"
+    ? "可搜索"
     : analyzing || asset.status === "analyzing"
       ? "分析中"
       : asset.status === "interrupted"
         ? "已中断"
-        : "待分析";
+        : "待理解";
   return (
     <article
       className="text-left bg-white dark:bg-slate-900/40 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden hover:border-slate-300 dark:hover:border-slate-700 transition-colors"
@@ -748,14 +777,16 @@ const AssetCard: FunctionComponent<{
 // ─────────────────────────────────────────────────────────────
 // upload (composer 简化版,接入主进程后会复用 HomeScreen 的 inspectVideoPath / openVideoFile)
 
-function LibraryUploadScreen() {
+export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boolean }) {
   const {
     setLocation,
     setProjects,
     setActiveProjectId,
     upsertSession,
   } = useApp();
-  const backToList: AppLocation = { module: "library", screen: "list" };
+  const backToList: AppLocation = studioEntry
+    ? { module: "studio", screen: "list" }
+    : { module: "library", screen: "list" };
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<string>("");
   const [goal, setGoal] = useState("从全部素材中剪出一条有起承转合、人物与环境兼顾的旅行短片");
@@ -881,9 +912,9 @@ function LibraryUploadScreen() {
       setActiveProjectId(id);
       setActiveAssetId(id);
 
-      setBusy("分析素材内容...");
-      await ensureVideoAnalyzed(window.videoAnalyzer, newVideo, {
-        pipelineId: "builtin-pipeline",
+      setBusy("理解素材内容...");
+      await ensureVideoUnderstood(window.videoAnalyzer, newVideo.id, {
+        level: "semantic",
       });
       await refreshLibraryAnalysisData();
       setBusy("");
@@ -902,13 +933,15 @@ function LibraryUploadScreen() {
           className="inline-flex items-center gap-1.5 h-8 px-2 rounded-md text-[13px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/60"
         >
           <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.5} />
-          素材库
+          {studioEntry ? "剪辑" : "素材库"}
         </button>
-        <h1 className="text-[14px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">导入素材</h1>
+        <h1 className="text-[14px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+          {studioEntry ? "从目录新建粗剪" : "导入素材"}
+        </h1>
       </header>
       <main className="flex-1 overflow-y-auto">
         <div className="max-w-4xl mx-auto px-8 py-10 space-y-6">
-          <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/40 p-6">
+          {studioEntry && <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/40 p-6">
             <div className="flex items-start gap-3">
               <div className="w-10 h-10 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 flex items-center justify-center shrink-0">
                 <Sparkles className="w-4 h-4 text-slate-600 dark:text-slate-300" strokeWidth={1.5} />
@@ -1077,9 +1110,9 @@ function LibraryUploadScreen() {
                 </div>
               </div>
             )}
-          </section>
+          </section>}
 
-          <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/40 p-5 flex items-center gap-4">
+          {!studioEntry && <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/40 p-5 flex items-center gap-4">
             <UploadIcon className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" strokeWidth={1.5} />
             <div className="min-w-0">
               <h2 className="text-[14px] font-medium text-slate-900 dark:text-slate-100">只导入一条素材</h2>
@@ -1093,7 +1126,7 @@ function LibraryUploadScreen() {
             >
               选择文件
             </button>
-          </section>
+          </section>}
           {error && (
             <div className="rounded-md border border-rose-200 dark:border-rose-900/50 bg-rose-50 dark:bg-rose-950/30 px-3 py-2.5 text-[13px] text-rose-700 dark:text-rose-300">
               {error}
@@ -1147,8 +1180,8 @@ function ShotListScreen() {
     setAnalyzing(true);
     setAnalysisError("");
     try {
-      await ensureVideoAnalyzed(window.videoAnalyzer, asset, {
-        pipelineId: "builtin-pipeline",
+      await ensureVideoUnderstood(window.videoAnalyzer, asset.id, {
+        level: "semantic",
       });
       await refreshLibraryAnalysisData();
       setSelectedIdx(0);
@@ -1275,7 +1308,7 @@ function ShotListScreen() {
                 className="mt-3 inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[12.5px] disabled:opacity-50"
               >
                 <Sparkles className="w-3 h-3" strokeWidth={1.5} />
-                {analyzing ? "分析中..." : "分析素材"}
+                {analyzing ? "理解中..." : "理解素材"}
               </button>
               {analysisError && (
                 <p className="mt-3 text-[11.5px] text-red-600 dark:text-red-400">
@@ -1392,24 +1425,6 @@ function ShotListScreen() {
           )}
         </aside>
       </div>
-    </div>
-  );
-}
-
-// ─────────────────────────────────────────────────────────────
-// shot-detail (留 placeholder)
-
-function ShotDetailScreen() {
-  const { setLocation } = useApp();
-  return (
-    <div className="flex-1 flex flex-col items-center justify-center bg-slate-50 dark:bg-[#0A0A0B] gap-4">
-      <p className="text-[13px] text-slate-500">镜头详情视图开发中</p>
-      <button
-        onClick={() => setLocation({ module: "library", screen: "shot-list" })}
-        className="h-9 px-4 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] text-slate-700 dark:text-slate-300"
-      >
-        返回镜头列表
-      </button>
     </div>
   );
 }

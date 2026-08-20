@@ -5,6 +5,7 @@
 
 import { type FunctionComponent, type ReactNode, useEffect, useRef, useState } from "react";
 import { Download, Loader2, FileJson, FileArchive, Film } from "lucide-react";
+import { trackFirstUseEvent } from "../product/first-use-funnel";
 
 type Props = {
   scope: "account" | "collection";
@@ -40,6 +41,7 @@ export const ExportButton: FunctionComponent<Props> = ({ scope, id, disabled }) 
       const includeMedia = mode === "zip-media";
       const r = await window.videoAnalyzer?.exportBundle?.({ scope, id, format, includeMedia });
       if (r && !r.canceled) {
+        trackFirstUseEvent("first_export", { format, includeMedia });
         let text = `已导出 ${r.videoCount ?? 0} 条视频 · ${r.analysisCount ?? 0} 份分析`;
         if (format === "zip") {
           if (r.frameFileCount) text += ` · ${r.frameFileCount} 张帧截图`;

@@ -1,10 +1,11 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { ipc } from "./ipc-client";
+import { measureAsync } from "../product/performance";
 
 export function useAnalyses(videoId: string | null | undefined) {
   return useQuery({
     queryKey: ["analyses", videoId],
-    queryFn: () => ipc.listAnalyses(videoId!),
+    queryFn: () => measureAsync("analyses-list", () => ipc.listAnalyses(videoId!)),
     enabled: !!videoId,
   });
 }
@@ -14,14 +15,14 @@ export function useAnalyses(videoId: string | null | undefined) {
 export function useAllAnalyses() {
   return useQuery({
     queryKey: ["analyses"],
-    queryFn: () => ipc.listAllAnalyses(),
+    queryFn: () => measureAsync("analyses-list-all", () => ipc.listAllAnalyses()),
   });
 }
 
 export function useAnalysis(analysisId: string | null | undefined) {
   return useQuery({
     queryKey: ["analysis", analysisId],
-    queryFn: () => ipc.getAnalysis(analysisId!),
+    queryFn: () => measureAsync("analysis-detail", () => ipc.getAnalysis(analysisId!)),
     enabled: !!analysisId,
   });
 }
