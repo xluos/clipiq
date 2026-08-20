@@ -86,7 +86,7 @@ const {
 } = require("./repositories/shot-repository");
 const { createAnalysisRepository } = require("./repositories/analysis-repository");
 const { withIpcErrorBoundary } = require("./ipc-error");
-const { buildBetaFeedbackBundle } = require("./beta-feedback");
+const { registerBetaDataHandlers } = require("./ipc/beta-data-handlers");
 const {
   createVideoUnderstandingRepository,
   migrateVideoUnderstandingSchema,
@@ -9578,82 +9578,17 @@ app.whenReady().then(async () => {
     return { ok: true };
   });
 
-  ipcMain.handle("feedback:exportBeta", withIpcErrorBoundary(async (_event, input = {}) => {
-    const description = String(input.description || "").trim();
-    if (description.length < 10) throw new Error("反馈内容至少需要 10 个字");
-    const category = ["problem", "suggestion", "experience"].includes(input.category)
-      ? input.category
-      : "experience";
-    const date = new Date().toISOString().replace(/[:.]/g, "-");
-    const selected = await dialog.showSaveDialog({
-      title: "导出 Beta 反馈包",
-      defaultPath: path.join(app.getPath("documents"), `ClipIQ-Beta-Feedback-${date}.json`),
-      filters: [{ name: "JSON", extensions: ["json"] }],
-    });
-    if (selected.canceled || !selected.filePath) return { ok: true, cancelled: true };
+  registerBetaDataHandlers({
+    ipcMain,
+    app,
+    dialog,
+    shell,
+    getDb,
+    log,
+    redactSensitiveText,
+    redactSensitiveValue,
+  });
 
-    const samplesPath = path.join(app.getPath("userData"), "eta-samples.jsonl");
-    const samples = [];
-    try {
-      const raw = await fs.readFile(samplesPath, "utf-8");
-      for (const line of raw.trim().split("\n").filter(Boolean)) {
-        try { samples.push(JSON.parse(line)); } catch { /* ignore malformed history */ }
-      }
-    } catch (error) {
-      if (error?.code !== "ENOENT") log.warn("feedback", `读取诊断摘要失败: ${error?.message || error}`);
-    }
-    const bundle = buildBetaFeedbackBundle(
-      { category, description, contact: input.contact },
-      {
-        appVersion: app.getVersion(),
-        platform: process.platform,
-        arch: process.arch,
-        electronVersion: process.versions.electron || "unknown",
-        samples,
-        sanitize: redactSensitiveValue,
-      },
-    );
-    await fs.writeFile(selected.filePath, `${JSON.stringify(bundle, null, 2)}\n`, "utf-8");
-    shell.showItemInFolder(selected.filePath);
-    return { ok: true, filePath: selected.filePath };
-  }, {
-    code: "BETA_FEEDBACK_EXPORT_FAILED",
-    userAction: "检查保存目录权限后重试",
-    sanitize: redactSensitiveText,
-  }));
-
-  ipcMain.handle("data:createBackup", withIpcErrorBoundary(async () => {
-    const selected = await dialog.showOpenDialog({
-      title: "选择 ClipIQ 备份保存位置",
-      properties: ["openDirectory", "createDirectory"],
-    });
-    if (selected.canceled || !selected.filePaths[0]) return { ok: true, cancelled: true };
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const backupPath = path.join(selected.filePaths[0], `ClipIQ-Backup-${stamp}`);
-    await fs.mkdir(backupPath, { recursive: false });
-    const dbBackupPath = path.join(backupPath, "data.db");
-    const escapedDbBackupPath = dbBackupPath.replace(/'/g, "''");
-    getDb().exec(`VACUUM INTO '${escapedDbBackupPath}'`);
-
-    const configPath = path.join(app.getPath("userData"), "config.json");
-    await fs.copyFile(configPath, path.join(backupPath, "config.json")).catch((error) => {
-      if (error?.code !== "ENOENT") throw error;
-    });
-    await fs.writeFile(path.join(backupPath, "manifest.json"), `${JSON.stringify({
-      schemaVersion: 1,
-      createdAt: new Date().toISOString(),
-      appVersion: app.getVersion(),
-      contents: ["data.db", "config.json"],
-      mediaIncluded: false,
-      note: "视频和分析 artifact 仍保留在原 userData/videos 目录；API Key 密文受当前操作系统账户保护。",
-    }, null, 2)}\n`, "utf-8");
-    shell.openPath(backupPath);
-    return { ok: true, backupPath };
-  }, {
-    code: "DATA_BACKUP_FAILED",
-    userAction: "选择可写目录并确认磁盘空间后重试",
-    sanitize: redactSensitiveText,
-  }));
 
   ipcMain.handle("config:save", async (_event, config) => {
     // 落盘前再过一次 migrate,保证 builtin 永远存在 + schema 永远是 v2

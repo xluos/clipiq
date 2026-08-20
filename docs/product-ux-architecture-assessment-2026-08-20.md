@@ -97,12 +97,13 @@
 ### 2026-08-20 · P3.1 renderer 领域化重构已落地
 
 - [x] renderer 中 42 个 `useApp()` 调用全部迁移到 navigation、selection、config、progress、analysis cache、TanStack Query 和领域 command hooks。
-- [x] 删除 88 字段的 `AppState` 兼容门面；`AppContext.tsx` 从约 357 行缩为 52 行，只保留启动配置注水和全局 IPC 订阅。
+- [x] 删除 88 字段的 `AppState` 兼容门面；`AppContext.tsx` 从约 375 行缩为 57 行，只保留启动配置注水和全局 IPC 订阅。
 - [x] 新增分析索引与分析命令 hooks，页面只订阅所需领域数据；Studio session 和 Video upsert 增加乐观缓存与失败回滚。
-- [x] Settings 的项目数据、播放代理和分析缓存拆为 501 行独立 feature，主文件从本轮开始前约 3,281 行降至约 2,608 行。
-- [x] Studio 的运行摘要、脚本复审、素材审计、字幕、旁白和视觉模板编辑器拆为约 599 行独立 feature，主文件降至约 2,263 行。
-- [x] `src/types.ts` 将视频理解、人物证据和 EditPlan 的约 1,140 行类型域迁到 `src/types/editing.ts`，原文件保留兼容导出并降至约 978 行。
-- [ ] `electron/main.cjs` 继续遵循 touch-it-then-upgrade；后续按被修改的业务域迁移 handler / repository，不进行高回归风险的一次性重写。
+- [x] Settings 的项目数据、播放代理和分析缓存拆为约 532 行独立 feature，主文件从本轮开始前约 3,281 行降至约 2,779 行。
+- [x] Studio 的运行摘要、脚本复审、素材审计、字幕、旁白和视觉模板编辑器拆为约 624 行独立 feature，主文件降至约 2,332 行。
+- [x] `src/types.ts` 将视频理解、人物证据和 EditPlan 的约 1,140 行类型域迁到 `src/types/editing.ts`，原文件保留兼容导出并降至约 1,071 行。
+- [x] 首个 main 领域 handler 样板落地：Beta 反馈与数据备份迁至 `electron/ipc/beta-data-handlers.ts`；IPC 契约测试升级为递归扫描 CJS/TS handler 模块。
+- [ ] `electron/main.cjs` 其余领域继续遵循 touch-it-then-upgrade；后续按被修改的业务域迁移 handler / repository，不进行高回归风险的一次性重写。
 
 本批验证：root / Electron TypeScript 检查通过；全量套件 134 个测试文件、946 项通过、3 项跳过；renderer 与 Electron 生产构建通过。`src` 已无 `useApp()` 调用。
 

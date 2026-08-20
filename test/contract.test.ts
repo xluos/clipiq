@@ -10,7 +10,7 @@ import { createRequire } from "node:module";
 //
 //   ipc-contract.cjs (唯一源)
 //        │ preload.cjs 从它生成(见 preload.smoke.test.js 验证运行时)
-//        ├── main.cjs:每个 invoke channel 必须有 ipcMain.handle;每个 event channel 必须有发射点
+//        ├── main.cjs + ipc 领域模块:每个 invoke channel 必须有 ipcMain.handle;每个 event channel 必须有发射点
 //        └── electron-api.d.ts:顶层 + 各 namespace 的方法集必须与 manifest 一致
 // ───────────────────────────────────────────────────────────────────────────
 
@@ -27,11 +27,18 @@ const { CHANNELS, INVOKE_CHANNELS, EVENT_CHANNELS } = requireCjs("../electron/ip
 
 const dtsSrc = read("src/electron-api.d.ts");
 
-// main + 所有 electron 子模块 (.cjs),事件可能在 runtime 文件里发射
-const electronCjs = readdirSync(resolve(root, "electron"))
-  .filter((f) => f.endsWith(".cjs"))
-  .map((f) => read(`electron/${f}`))
-  .join("\n");
+// main + electron 下的 CJS/TS 领域模块。handler 会按 touch-it-then-upgrade 迁到 ipc/*-handlers.ts,
+// 事件也可能在 runtime 子目录发射,所以必须递归扫描,不能把 main.cjs 当成唯一实现文件。
+function readElectronSources(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const target = resolve(dir, entry.name);
+    if (entry.isDirectory()) return readElectronSources(target);
+    if (!/\.(?:cjs|ts)$/.test(entry.name) || entry.name.includes(".test.")) return [];
+    return [readFileSync(target, "utf8")];
+  });
+}
+
+const electronSources = readElectronSources(resolve(root, "electron")).join("\n");
 
 function captureAll(src: string, re: RegExp): Set<string> {
   return new Set([...src.matchAll(re)].map((m) => m[1]));
@@ -69,7 +76,7 @@ function topLevelKeys(src: string, openerRe: RegExp): Set<string> {
 const sorted = (s: Iterable<string>) => [...s].sort();
 
 describe("IPC 契约: manifest invoke channel ⊆ main handler", () => {
-  const handlerChannels = captureAll(electronCjs, /ipcMain\.(?:handle|on)\(\s*["'`]([^"'`]+)["'`]/g);
+  const handlerChannels = captureAll(electronSources, /ipcMain\.(?:handle|on)\(\s*["'`]([^"'`]+)["'`]/g);
 
   it("manifest 自检(没空)", () => {
     expect(INVOKE_CHANNELS.length).toBeGreaterThan(30);
@@ -84,7 +91,7 @@ describe("IPC 契约: manifest invoke channel ⊆ main handler", () => {
 
 describe("IPC 契约: manifest event channel ⊆ main 发射点", () => {
   const emitted = captureAll(
-    electronCjs,
+    electronSources,
     /(?:\.send|broadcast(?:ToWindows)?)\(\s*["'`]([^"'`]+)["'`]/g,
   );
   // 已知"只监听、main 当前不发射"的死通道(重构期残留,日志流没接到 UI)。
