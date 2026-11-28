@@ -7,12 +7,15 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { EditPlan, VideoClip } from "../src/types";
 import {
-  buildProxyAssemblyArgs,
+  aspectRatioMatchesCanvas,
   buildAudioMixArgs,
+  buildProxyAssemblyArgs,
   buildProxyFinalizeArgs,
   buildProxySegmentArgs,
+  clearDetectedEncoderCache,
   collectProxyCaptions,
   collectProxyWarnings,
+  detectHardwareH264Encoder,
   finalVideoSpecForCanvas,
   preflightEditPlanProxy,
   PROXY_RENDERER_ID,
@@ -20,17 +23,16 @@ import {
   proxyVideoSpecForCanvas,
   renderAttestationInputsFromProxyPreflight,
   renderEditPlanProxy,
+  runWithConcurrency,
   serializeAss,
   serializeSrt,
+  videoEncoderArgsForCodec,
 } from "../electron/editing/proxy-renderer";
 import { validateEditPlan } from "../electron/editing/edit-plan-validator";
-import { createRenderAttestationRequest } from "../electron/editorial/render-attestation";
 import {
-  editorialMediaProbeAttestationDigest,
-} from "../electron/editorial/editorial-evaluation-runner";
-import {
-  parseEditorialMediaProbeIdentity,
-} from "../electron/editorial/media-probe-identity";
+  digestMediaProbeIdentity,
+  parseMediaProbeIdentity,
+} from "../electron/editing/render-identity-helpers";
 
 const execFileAsync = promisify(execFile);
 const moduleRequire = createRequire(import.meta.url);
@@ -213,20 +215,10 @@ describe("受证明代理渲染 preflight", () => {
     if (root) await fs.rm(root, { recursive: true, force: true });
   });
 
-  it("在 FFmpeg 渲染前即可构造完整 render attestation request", () => {
-    const request = createRenderAttestationRequest({
-      requestId: "proxy-preflight-request",
-      requestedAt: "2026-07-26T01:00:00.000Z",
-      executor: {
-        executorId: "fixture-render-executor",
-        executorVersion: "fixture",
-        buildSha256: "a".repeat(64),
-        configurationSha256: "b".repeat(64),
-      },
-      inputs: renderAttestationInputsFromProxyPreflight(preflight),
-    });
+  it("在 FFmpeg 渲染前即可构造完整 render identity inputs", () => {
+    const inputs = renderAttestationInputsFromProxyPreflight(preflight);
 
-    expect(request.inputs).toEqual({
+    expect(inputs).toEqual({
       plan: preflight.plan,
       render: preflight.render,
       sources: preflight.sources,
@@ -242,7 +234,7 @@ describe("受证明代理渲染 preflight", () => {
     expect(Object.isFrozen(preflight)).toBe(true);
   });
 
-  it("Runner probe 与 renderer preflight 使用同一稳定 FFprobe 身份", async () => {
+  it("独立 FFprobe 解析与 renderer preflight 生成同一稳定身份摘要", async () => {
     const { stdout } = await execFileAsync(ffprobePath, [
       "-v", "error",
       "-show_streams",
@@ -251,22 +243,16 @@ describe("受证明代理渲染 preflight", () => {
       sourcePath,
     ], { windowsHide: true });
     const stat = await fs.stat(sourcePath);
-    const probeIdentity = parseEditorialMediaProbeIdentity(
+    const probeIdentity = parseMediaProbeIdentity(
       JSON.parse(stdout),
       stat.size,
     );
-    const runnerDigest = editorialMediaProbeAttestationDigest({
-      materialKey: "source-a",
-      absolutePath: sourcePath,
-      exists: true,
-      ...probeIdentity,
-      sha256: preflight.sources[0].mediaSha256,
-    });
+    const digest = digestMediaProbeIdentity(probeIdentity);
 
-    expect(runnerDigest).toBe(preflight.sources[0].ffprobeDigestSha256);
+    expect(digest).toBe(preflight.sources[0].ffprobeDigestSha256);
   });
 
-  it("将 Planner 排除的冻结 source 纳入 request 并在 render 前重测", async () => {
+  it("将排除的冻结 source 纳入 preflight 并在 render 前重测", async () => {
     const measuredSources = await preflightEditPlanProxy(currentPlan, {
       ffprobePath,
       quality: "final",
@@ -292,23 +278,13 @@ describe("受证明代理渲染 preflight", () => {
         "source-excluded": excludedSourcePath,
       },
     });
-    const request = createRenderAttestationRequest({
-      requestId: "proxy-complete-source-request",
-      requestedAt: "2026-07-26T01:00:00.000Z",
-      executor: {
-        executorId: "fixture-render-executor",
-        executorVersion: "fixture",
-        buildSha256: "a".repeat(64),
-        configurationSha256: "b".repeat(64),
-      },
-      inputs: renderAttestationInputsFromProxyPreflight(completePreflight),
-    });
+    const inputs = renderAttestationInputsFromProxyPreflight(completePreflight);
 
     expect(completePreflight.sourceBindings).toEqual({
       "source-a": sourcePath,
       "source-excluded": excludedSourcePath,
     });
-    expect(request.inputs.sources.map((source) => source.sourceId)).toEqual([
+    expect(inputs.sources.map((source) => source.sourceId)).toEqual([
       "source-a",
       "source-excluded",
     ]);
@@ -408,6 +384,66 @@ describe("受证明代理渲染 preflight", () => {
     });
   }, 30_000);
 
+  it("支持 fastPreview 跳过响度重编码与并发渲染多片段", async () => {
+    const multiPlan = plan({
+      id: "fast-preview-plan",
+      canvas: { width: 64, height: 64, fps: 25 },
+      targetDurationUs: 600_000,
+      actualDurationUs: 600_000,
+      transitions: [{
+        id: "t-1",
+        fromClipId: "fp-1",
+        toClipId: "fp-2",
+        type: "cut",
+        durationUs: 0,
+      }],
+    });
+    const video = multiPlan.tracks[0];
+    if (video.kind !== "video") throw new Error("fixture");
+    video.items = [
+      clip({
+        id: "fp-1",
+        shotId: "s-1",
+        videoId: "source-a",
+        sourcePath,
+        sourceInUs: 0,
+        sourceOutUs: 300_000,
+        timelineInUs: 0,
+        volume: 1,
+        evidence: undefined,
+      }),
+      clip({
+        id: "fp-2",
+        shotId: "s-2",
+        videoId: "source-b",
+        sourcePath: excludedSourcePath,
+        sourceInUs: 0,
+        sourceOutUs: 300_000,
+        timelineInUs: 300_000,
+        volume: 1,
+        evidence: undefined,
+      }),
+    ];
+
+    const stages: string[] = [];
+    const manifest = await renderEditPlanProxy(multiPlan, {
+      ffmpegPath,
+      ffprobePath,
+      outputRoot: path.join(root, "fast-output"),
+      cacheRoot: path.join(root, "fast-cache"),
+      quality: "proxy",
+      subtitleMode: "none",
+      concurrency: 2,
+      fastPreview: true,
+      hardwareAcceleration: "none",
+      onProgress: (p) => stages.push(p.stage),
+    });
+
+    expect(manifest.renderedSegments).toBe(2);
+    expect(manifest.outputBytes).toBeGreaterThan(0);
+    expect(stages).not.toContain("统一响度");
+  }, 30_000);
+
   it("plan 或 renderer configuration 漂移时 fail-closed", async () => {
     const changedPlan = structuredClone(currentPlan);
     const video = changedPlan.tracks[0];
@@ -484,15 +520,16 @@ describe("FFmpeg 代理规格", () => {
     );
   });
 
-  it("片段命令使用真实入出点、裁切、统一画布和恒定音轨", () => {
-    const spec = proxyVideoSpecForCanvas({ width: 1080, height: 1920, fps: 30 });
-    const args = buildProxySegmentArgs(
+  it("纵横比匹配画布时跳过 gblur 和 overlay，直接缩放以加速转码", () => {
+    const portraitSpec = proxyVideoSpecForCanvas({ width: 1080, height: 1920, fps: 30 });
+    // Cropped 900x1600 matches 9:16 portrait canvas exactly
+    const croppedArgs = buildProxySegmentArgs(
       clip({ crop: { x: 20, y: 30, width: 900, height: 1600 } }),
       "/cache/segment.mp4",
-      spec,
+      portraitSpec,
       false,
     );
-    expect(args).toEqual(expect.arrayContaining([
+    expect(croppedArgs).toEqual(expect.arrayContaining([
       "-ss", "1.000000",
       "-t", "4.000000",
       "-i", "/素材/周末 01.mp4",
@@ -502,10 +539,43 @@ describe("FFmpeg 代理规格", () => {
       "-c:a", "aac",
       "/cache/segment.mp4",
     ]));
-    expect(args.filter((item) => item === "-t")).toHaveLength(3);
-    expect(args[args.lastIndexOf("-t") + 1]).toBe("4.000000");
+    expect(croppedArgs.filter((item) => item === "-t")).toHaveLength(3);
+    expect(croppedArgs[croppedArgs.lastIndexOf("-t") + 1]).toBe("4.000000");
+    const croppedFilters = croppedArgs[croppedArgs.indexOf("-filter_complex") + 1];
+    expect(croppedFilters).toContain("crop=900:1600:20:30");
+    expect(croppedFilters).toContain("scale=720:1280,fps=30,setsar=1,format=yuv420p[v]");
+    expect(croppedFilters).not.toContain("gblur");
+    expect(croppedFilters).not.toContain("split=2");
+    expect(croppedFilters).not.toContain("overlay=");
+    expect(croppedFilters).toContain("[1:a:0]");
+
+    // Source dimensions 1920x1080 matching 1280x720 landscape canvas
+    const landscapeSpec = proxyVideoSpecForCanvas({ width: 1920, height: 1080, fps: 30 });
+    const directArgs = buildProxySegmentArgs(
+      clip(),
+      "/cache/direct.mp4",
+      landscapeSpec,
+      true,
+      undefined,
+      { sourceWidth: 1920, sourceHeight: 1080 },
+    );
+    const directFilters = directArgs[directArgs.indexOf("-filter_complex") + 1];
+    expect(directFilters).toContain("scale=1280:720,fps=30,setsar=1,format=yuv420p[v]");
+    expect(directFilters).not.toContain("gblur");
+    expect(directFilters).not.toContain("split=2");
+  });
+
+  it("纵横比不匹配画布时保留模糊背景填充（竖屏素材进横屏画布或反之）", () => {
+    const portraitSpec = proxyVideoSpecForCanvas({ width: 1080, height: 1920, fps: 30 });
+    const args = buildProxySegmentArgs(
+      clip(),
+      "/cache/pillarbox.mp4",
+      portraitSpec,
+      false,
+      undefined,
+      { sourceWidth: 1920, sourceHeight: 1080 },
+    );
     const filters = args[args.indexOf("-filter_complex") + 1];
-    expect(filters).toContain("crop=900:1600:20:30");
     expect(filters).toContain("split=2[bgsrc][fgsrc]");
     expect(filters).toContain(
       "[bgsrc]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,gblur=sigma=28:steps=2",
@@ -516,7 +586,97 @@ describe("FFmpeg 代理规格", () => {
     expect(filters).not.toContain("force_divisible_by");
     expect(filters).not.toContain("pad=720:1280");
     expect(filters).toContain("overlay=(W-w)/2:(H-h)/2");
-    expect(filters).toContain("[1:a:0]");
+  });
+
+  it("aspectRatioMatchesCanvas 准确判断 3% 容差边界", () => {
+    expect(aspectRatioMatchesCanvas(1920, 1080, 1280, 720)).toBe(true);
+    expect(aspectRatioMatchesCanvas(1920, 1088, 1280, 720)).toBe(true);
+    expect(aspectRatioMatchesCanvas(1080, 1920, 1280, 720)).toBe(false);
+    expect(aspectRatioMatchesCanvas(1440, 1080, 1280, 720)).toBe(false);
+    expect(aspectRatioMatchesCanvas(undefined, 1080, 1280, 720)).toBe(false);
+  });
+
+  it("硬件编码器探测按平台优先级选择、缓存结果并在失败时安全回退到 libx264", async () => {
+    clearDetectedEncoderCache();
+    let callCount = 0;
+    const detected = await detectHardwareH264Encoder("mock-ffmpeg-win", {
+      platform: "win32",
+      quality: "proxy",
+      runCommand: async (_cmd, args) => {
+        callCount += 1;
+        if (args.includes("-encoders")) {
+          return { stdout: " V..... h264_nvenc\n V..... h264_qsv\n", stderr: "" };
+        }
+        if (args.includes("h264_nvenc")) {
+          throw new Error("no NVIDIA device");
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+    expect(detected).toEqual({
+      codec: "h264_qsv",
+      isHardware: true,
+      encoderArgs: videoEncoderArgsForCodec("h264_qsv", "proxy"),
+    });
+    expect(callCount).toBe(3); // -encoders + nvenc fail + qsv ok
+
+    // Second call uses cached probe result without spawning ffmpeg again
+    const cached = await detectHardwareH264Encoder("mock-ffmpeg-win", {
+      platform: "win32",
+      quality: "final",
+      runCommand: async () => {
+        throw new Error("should not be called on cache hit");
+      },
+    });
+    expect(cached).toEqual({
+      codec: "h264_qsv",
+      isHardware: true,
+      encoderArgs: videoEncoderArgsForCodec("h264_qsv", "final"),
+    });
+
+    // All HW encoders unavailable -> fallback to libx264
+    const fallback = await detectHardwareH264Encoder("mock-ffmpeg-none", {
+      platform: "darwin",
+      runCommand: async (_cmd, args) => {
+        if (args.includes("-encoders")) {
+          return { stdout: " V..... libx264\n", stderr: "" };
+        }
+        throw new Error("should not probe uncompiled encoder");
+      },
+    });
+    expect(fallback).toEqual({
+      codec: "libx264",
+      isHardware: false,
+      encoderArgs: videoEncoderArgsForCodec("libx264", "proxy"),
+    });
+
+    // buildProxySegmentArgs emits detected HW encoder flags
+    const spec = proxyVideoSpecForCanvas({ width: 1920, height: 1080, fps: 30 });
+    const hwArgs = buildProxySegmentArgs(
+      clip(),
+      "/cache/hw.mp4",
+      spec,
+      true,
+      undefined,
+      { sourceWidth: 1920, sourceHeight: 1080, videoEncoder: detected },
+    );
+    expect(hwArgs).toEqual(expect.arrayContaining(["-c:v", "h264_qsv", "-global_quality", "27"]));
+    clearDetectedEncoderCache();
+  });
+
+  it("runWithConcurrency 按上限并发执行且不超出并发池大小", async () => {
+    let active = 0;
+    let peak = 0;
+    const completed: number[] = [];
+    await runWithConcurrency([0, 1, 2, 3, 4, 5], 3, async (item) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      completed.push(item);
+      active -= 1;
+    });
+    expect(peak).toBe(3);
+    expect(completed.sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5]);
   });
 
   it("正式导出保留画布分辨率并限制到 4K", () => {

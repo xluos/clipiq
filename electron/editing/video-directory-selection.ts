@@ -21,36 +21,6 @@ export type SelectedVideoDirectory = {
   skippedEntryCount: number;
 };
 
-const FROZEN_HOLDOUT_NUMBER_RANGES: Readonly<
-  Record<string, ReadonlySet<string>>
-> = Object.freeze({
-  午潮山: new Set(["0078", "0079", "0080"]),
-  大理: new Set(["0183", "0184", "0185"]),
-});
-
-function normalizedDirectoryName(directoryPath: string): string {
-  return path.basename(path.resolve(directoryPath)).normalize("NFKC");
-}
-
-function cameraSequenceTokens(filename: string): string[] {
-  return filename
-    .normalize("NFKC")
-    .split(/[^0-9]+/)
-    .filter((token) => token.length === 4);
-}
-
-export function isFrozenEditorialHoldoutFile(
-  directoryPath: string,
-  filename: string,
-): boolean {
-  const protectedSequences =
-    FROZEN_HOLDOUT_NUMBER_RANGES[normalizedDirectoryName(directoryPath)];
-  if (!protectedSequences) return false;
-  return cameraSequenceTokens(filename).some((token) =>
-    protectedSequences.has(token)
-  );
-}
-
 function stableAssetVideoId(filePath: string): string {
   const normalized = path.resolve(filePath).normalize("NFKC").toLowerCase();
   return `asset-local-${createHash("sha256")
@@ -93,13 +63,6 @@ export function buildVideoDirectorySelection(input: {
       .toLocaleLowerCase("en-US");
     if (!supportedExtensions.has(extension)) {
       skippedEntryCount += 1;
-      continue;
-    }
-    if (isFrozenEditorialHoldoutFile(directoryPath, entry.name)) {
-      excludedHoldoutFiles.push({
-        filename: entry.name,
-        reason: "frozen_holdout",
-      });
       continue;
     }
     const filePath = path.join(directoryPath, entry.name);

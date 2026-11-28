@@ -55,4 +55,20 @@ describe("deriveStudioWorkflow", () => {
     expect(done.nextAction).toBe("done");
     expect(done.stages.every((stage) => stage.status === "complete")).toBe(true);
   });
+
+  it("allows leaving targetDurationSec unset for automatic duration", () => {
+    const state = deriveStudioWorkflow({
+      goal: "自由剪一条节奏明快的旅行片",
+      targetDurationSec: undefined,
+      selectedAssets: [readyAsset],
+      planningModelReady: true,
+      hasPlan: false,
+      hasPreview: false,
+      hasExport: false,
+    });
+
+    expect(state.canGenerate).toBe(true);
+    expect(state.issues).toEqual([]);
+    expect(state.nextAction).toBe("generate_plan");
+  });
 });

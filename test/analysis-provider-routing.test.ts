@@ -7,7 +7,14 @@ describe("analysis provider routing", () => {
   const remote = {
     id: "remote",
     source: "remote",
-    model: "large",
+    model: "qwen-vl-max",
+    baseUrl: "https://example.com/v1",
+    apiKeyRef: "secret",
+  };
+  const remoteMedium = {
+    id: "remote-medium",
+    source: "remote",
+    model: "qwen-plus",
     baseUrl: "https://example.com/v1",
     apiKeyRef: "secret",
   };
@@ -19,31 +26,46 @@ describe("analysis provider routing", () => {
     apiKeyRef: "local",
   };
 
-  it("keeps complex vision remote but routes intermediate text work locally", () => {
+  it("prefers configured remote providers by default (cloud_first)", () => {
     const routed = routeAnalysisProviders({
       complexVisionProvider: remote,
-      configuredMediumTextProvider: remote,
+      configuredMediumTextProvider: remoteMedium,
       localUtilityProvider: local,
     });
 
     expect(routed.complexVisionProvider).toBe(remote);
-    expect(routed.mediumTextProvider).toBe(local);
-    expect(routed.configuredMediumTextProvider).toBe(remote);
-    expect(routed.mode).toBe("local_first");
+    expect(routed.mediumTextProvider).toBe(remoteMedium);
+    expect(routed.configuredMediumTextProvider).toBe(remoteMedium);
+    expect(routed.mode).toBe("cloud_first");
   });
 
-  it("falls back to the configured medium provider when local inference is unavailable", () => {
+  it("uses remote complex provider when medium slot is local or unset by default", () => {
     const routed = routeAnalysisProviders({
       complexVisionProvider: remote,
-      configuredMediumTextProvider: remote,
-      localUtilityProvider: { ...local, model: "" },
+      configuredMediumTextProvider: local,
+      localUtilityProvider: local,
     });
 
+    expect(routed.complexVisionProvider).toBe(remote);
     expect(routed.mediumTextProvider).toBe(remote);
-    expect(routed.mode).toBe("configured");
+    expect(routed.mode).toBe("cloud_first");
   });
 
-  it("keeps intermediate work on the small utility model to avoid a cold model switch", () => {
+  it("routes intermediate text work locally when preferLocalOffline is enabled", () => {
+    const routed = routeAnalysisProviders({
+      complexVisionProvider: remote,
+      configuredMediumTextProvider: remoteMedium,
+      localUtilityProvider: local,
+      preferLocalOffline: true,
+    });
+
+    expect(routed.complexVisionProvider).toBe(remote);
+    expect(routed.mediumTextProvider).toBe(local);
+    expect(routed.configuredMediumTextProvider).toBe(remoteMedium);
+    expect(routed.mode).toBe("local_fallback");
+  });
+
+  it("falls back to local llama when no remote provider is configured", () => {
     const localMedium = {
       ...local,
       id: "local-medium",
@@ -56,13 +78,25 @@ describe("analysis provider routing", () => {
     };
 
     const routed = routeAnalysisProviders({
-      complexVisionProvider: remote,
+      complexVisionProvider: null,
       configuredMediumTextProvider: localMedium,
       localUtilityProvider: localSmall,
     });
 
     expect(routed.mediumTextProvider).toBe(localSmall);
     expect(routed.configuredMediumTextProvider).toBe(localMedium);
-    expect(routed.mode).toBe("local_first");
+    expect(routed.mode).toBe("local_fallback");
+  });
+
+  it("falls back to remote when preferLocalOffline is true but local inference is incomplete", () => {
+    const routed = routeAnalysisProviders({
+      complexVisionProvider: remote,
+      configuredMediumTextProvider: remoteMedium,
+      localUtilityProvider: { ...local, model: "" },
+      preferLocalOffline: true,
+    });
+
+    expect(routed.mediumTextProvider).toBe(remoteMedium);
+    expect(routed.mode).toBe("cloud_first");
   });
 });

@@ -1,5 +1,12 @@
 import { type FunctionComponent, useState } from "react";
 import { Captions, ClipboardCheck, Mic2, Sparkles } from "lucide-react";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import type {
   AutoRoughCutRunSummary,
   EditPlan,
@@ -542,21 +549,31 @@ export const OverlayTemplateEditor: FunctionComponent<{
 export const KVRow: FunctionComponent<{
   label: string;
   value: string;
-  options: string[];
+  options: Array<string | { value: string; label: string }>;
   onChange: (v: string) => void;
 }> = ({ label, value, options, onChange }) => {
+  const normalized = options.map((option) =>
+    typeof option === "string" ? { value: option, label: option } : option);
   return (
-    <div className="flex items-center justify-between px-3 py-2.5 mb-1.5 rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60">
-      <span className="text-[10.5px] font-mono tracking-wider uppercase text-slate-500 dark:text-slate-400">{label}</span>
-      <select
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="text-[12.5px] text-slate-900 dark:text-slate-100 bg-transparent border-0 focus:outline-none cursor-pointer"
-      >
-        {options.map((o) => (
-          <option key={o} value={o} className="text-slate-900 bg-white">{o}</option>
-        ))}
-      </select>
+    <div className="flex items-center justify-between gap-2 px-3 py-2 mb-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60">
+      <span className="shrink-0 text-[10.5px] font-mono tracking-wider uppercase text-slate-500 dark:text-slate-400">
+        {label}
+      </span>
+      <Select value={value} onValueChange={onChange}>
+        <SelectTrigger
+          size="sm"
+          className="h-7 w-auto min-w-[120px] justify-end border-0 bg-transparent px-1.5 text-[12.5px] text-slate-900 shadow-none focus-visible:ring-0 dark:bg-transparent dark:text-slate-100"
+        >
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent align="end">
+          {normalized.map((option) => (
+            <SelectItem key={option.value} value={option.value}>
+              {option.label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
     </div>
   );
 };

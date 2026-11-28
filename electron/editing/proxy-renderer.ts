@@ -20,22 +20,42 @@ import {
 import { getOverlayTemplate } from "./overlay-templates";
 import {
   canonicalRenderAttestationJson,
+  digestFfprobeMediaIdentity,
   type RenderAttestationRequestPayload,
   type RenderConfigurationIdentity,
   type RenderPlanIdentity,
   type RenderSourceIdentity,
-} from "../editorial/render-attestation";
-import {
-  digestFfprobeMediaIdentity,
-} from "../editorial/media-probe-identity";
+} from "./render-identity-helpers";
 
 const US_PER_SECOND = 1_000_000;
 export const PROXY_RENDERER_ID = "clipiq-proxy-renderer" as const;
-export const PROXY_RENDERER_VERSION = 11;
+export const PROXY_RENDERER_VERSION = 12;
 export const PROXY_RENDER_PREFLIGHT_SCHEMA =
   "clipiq.proxy-render-preflight/v1" as const;
+export const DEFAULT_ASPECT_RATIO_TOLERANCE = 0.03;
+export const DEFAULT_SEGMENT_CONCURRENCY = 3;
 
 export type ProxySubtitleMode = "external" | "burn" | "none";
+
+export type ProxyVideoEncoder =
+  | "libx264"
+  | "h264_nvenc"
+  | "h264_qsv"
+  | "h264_amf"
+  | "h264_videotoolbox";
+
+export type ResolvedVideoEncoder = {
+  codec: ProxyVideoEncoder;
+  isHardware: boolean;
+  encoderArgs: string[];
+};
+
+export type ProxySegmentRenderOptions = {
+  sourceWidth?: number;
+  sourceHeight?: number;
+  aspectRatioTolerance?: number;
+  videoEncoder?: ResolvedVideoEncoder;
+};
 
 export type ProxyVideoSpec = {
   width: number;
@@ -88,6 +108,19 @@ export type ProxyRendererOptions = {
   cacheRoot: string;
   quality?: "proxy" | "final";
   subtitleMode?: ProxySubtitleMode;
+  /**
+   * Maximum number of segment transcodes run in parallel. Defaults to 3.
+   */
+  concurrency?: number;
+  /**
+   * When true (and not in attestedPreflight mode), skips the extra full-timeline
+   * loudnorm finalize pass for faster preview renders.
+   */
+  fastPreview?: boolean;
+  /**
+   * Controls hardware H.264 encoder auto-detection. Defaults to "auto".
+   */
+  hardwareAcceleration?: "auto" | "none";
   signal?: AbortSignal;
   onProgress?: (progress: ProxyProgress) => void;
   registerChild?: (child: { kill: (signal?: string) => void }) => void;
@@ -488,32 +521,149 @@ function cropFilter(clip: VideoClip): string | null {
   return `crop=${Math.round(crop.width)}:${Math.round(crop.height)}:${Math.round(crop.x)}:${Math.round(crop.y)}`;
 }
 
+export function aspectRatioMatchesCanvas(
+  sourceWidth: number | undefined,
+  sourceHeight: number | undefined,
+  targetWidth: number,
+  targetHeight: number,
+  tolerance = DEFAULT_ASPECT_RATIO_TOLERANCE,
+): boolean {
+  if (
+    !Number.isFinite(sourceWidth)
+    || !Number.isFinite(sourceHeight)
+    || (sourceWidth as number) <= 0
+    || (sourceHeight as number) <= 0
+    || !Number.isFinite(targetWidth)
+    || !Number.isFinite(targetHeight)
+    || targetWidth <= 0
+    || targetHeight <= 0
+  ) {
+    return false;
+  }
+  const sourceAspect = (sourceWidth as number) / (sourceHeight as number);
+  const targetAspect = targetWidth / targetHeight;
+  return Math.abs(sourceAspect / targetAspect - 1) <= tolerance;
+}
+
+export function candidateHardwareEncodersForPlatform(
+  platform: NodeJS.Platform = process.platform,
+): ProxyVideoEncoder[] {
+  if (platform === "darwin") return ["h264_videotoolbox"];
+  if (platform === "win32") return ["h264_nvenc", "h264_qsv", "h264_amf"];
+  if (platform === "linux") return ["h264_nvenc", "h264_qsv"];
+  return [];
+}
+
+export function videoEncoderArgsForCodec(
+  codec: ProxyVideoEncoder,
+  quality: "proxy" | "final" = "proxy",
+): string[] {
+  switch (codec) {
+    case "h264_nvenc":
+      return [
+        "-c:v", "h264_nvenc",
+        "-preset", "fast",
+        "-cq", quality === "final" ? "20" : "26",
+      ];
+    case "h264_qsv":
+      return [
+        "-c:v", "h264_qsv",
+        "-preset", "veryfast",
+        "-global_quality", quality === "final" ? "21" : "27",
+      ];
+    case "h264_amf":
+      return [
+        "-c:v", "h264_amf",
+        "-quality", "speed",
+        "-rc", "cqp",
+        "-qp_i", quality === "final" ? "20" : "26",
+        "-qp_p", quality === "final" ? "20" : "26",
+      ];
+    case "h264_videotoolbox":
+      return [
+        "-c:v", "h264_videotoolbox",
+        "-q:v", quality === "final" ? "70" : "58",
+      ];
+    case "libx264":
+    default:
+      return [
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", quality === "final" ? "22" : "28",
+      ];
+  }
+}
+
+export function softwareVideoEncoder(
+  quality: "proxy" | "final" = "proxy",
+): ResolvedVideoEncoder {
+  return {
+    codec: "libx264",
+    isHardware: false,
+    encoderArgs: videoEncoderArgsForCodec("libx264", quality),
+  };
+}
+
+function defaultVideoEncoderArgs(
+  spec: ProxyVideoSpec,
+  videoEncoder?: ResolvedVideoEncoder,
+): string[] {
+  if (videoEncoder) return videoEncoder.encoderArgs;
+  return [
+    "-c:v", spec.videoCodec,
+    "-preset", "veryfast",
+    "-crf", "28",
+  ];
+}
+
 export function buildProxySegmentArgs(
   clip: VideoClip,
   outputPath: string,
   spec: ProxyVideoSpec,
   hasAudio: boolean,
   lut?: ColorLutConfig,
+  segmentOptions?: ProxySegmentRenderOptions,
 ): string[] {
   const durationUs = clipDurationUs(clip);
   if (durationUs <= 0) throw new Error(`片段 ${clip.id} 的时长无效`);
-  const fitScale = `min(${spec.width}/iw\\,${spec.height}/ih)`;
   const preparedVideoFilters = [
     cropFilter(clip),
     "setpts=(PTS-STARTPTS)/" + clip.speed.toFixed(6),
     lut ? `lut3d=file='${escapeSubtitleFilterPath(lut.sourcePath)}'` : null,
   ].filter(Boolean);
-  const foregroundFilters = [
-    `scale=trunc(iw*${fitScale}/2)*2:trunc(ih*${fitScale}/2)*2`,
-    "setsar=1",
-    "format=yuv420p",
-  ];
-  const videoFilter = [
-    `[0:v:0]${preparedVideoFilters.join(",")},split=2[bgsrc][fgsrc]`,
-    `[bgsrc]scale=${spec.width}:${spec.height}:force_original_aspect_ratio=increase,crop=${spec.width}:${spec.height},gblur=sigma=28:steps=2,format=yuv420p[bg]`,
-    `[fgsrc]${foregroundFilters.join(",")}[fg]`,
-    `[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,fps=${spec.fps},setsar=1,format=yuv420p[v]`,
-  ].join(";");
+  const effectiveSourceWidth = clip.crop ? clip.crop.width : segmentOptions?.sourceWidth;
+  const effectiveSourceHeight = clip.crop ? clip.crop.height : segmentOptions?.sourceHeight;
+  const matchesCanvasAspect = aspectRatioMatchesCanvas(
+    effectiveSourceWidth,
+    effectiveSourceHeight,
+    spec.width,
+    spec.height,
+    segmentOptions?.aspectRatioTolerance,
+  );
+  let videoFilter: string;
+  if (matchesCanvasAspect) {
+    const directFilters = [
+      ...preparedVideoFilters,
+      `scale=${spec.width}:${spec.height}`,
+      `fps=${spec.fps}`,
+      "setsar=1",
+      "format=yuv420p",
+    ];
+    videoFilter = `[0:v:0]${directFilters.join(",")}[v]`;
+  } else {
+    const fitScale = `min(${spec.width}/iw\\,${spec.height}/ih)`;
+    const foregroundFilters = [
+      `scale=trunc(iw*${fitScale}/2)*2:trunc(ih*${fitScale}/2)*2`,
+      "setsar=1",
+      "format=yuv420p",
+    ];
+    videoFilter = [
+      `[0:v:0]${preparedVideoFilters.join(",")},split=2[bgsrc][fgsrc]`,
+      `[bgsrc]scale=${spec.width}:${spec.height}:force_original_aspect_ratio=increase,crop=${spec.width}:${spec.height},gblur=sigma=28:steps=2,format=yuv420p[bg]`,
+      `[fgsrc]${foregroundFilters.join(",")}[fg]`,
+      `[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,fps=${spec.fps},setsar=1,format=yuv420p[v]`,
+    ].join(";");
+  }
   const audioFilters = hasAudio
     ? [
       `atrim=duration=${secondsFromUs(clip.sourceOutUs - clip.sourceInUs)}`,
@@ -543,9 +693,7 @@ export function buildProxySegmentArgs(
     "-map", "[v]",
     "-map", "[a]",
     "-map_metadata", "-1",
-    "-c:v", spec.videoCodec,
-    "-preset", "veryfast",
-    "-crf", "28",
+    ...defaultVideoEncoderArgs(spec, segmentOptions?.videoEncoder),
     "-c:a", spec.audioCodec,
     "-b:a", "128k",
     "-ar", String(spec.audioSampleRate),
@@ -600,6 +748,7 @@ export function buildProxyAssemblyArgs(
   transitions: EditTransition[],
   outputPath: string,
   spec: ProxyVideoSpec,
+  videoEncoder?: ResolvedVideoEncoder,
 ): string[] | null {
   if (segmentPaths.length !== clips.length || segmentPaths.length === 0) {
     throw new Error("代理片段与 EditPlan 视频轨数量不一致");
@@ -674,9 +823,7 @@ export function buildProxyAssemblyArgs(
     "-map", `[${videoLabel}]`,
     "-map", `[${audioLabel}]`,
     "-t", secondsFromUs(accumulatedUs),
-    "-c:v", spec.videoCodec,
-    "-preset", "veryfast",
-    "-crf", "28",
+    ...defaultVideoEncoderArgs(spec, videoEncoder),
     "-c:a", spec.audioCodec,
     "-b:a", "128k",
     "-ar", String(spec.audioSampleRate),
@@ -770,6 +917,7 @@ function buildBurnSubtitleArgs(
   captionsPath: string,
   outputPath: string,
   spec: ProxyVideoSpec,
+  videoEncoder?: ResolvedVideoEncoder,
 ): string[] {
   const escaped = escapeSubtitleFilterPath(captionsPath);
   return [
@@ -778,9 +926,7 @@ function buildBurnSubtitleArgs(
     "-vf", `subtitles=filename='${escaped}'`,
     "-map", "0:v:0",
     "-map", "0:a:0",
-    "-c:v", spec.videoCodec,
-    "-preset", "veryfast",
-    "-crf", "28",
+    ...defaultVideoEncoderArgs(spec, videoEncoder),
     "-c:a", "copy",
     "-movflags", "+faststart",
     "-progress", "pipe:2",
@@ -850,20 +996,236 @@ async function runProcess(
   });
 }
 
-async function probeHasAudio(
+type SourceMediaProbe = {
+  hasAudio: boolean;
+  width?: number;
+  height?: number;
+};
+
+function parseStreamRotation(stream: Record<string, unknown>): number {
+  const tags = stream.tags;
+  if (tags && typeof tags === "object" && !Array.isArray(tags)) {
+    const tagRotate = Number((tags as Record<string, unknown>).rotate);
+    if (Number.isFinite(tagRotate)) return tagRotate;
+  }
+  if (Array.isArray(stream.side_data_list)) {
+    for (const entry of stream.side_data_list) {
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const rotation = Number((entry as Record<string, unknown>).rotation);
+        if (Number.isFinite(rotation)) return rotation;
+      }
+    }
+  }
+  return 0;
+}
+
+async function probeSourceMedia(
   ffprobePath: string | null | undefined,
   sourcePath: string,
   options: Pick<ProxyRendererOptions, "signal" | "registerChild">,
-): Promise<boolean> {
-  if (!ffprobePath) return true;
-  const result = await runProcess(ffprobePath, [
-    "-v", "error",
-    "-select_streams", "a:0",
-    "-show_entries", "stream=index",
-    "-of", "csv=p=0",
-    sourcePath,
-  ], options);
-  return Boolean(result.stdout.trim());
+): Promise<SourceMediaProbe> {
+  if (!ffprobePath) return { hasAudio: true };
+  try {
+    const result = await runProcess(ffprobePath, [
+      "-v", "error",
+      "-show_streams",
+      "-of", "json",
+      sourcePath,
+    ], options);
+    const parsed = JSON.parse(result.stdout) as { streams?: unknown };
+    const streams = Array.isArray(parsed?.streams)
+      ? parsed.streams.filter((item): item is Record<string, unknown> =>
+        Boolean(item) && typeof item === "object" && !Array.isArray(item))
+      : [];
+    const hasAudio = streams.some((stream) =>
+      String(stream.codec_type || "").trim().toLowerCase() === "audio");
+    const videoStream = streams.find((stream) => {
+      if (String(stream.codec_type || "").trim().toLowerCase() !== "video") {
+        return false;
+      }
+      const disp = stream.disposition;
+      if (disp && typeof disp === "object" && !Array.isArray(disp)) {
+        return Number((disp as Record<string, unknown>).attached_pic) !== 1;
+      }
+      return true;
+    }) || streams.find((stream) =>
+      String(stream.codec_type || "").trim().toLowerCase() === "video");
+    const rawWidth = Number(videoStream?.width);
+    const rawHeight = Number(videoStream?.height);
+    if (
+      Number.isFinite(rawWidth) && rawWidth > 0
+      && Number.isFinite(rawHeight) && rawHeight > 0
+    ) {
+      const rotation = videoStream ? Math.abs(Math.round(parseStreamRotation(videoStream))) : 0;
+      const rotated = rotation % 180 === 90;
+      return {
+        hasAudio,
+        width: rotated ? rawHeight : rawWidth,
+        height: rotated ? rawWidth : rawHeight,
+      };
+    }
+    return { hasAudio };
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    return { hasAudio: true };
+  }
+}
+
+const detectedEncoderCodecCache = new Map<string, Promise<ProxyVideoEncoder>>();
+
+export function clearDetectedEncoderCache(): void {
+  detectedEncoderCodecCache.clear();
+}
+
+async function runWithTimeoutSignal(
+  command: string,
+  args: string[],
+  timeoutMs: number,
+  options: Pick<ProxyRendererOptions, "signal" | "registerChild">,
+): Promise<ProcessResult> {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort();
+  if (options.signal?.aborted) {
+    controller.abort();
+  } else {
+    options.signal?.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await runProcess(command, args, {
+      signal: controller.signal,
+      registerChild: options.registerChild,
+    });
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
+export async function detectHardwareH264Encoder(
+  ffmpegPath: string,
+  options: {
+    quality?: "proxy" | "final";
+    platform?: NodeJS.Platform;
+    signal?: AbortSignal;
+    registerChild?: ProxyRendererOptions["registerChild"];
+    runCommand?: (command: string, args: string[]) => Promise<ProcessResult>;
+  } = {},
+): Promise<ResolvedVideoEncoder> {
+  const quality = options.quality || "proxy";
+  const platform = options.platform ?? process.platform;
+  const cacheKey = `${ffmpegPath}::${platform}`;
+  let pending = detectedEncoderCodecCache.get(cacheKey);
+  if (!pending) {
+    const execCmd = options.runCommand
+      || ((cmd: string, args: string[]) =>
+        runWithTimeoutSignal(cmd, args, 5_000, {
+          signal: options.signal,
+          registerChild: options.registerChild,
+        }));
+    pending = (async (): Promise<ProxyVideoEncoder> => {
+      const candidates = candidateHardwareEncodersForPlatform(platform);
+      if (candidates.length === 0) return "libx264";
+      let encodersStdout = "";
+      try {
+        const listResult = await execCmd(ffmpegPath, ["-hide_banner", "-encoders"]);
+        encodersStdout = listResult.stdout;
+      } catch {
+        return "libx264";
+      }
+      const compiled = candidates.filter((candidate) =>
+        new RegExp(`\\b${candidate}\\b`, "i").test(encodersStdout));
+      for (const candidate of compiled) {
+        if (options.signal?.aborted) break;
+        try {
+          await execCmd(ffmpegPath, [
+            "-hide_banner",
+            "-v", "error",
+            "-f", "lavfi",
+            "-i", "color=c=black:s=256x256:d=0.04:r=25",
+            "-frames:v", "1",
+            "-pix_fmt", "yuv420p",
+            ...videoEncoderArgsForCodec(candidate, "proxy"),
+            "-f", "null",
+            "-",
+          ]);
+          return candidate;
+        } catch {
+          // Compiled HW encoder is unavailable on this GPU/driver; try next candidate.
+        }
+      }
+      return "libx264";
+    })();
+    detectedEncoderCodecCache.set(cacheKey, pending);
+    pending.then(() => {
+      if (options.signal?.aborted) {
+        detectedEncoderCodecCache.delete(cacheKey);
+      }
+    }).catch(() => {
+      detectedEncoderCodecCache.delete(cacheKey);
+    });
+  }
+  const codec = await pending;
+  return {
+    codec,
+    isHardware: codec !== "libx264",
+    encoderArgs: videoEncoderArgsForCodec(codec, quality),
+  };
+}
+
+export async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (items.length === 0) return;
+  const limit = Math.max(1, Math.min(items.length, Math.floor(concurrency) || 1));
+  let nextIndex = 0;
+  let firstError: unknown = null;
+
+  async function runWorker(): Promise<void> {
+    while (firstError === null) {
+      if (signal?.aborted) {
+        firstError = abortError();
+        return;
+      }
+      const currentIndex = nextIndex;
+      if (currentIndex >= items.length) return;
+      nextIndex += 1;
+      try {
+        await worker(items[currentIndex], currentIndex);
+      } catch (error) {
+        if (firstError === null) firstError = error;
+        return;
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  if (firstError !== null) throw firstError;
+}
+
+async function runFfmpegWithEncoderFallback(
+  ffmpegPath: string,
+  encoder: ResolvedVideoEncoder,
+  fallbackEncoder: ResolvedVideoEncoder,
+  buildArgs: (activeEncoder: ResolvedVideoEncoder) => string[],
+  runOptions: {
+    signal?: AbortSignal;
+    expectedDurationUs?: number;
+    onProgress?: (ratio: number) => void;
+    registerChild?: ProxyRendererOptions["registerChild"];
+  },
+): Promise<ProcessResult> {
+  try {
+    return await runProcess(ffmpegPath, buildArgs(encoder), runOptions);
+  } catch (error) {
+    if (!encoder.isHardware || runOptions.signal?.aborted) {
+      throw error;
+    }
+    return runProcess(ffmpegPath, buildArgs(fallbackEncoder), runOptions);
+  }
 }
 
 async function existingNonEmpty(filePath: string): Promise<boolean> {
@@ -1437,6 +1799,7 @@ export async function renderEditPlanProxy(
       fingerprints,
       subtitleMode,
       quality,
+      fastPreview: Boolean(options.fastPreview),
       spec,
       rendererVersion: PROXY_RENDERER_VERSION,
     });
@@ -1488,64 +1851,136 @@ export async function renderEditPlanProxy(
     await fs.rm(manifestPath, { force: true });
   }
 
-  const segmentPaths: string[] = [];
+  const fallbackEncoder = softwareVideoEncoder(quality);
+  const videoEncoder = (options.hardwareAcceleration === "none" || attestedPreflight)
+    ? fallbackEncoder
+    : await detectHardwareH264Encoder(options.ffmpegPath, {
+      quality,
+      signal: options.signal,
+      registerChild: options.registerChild,
+    });
+  const segmentConcurrency = Math.max(
+    1,
+    Math.min(8, Math.floor(options.concurrency ?? DEFAULT_SEGMENT_CONCURRENCY)),
+  );
+  const sourceProbeCache = new Map<string, Promise<SourceMediaProbe>>();
+  const getSourceProbe = (sourcePath: string): Promise<SourceMediaProbe> => {
+    let pending = sourceProbeCache.get(sourcePath);
+    if (!pending) {
+      pending = probeSourceMedia(options.ffprobePath, sourcePath, options);
+      sourceProbeCache.set(sourcePath, pending);
+    }
+    return pending;
+  };
+
+  const segmentPaths = new Array<string>(clips.length);
+  const clipProgress = new Array<number>(clips.length).fill(0);
+  const inFlightSegments = new Map<string, Promise<void>>();
   let cacheHits = 0;
   let renderedSegments = 0;
+  let completedClips = 0;
   options.onProgress?.({ progress: 1, stage: "准备代理素材" });
 
-  for (const [index, clip] of clips.entries()) {
-    ensureNotAborted(options.signal);
-    const fingerprint = fingerprints.find((item) => item.sourcePath === clip.sourcePath);
-    const lutFingerprint = plan.color?.lut
-      ? fingerprints.find((item) => item.sourcePath === plan.color?.lut?.sourcePath)
-      : undefined;
-    const segmentDigest = digest({
-      clip,
-      fingerprint,
-      ...(mediaContentBindings[clip.videoId]
-        ? { sourceContentSha256: mediaContentBindings[clip.videoId] }
-        : {}),
-      color: plan.color,
-      lutFingerprint,
-      spec,
-      rendererVersion: PROXY_RENDERER_VERSION,
+  const reportSegmentProgress = (stage: string, message: string): void => {
+    const totalRatio = clipProgress.reduce((sum, value) => sum + value, 0);
+    options.onProgress?.({
+      progress: Math.max(1, Math.min(70, Math.round((totalRatio / clips.length) * 70))),
+      stage,
+      message,
     });
-    const segmentPath = path.join(options.cacheRoot, `${segmentDigest}.mp4`);
-    segmentPaths.push(segmentPath);
-    if (!attestedPreflight && await existingNonEmpty(segmentPath)) {
-      cacheHits += 1;
-      options.onProgress?.({
-        progress: Math.round(((index + 1) / clips.length) * 70),
-        stage: "准备代理素材",
-        message: `复用片段 ${index + 1}/${clips.length}`,
-      });
-      continue;
-    }
+  };
 
-    const tempPath = `${segmentPath}.tmp-${process.pid}-${Date.now()}.mp4`;
-    const hasAudio = await probeHasAudio(options.ffprobePath, clip.sourcePath, options);
-    try {
-      await runProcess(
-        options.ffmpegPath,
-        buildProxySegmentArgs(clip, tempPath, spec, hasAudio, plan.color?.lut),
-        {
-          signal: options.signal,
-          expectedDurationUs: clipDurationUs(clip),
-          registerChild: options.registerChild,
-          onProgress: (ratio) => options.onProgress?.({
-            progress: Math.round(((index + ratio) / clips.length) * 70),
-            stage: "生成代理片段",
-            message: `${index + 1}/${clips.length}`,
-          }),
-        },
-      );
-      await replaceFile(tempPath, segmentPath);
-      renderedSegments += 1;
-    } catch (error) {
-      await fs.rm(tempPath, { force: true });
-      throw error;
-    }
-  }
+  await runWithConcurrency(
+    clips,
+    segmentConcurrency,
+    async (clip, index) => {
+      ensureNotAborted(options.signal);
+      const fingerprint = fingerprints.find((item) => item.sourcePath === clip.sourcePath);
+      const lutFingerprint = plan.color?.lut
+        ? fingerprints.find((item) => item.sourcePath === plan.color?.lut?.sourcePath)
+        : undefined;
+      const segmentDigest = digest({
+        clip,
+        fingerprint,
+        ...(mediaContentBindings[clip.videoId]
+          ? { sourceContentSha256: mediaContentBindings[clip.videoId] }
+          : {}),
+        color: plan.color,
+        lutFingerprint,
+        spec,
+        rendererVersion: PROXY_RENDERER_VERSION,
+      });
+      const segmentPath = path.join(options.cacheRoot, `${segmentDigest}.mp4`);
+      segmentPaths[index] = segmentPath;
+
+      if (!attestedPreflight && await existingNonEmpty(segmentPath)) {
+        cacheHits += 1;
+        completedClips += 1;
+        clipProgress[index] = 1;
+        reportSegmentProgress("准备代理素材", `复用片段 ${completedClips}/${clips.length}`);
+        return;
+      }
+
+      const existingTask = inFlightSegments.get(segmentPath);
+      if (existingTask) {
+        await existingTask;
+        cacheHits += 1;
+        completedClips += 1;
+        clipProgress[index] = 1;
+        reportSegmentProgress("准备代理素材", `复用片段 ${completedClips}/${clips.length}`);
+        return;
+      }
+
+      const renderTask = (async () => {
+        const tempPath = `${segmentPath}.tmp-${process.pid}-${index}-${Date.now()}.mp4`;
+        const mediaProbe = await getSourceProbe(clip.sourcePath);
+        try {
+          await runFfmpegWithEncoderFallback(
+            options.ffmpegPath,
+            videoEncoder,
+            fallbackEncoder,
+            (activeEncoder) =>
+              buildProxySegmentArgs(
+                clip,
+                tempPath,
+                spec,
+                mediaProbe.hasAudio,
+                plan.color?.lut,
+                {
+                  sourceWidth: mediaProbe.width,
+                  sourceHeight: mediaProbe.height,
+                  videoEncoder: activeEncoder,
+                },
+              ),
+            {
+              signal: options.signal,
+              expectedDurationUs: clipDurationUs(clip),
+              registerChild: options.registerChild,
+              onProgress: (ratio) => {
+                clipProgress[index] = Math.max(clipProgress[index], ratio);
+                reportSegmentProgress("生成代理片段", `${completedClips + 1}/${clips.length}`);
+              },
+            },
+          );
+          await replaceFile(tempPath, segmentPath);
+          renderedSegments += 1;
+          completedClips += 1;
+          clipProgress[index] = 1;
+          reportSegmentProgress("生成代理片段", `${completedClips}/${clips.length}`);
+        } catch (error) {
+          await fs.rm(tempPath, { force: true });
+          throw error;
+        }
+      })();
+      inFlightSegments.set(segmentPath, renderTask);
+      try {
+        await renderTask;
+      } finally {
+        inFlightSegments.delete(segmentPath);
+      }
+    },
+    options.signal,
+  );
 
   const cues = collectProxyCaptions(plan);
   const overlays = collectProxyOverlays(plan);
@@ -1585,17 +2020,32 @@ export async function renderEditPlanProxy(
       plan.transitions,
       currentPath,
       spec,
+      videoEncoder,
     );
     if (assemblyArgs) {
-      await runProcess(options.ffmpegPath, assemblyArgs, {
-        signal: options.signal,
-        expectedDurationUs: plan.actualDurationUs,
-        registerChild: options.registerChild,
-        onProgress: (ratio) => options.onProgress?.({
-          progress: 70 + Math.round(ratio * 12),
-          stage: "合并时间线",
-        }),
-      });
+      await runFfmpegWithEncoderFallback(
+        options.ffmpegPath,
+        videoEncoder,
+        fallbackEncoder,
+        (activeEncoder) =>
+          buildProxyAssemblyArgs(
+            segmentPaths,
+            clips,
+            plan.transitions,
+            currentPath,
+            spec,
+            activeEncoder,
+          ) || assemblyArgs,
+        {
+          signal: options.signal,
+          expectedDurationUs: plan.actualDurationUs,
+          registerChild: options.registerChild,
+          onProgress: (ratio) => options.onProgress?.({
+            progress: 70 + Math.round(ratio * 12),
+            stage: "合并时间线",
+          }),
+        },
+      );
     } else if (segmentPaths.length === 1) {
       await fs.copyFile(segmentPaths[0], currentPath);
       options.onProgress?.({ progress: 82, stage: "合并时间线" });
@@ -1655,9 +2105,18 @@ export async function renderEditPlanProxy(
 
     if (needsAssBurn) {
       try {
-        await runProcess(
+        await runFfmpegWithEncoderFallback(
           options.ffmpegPath,
-          buildBurnSubtitleArgs(currentPath, burnCaptionsPath, burnedPath, spec),
+          videoEncoder,
+          fallbackEncoder,
+          (activeEncoder) =>
+            buildBurnSubtitleArgs(
+              currentPath,
+              burnCaptionsPath,
+              burnedPath,
+              spec,
+              activeEncoder,
+            ),
           {
             signal: options.signal,
             expectedDurationUs: plan.actualDurationUs,
@@ -1697,21 +2156,23 @@ export async function renderEditPlanProxy(
       }
     }
 
-    await runProcess(
-      options.ffmpegPath,
-      buildProxyFinalizeArgs(currentPath, finalizedPath, spec),
-      {
-        signal: options.signal,
-        expectedDurationUs: plan.actualDurationUs,
-        registerChild: options.registerChild,
-        onProgress: (ratio) => options.onProgress?.({
-          progress: 99 + Math.round(ratio),
-          stage: "统一响度",
-        }),
-      },
-    );
-    await fs.rm(currentPath, { force: true });
-    currentPath = finalizedPath;
+    if (!options.fastPreview || attestedPreflight) {
+      await runProcess(
+        options.ffmpegPath,
+        buildProxyFinalizeArgs(currentPath, finalizedPath, spec),
+        {
+          signal: options.signal,
+          expectedDurationUs: plan.actualDurationUs,
+          registerChild: options.registerChild,
+          onProgress: (ratio) => options.onProgress?.({
+            progress: 99 + Math.round(ratio),
+            stage: "统一响度",
+          }),
+        },
+      );
+      await fs.rm(currentPath, { force: true });
+      currentPath = finalizedPath;
+    }
 
     ensureNotAborted(options.signal);
     await replaceFile(currentPath, outputPath);

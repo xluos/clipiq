@@ -58,6 +58,7 @@ interface ConfigState {
   pipelineSlots: PipelineSlots;
   defaultAnalysis: DefaultAnalysis;
   localModelOverrides: Record<string, { contextSize?: number }>;
+  preferLocalOffline: boolean;
   pendingSlotOverrides: Record<string, SlotOverrides>;
   _hydrated: boolean;
 
@@ -68,6 +69,7 @@ interface ConfigState {
   getPipelineSlot: (pipelineId: PipelineId, slotKey: TaskSlotKey | "__audio__") => SlotAssignment;
   setDefaultAnalysis: (fn: DefaultAnalysis | ((prev: DefaultAnalysis) => DefaultAnalysis)) => void;
   updateLocalModelOverride: (modelKey: string, patch: { contextSize?: number } | null) => void;
+  setPreferLocalOffline: (value: boolean) => void;
   setPendingSlotOverrides: (fn: Record<string, SlotOverrides> | ((prev: Record<string, SlotOverrides>) => Record<string, SlotOverrides>)) => void;
 
   /** @deprecated use getPipelineSlot with pipelineId */
@@ -90,6 +92,7 @@ export const useConfigStore = create<ConfigState>()(
     pipelineSlots: buildDefaultPipelineSlots(DEFAULT_TASK_SLOTS, null),
     defaultAnalysis: DEFAULT_ANALYSIS,
     localModelOverrides: {},
+    preferLocalOffline: false,
     pendingSlotOverrides: {},
     _hydrated: false,
 
@@ -137,6 +140,8 @@ export const useConfigStore = create<ConfigState>()(
       return { localModelOverrides: next };
     }),
 
+    setPreferLocalOffline: (value) => set({ preferLocalOffline: value === true }),
+
     setPendingSlotOverrides: (fn) => set((s) => ({
       pendingSlotOverrides: typeof fn === "function" ? fn(s.pendingSlotOverrides) : fn,
     })),
@@ -174,6 +179,7 @@ export const useConfigStore = create<ConfigState>()(
       pipelineSlots: config.pipelineSlots || buildDefaultPipelineSlots(config.taskSlots || DEFAULT_TASK_SLOTS, config.audioSlot ?? null),
       defaultAnalysis: config.defaultAnalysis || DEFAULT_ANALYSIS,
       localModelOverrides: config.localModelOverrides && typeof config.localModelOverrides === "object" ? config.localModelOverrides : {},
+      preferLocalOffline: config.preferLocalOffline === true,
       _hydrated: true,
     }),
   })),
@@ -181,7 +187,15 @@ export const useConfigStore = create<ConfigState>()(
 
 // Debounced persistence
 let _persistTimer: ReturnType<typeof setTimeout> | undefined;
-const PERSIST_FIELDS = (s: ConfigState) => [s.providers, s.taskSlots, s.audioSlot, s.pipelineSlots, s.defaultAnalysis, s.localModelOverrides] as const;
+const PERSIST_FIELDS = (s: ConfigState) => [
+  s.providers,
+  s.taskSlots,
+  s.audioSlot,
+  s.pipelineSlots,
+  s.defaultAnalysis,
+  s.localModelOverrides,
+  s.preferLocalOffline,
+] as const;
 
 useConfigStore.subscribe(
   (s) => PERSIST_FIELDS(s),
@@ -196,6 +210,7 @@ useConfigStore.subscribe(
         audioSlot: s.audioSlot,
         defaultAnalysis: s.defaultAnalysis,
         localModelOverrides: s.localModelOverrides,
+        preferLocalOffline: s.preferLocalOffline,
         pipelineSlots: s.pipelineSlots,
         schemaVersion: 2,
       };

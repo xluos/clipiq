@@ -88,6 +88,16 @@ const { createAnalysisRepository } = require("./repositories/analysis-repository
 const { withIpcErrorBoundary } = require("./ipc-error");
 const { registerBetaDataHandlers } = require("./ipc/beta-data-handlers");
 const {
+  setLocalLlamaSlotAcquirer,
+  resolveAdapter: resolveProviderAdapter,
+} = require("./providers");
+const {
+  registerRoughCutV2ProviderHandlers,
+  canUseRoughCutV2,
+  executeGenerateEditPlanV2,
+} = require("./ipc/roughcut-v2-handlers");
+setLocalLlamaSlotAcquirer((modelKey, opts) => llamaManager.acquire(modelKey, opts));
+const {
   createVideoUnderstandingRepository,
   migrateVideoUnderstandingSchema,
 } = require("./repositories/video-understanding-repository");
@@ -766,7 +776,7 @@ const TASK_CONCURRENCY = {
   summary: 1,
   "account-fetch": 2,
   methodology: 1,
-  "edit-preview": 1,
+  "edit-preview": 2,
   "audio-beat": 1,
   "voiceover-synthesis": 1,
 };
@@ -1817,8 +1827,9 @@ async function enrichUnderstandingFromCachedEvidence({
   personsCompleted = false,
   ffmpeg,
   sourcePath,
+  signal,
 }) {
-  const semanticStartedAt = Date.now();
+  if (signal?.aborted) throw new AnalysisCancelledError();
   const limitations = [...initialLimitations];
   const completedCapabilities = [];
   let language;
@@ -1876,8 +1887,10 @@ async function enrichUnderstandingFromCachedEvidence({
           message: "生成带时间码的字幕",
           fromCache: false,
         });
+        if (signal?.aborted) throw new AnalysisCancelledError();
         const wavPath = path.join(artifactDir, "audio.wav");
         await extractAudioWav(ffmpeg, sourcePath, wavPath, null);
+        if (signal?.aborted) throw new AnalysisCancelledError();
         const generated = await transcribeAudio(
           audioProvider,
           wavPath,
@@ -1984,10 +1997,29 @@ async function enrichUnderstandingFromCachedEvidence({
   });
   let descriptionModelId = "legacy-analysis-adapter";
   if (describedShots.some((shot) => !shot.description)) {
+    if (signal?.aborted) throw new AnalysisCancelledError();
     const config = migrateConfigV1ToV2(readConfig());
     const provider = resolveSlotProvider(config, "simple_vision")
       || resolveSlotProvider(config, "complex_vision");
-    if (provider?.source === "remote" && provider.baseUrl && provider.apiKeyRef && provider.model) {
+    const adapterCaps = provider?.model
+      ? (() => {
+          try {
+            return resolveProviderAdapter(provider).getCapabilities(provider.model, provider);
+          } catch {
+            return null;
+          }
+        })()
+      : null;
+    const canUseVisionRemote = Boolean(
+      provider
+      && provider.source !== "local_llama"
+      && provider.baseUrl
+      && provider.apiKeyRef
+      && provider.model
+      && (adapterCaps ? adapterCaps.supportsVision : true),
+    );
+    if (canUseVisionRemote) {
+      const visionStartedAt = Date.now();
       const performanceBudget = createUnderstandingPerformanceBudget(media.durationSec, "semantic");
       const remote = await describeMissingShots({
         shots: describedShots,
@@ -1999,7 +2031,7 @@ async function enrichUnderstandingFromCachedEvidence({
         budgetMs: Math.max(
           1_000,
           (performanceBudget.capabilityDeadlineMs.shot_descriptions || 30_000)
-            - (Date.now() - semanticStartedAt),
+            - (Date.now() - visionStartedAt),
         ),
         // 两张一批能显著降低部分 OpenAI-compatible 视觉模型漏回最后一个 shotId 的概率；
         // 保持两路并发后吞吐仍为每轮四张代表帧。
@@ -2188,17 +2220,19 @@ async function ensureUnderstandingPersonEvidence({
   }
 }
 
-async function ensureVideoUnderstanding({ videoId, level = "semantic", forceCapabilities = [] } = {}) {
+async function ensureVideoUnderstanding({ videoId, level = "semantic", forceCapabilities = [], signal } = {}) {
   if (!videoId) throw new Error("ensureVideoUnderstanding 需要 videoId");
+  if (signal?.aborted) throw new AnalysisCancelledError();
   if (!["index", "semantic", "editing"].includes(level)) {
     throw new Error(`不支持的 understanding level: ${level}`);
   }
   const inFlight = activeUnderstandingTasks.get(videoId);
   if (inFlight) {
     const result = await inFlight;
+    if (signal?.aborted) throw new AnalysisCancelledError();
     if (understandingLevelRank(level) > understandingLevelRank(result.requestedLevel)) {
       activeUnderstandingTasks.delete(videoId);
-      return ensureVideoUnderstanding({ videoId, level, forceCapabilities });
+      return ensureVideoUnderstanding({ videoId, level, forceCapabilities, signal });
     }
     return result;
   }
@@ -2267,6 +2301,7 @@ async function ensureVideoUnderstanding({ videoId, level = "semantic", forceCapa
           personsCompleted,
           ffmpeg,
           sourcePath,
+          signal,
         });
         const completedCapabilities = [...new Set([
           ...record.completedCapabilities,
@@ -2382,6 +2417,7 @@ async function ensureVideoUnderstanding({ videoId, level = "semantic", forceCapa
           personsCompleted,
           ffmpeg,
           sourcePath,
+          signal,
         });
         canonicalShots = semantic.shots;
         language = semantic.language;
@@ -5504,8 +5540,8 @@ async function buildAnalysisPrompt(project, frames, transcript, scenes, options)
 
   // 目标节点数 = 时长 / 18s 上下浮动, 钉死 2-10 的硬区间。
   // 短视频 (<30s) 不要超过 4 个; 中等 (60-120s) 4-7 个; 长 (>180s) 不超过 12 个。
-  const targetNodeMin = Math.max(2, Math.round(project.durationSec / 25));
-  const targetNodeMax = Math.min(12, Math.max(targetNodeMin + 2, Math.round(project.durationSec / 15)));
+  const targetNodeMin = Math.max(2, Math.round(project.durationSec / 35));
+  const targetNodeMax = Math.max(targetNodeMin + 2, Math.round(project.durationSec / 15));
 
   const userText = [
     `请分析视频《${project.videoName}》。`,
@@ -5719,8 +5755,8 @@ function buildChunkPrompt(project, methodology, globalContext, chunk, totalChunk
 
   // chunk 本段时长 → 该段内建议节点数 (大致 1 node / 20s, 2-5 区间)
   const chunkDur = Math.max(1, chunk.endSec - chunk.startSec);
-  const chunkNodeMin = Math.max(1, Math.round(chunkDur / 25));
-  const chunkNodeMax = Math.min(5, Math.max(chunkNodeMin + 1, Math.round(chunkDur / 12)));
+  const chunkNodeMin = Math.max(1, Math.round(chunkDur / 30));
+  const chunkNodeMax = Math.max(chunkNodeMin + 1, Math.round(chunkDur / 12));
   const chunkShotCount = Array.isArray(chunk.shots) ? chunk.shots.length : 0;
 
   const parts = [
@@ -6773,9 +6809,10 @@ async function analyzeProject(event, { project, provider: _legacyProvider, audio
       complexVisionProvider,
       configuredMediumTextProvider,
       localUtilityProvider,
+      preferLocalOffline: cfgSnapshot.preferLocalOffline === true,
     });
     mediumTextProvider = providerRouting.mediumTextProvider;
-    if (providerRouting.mode === "local_first") {
+    if (providerRouting.mode === "local_fallback" && mediumTextProvider?.source === "local_llama") {
       try {
         const daemonClient = require("./daemon-client.cjs");
         const [bins, modelStatus] = await Promise.all([
@@ -9588,6 +9625,7 @@ app.whenReady().then(async () => {
     redactSensitiveText,
     redactSensitiveValue,
   });
+  registerRoughCutV2ProviderHandlers({ ipcMain });
 
 
   ipcMain.handle("config:save", async (_event, config) => {
@@ -10046,12 +10084,18 @@ app.whenReady().then(async () => {
     if (!ffmpegPath || !ffprobePath) {
       throw new Error("未检测到 ffmpeg/ffprobe，无法生成代理预览");
     }
+    const rawSubtitleMode = task.payload.subtitleMode || "external";
+    const normalizedSubtitleMode = rawSubtitleMode === "soft" ? "external" : rawSubtitleMode;
+    const fastPreview = task.payload.fastPreview !== undefined
+      ? Boolean(task.payload.fastPreview)
+      : normalizedSubtitleMode !== "burn";
     const manifest = await renderEditPlanProxy(plan, {
       ffmpegPath,
       ffprobePath,
       outputRoot: getEditPreviewRoot(),
       cacheRoot: path.join(app.getPath("userData"), "cache", "editing", "proxy-segments"),
-      subtitleMode: task.payload.subtitleMode || "external",
+      subtitleMode: normalizedSubtitleMode,
+      fastPreview,
       signal: ctx.signal,
       onProgress: ctx.onProgress,
       registerChild: ctx.registerChild,
@@ -10936,12 +10980,16 @@ app.whenReady().then(async () => {
   ipcMain.handle("editPlans:renderPreview", async (_event, payload = {}) => {
     const planId = String(payload.planId || "").trim();
     if (!planId) throw new Error("生成代理预览需要 planId");
-    const subtitleMode = ["external", "burn", "none"].includes(payload.subtitleMode)
+    const rawSubtitleMode = ["soft", "external", "burn", "none"].includes(payload.subtitleMode)
       ? payload.subtitleMode
-      : "external";
+      : "soft";
+    const subtitleMode = rawSubtitleMode === "soft" ? "external" : rawSubtitleMode;
+    const fastPreview = payload.fastPreview !== undefined
+      ? Boolean(payload.fastPreview)
+      : subtitleMode !== "burn";
     if (!taskScheduler) {
       const preview = await runEditPreview(
-        { payload: { planId, subtitleMode } },
+        { payload: { planId, subtitleMode, fastPreview } },
         {
           signal: new AbortController().signal,
           onProgress: () => {},
@@ -10953,11 +11001,12 @@ app.whenReady().then(async () => {
     const task = taskScheduler.enqueue("edit-preview", {
       planId,
       subtitleMode,
+      fastPreview,
       title: "粗剪代理预览",
     }, {
       refId: planId,
       title: "粗剪代理预览",
-      dedupeKey: `edit-preview:${planId}:${subtitleMode}`,
+      dedupeKey: `edit-preview:${planId}:${subtitleMode}:${fastPreview ? "fast" : "full"}`,
     });
     const preview = await taskScheduler.whenSettled(task.id);
     return { ok: true, taskId: task.id, preview };
@@ -11233,6 +11282,74 @@ app.whenReady().then(async () => {
   const generateEditPlan = async (payload = {}) => {
     const sessionId = String(payload.sessionId || "").trim();
     if (!sessionId) throw new Error("生成粗剪需要 sessionId");
+    const requestedEngine = payload.engine === "legacy" ? "legacy" : "v2";
+    const v2Config = migrateConfigV1ToV2(readConfig());
+    if (requestedEngine === "v2" && canUseRoughCutV2(v2Config)) {
+      return executeGenerateEditPlanV2(payload, {
+        getStudioSessionRepository,
+        getVideoRepository,
+        getShotRepository,
+        getIdentityRepository,
+        getEditPlanRepository,
+        readConfig: () => migrateConfigV1ToV2(readConfig()),
+        commandPath,
+        getVideoDir,
+        getUserDataPath: () => app.getPath("userData"),
+        ensureLightweightTranscript: async ({ video, signal }) => {
+          if (signal?.aborted) return [];
+          const sourcePath = video.localPath || video.localFilePath;
+          if (!sourcePath || !fsSync.existsSync(sourcePath)) return [];
+          const cfg = migrateConfigV1ToV2(readConfig());
+          const audioProvider = resolveAudioProvider(cfg);
+          const ffmpeg = await commandPath("ffmpeg");
+          if (!audioProvider || !ffmpeg) return [];
+          const artifactDir = path.join(getVideoDir(video.id), "artifacts");
+          await fs.mkdir(artifactDir, { recursive: true });
+          const wavPath = path.join(artifactDir, "v2-asr-temp.wav");
+          try {
+            await extractAudioWav(ffmpeg, sourcePath, wavPath, null);
+            if (signal?.aborted) return [];
+            const generated = await transcribeAudio(audioProvider, wavPath, null, () => {});
+            const normalized = normalizeTranscriptSegments(generated?.segments || []);
+            const segments = normalized.map((segment) => ({
+              startSec: segment.start,
+              endSec: segment.end,
+              text: segment.text,
+              speakerId: segment.speakerId,
+              words: segment.words?.map((word) => ({
+                text: word.text,
+                startSec: word.start,
+                endSec: word.end,
+                confidence: word.confidence,
+                speakerId: word.speakerId,
+              })),
+            }));
+            await writeJson(path.join(artifactDir, "transcript.json"), {
+              schemaVersion: 1,
+              language: generated?.language,
+              duration: video.durationSec,
+              text: segments.map((s) => s.text).join(" "),
+              segments,
+              source: "asr-v2",
+            });
+            return segments;
+          } finally {
+            await fs.rm(wavPath, { force: true }).catch(() => {});
+          }
+        },
+        broadcastProgress: (ev) => {
+          broadcastToWindows("task:progress", {
+            projectId: ev.videoId || ev.sessionId,
+            videoId: ev.videoId || ev.sessionId,
+            stage: ev.stage,
+            progress: ev.progress,
+            message: ev.message,
+            pipelineId: "roughcut-v2",
+          });
+        },
+        log,
+      });
+    }
     const session = getStudioSessionRepository().get(sessionId);
     if (!session) throw new Error(`Studio 会话不存在: ${sessionId}`);
 
@@ -13722,11 +13839,19 @@ app.whenReady().then(async () => {
     try {
       if (videoId && !effectiveArgs?.understanding) {
         try {
+          const understandingSignal = effectiveArgs?.signal || getTaskForVideo(videoId)?.abortController?.signal;
           effectiveArgs = {
             ...effectiveArgs,
-            understanding: await ensureVideoUnderstanding({ videoId, level: "semantic" }),
+            understanding: await ensureVideoUnderstanding({
+              videoId,
+              level: "semantic",
+              signal: understandingSignal,
+            }),
           };
         } catch (error) {
+          if (error instanceof AnalysisCancelledError || error?.name === "AbortError" || effectiveArgs?.signal?.aborted) {
+            throw new AnalysisCancelledError();
+          }
           log.warn("analyze:understanding", `事实底座不可用，使用兼容分析路径: ${error?.message || error}`);
         }
       }
@@ -13791,6 +13916,7 @@ app.whenReady().then(async () => {
           pipelineId: task.payload.pipelineId || "builtin-pipeline",
           options: task.payload.options,
           resumeAnalysisId: task.payload.resumeAnalysisId,
+          signal: ctx.signal,
         });
       },
     });
@@ -13828,7 +13954,7 @@ app.whenReady().then(async () => {
     });
     taskScheduler.registerKind("edit-preview", {
       concurrency: TASK_CONCURRENCY["edit-preview"],
-      dedupeKey: (p) => `edit-preview:${p.planId}:${p.subtitleMode || "external"}`,
+      dedupeKey: (p) => `edit-preview:${p.planId}:${p.subtitleMode || "external"}:${p.fastPreview === false ? "full" : "fast"}`,
       title: (p) => p.title || "粗剪代理预览",
       run: runEditPreview,
     });

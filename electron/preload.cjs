@@ -169,6 +169,7 @@ const CHANNELS = [
 
   // ── provider ──
   { method: "testProvider", channel: "provider:testConnection", kind: "invoke" },
+  { method: "listProviderPresets", channel: "providers:listPresets", kind: "invoke" },
 
   // ── yt-dlp ──
   { method: "checkYtDlpUpdate", channel: "ytdlp:checkUpdate", kind: "invoke" },

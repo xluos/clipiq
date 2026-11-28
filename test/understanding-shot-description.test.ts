@@ -4,6 +4,7 @@ import {
   buildShotDescriptionBatches,
   buildShotDescriptionPrompt,
   parseShotDescriptionResponse,
+  sampleShotsEvenly,
 } from "../electron/understanding/shot-description-batcher";
 
 function shot(index: number): UnderstoodShot {
@@ -28,6 +29,47 @@ describe("shot description batching", () => {
     expect(batches.map((batch) => batch.shots.map((item) => item.id))).toEqual([
       ["shot-0", "shot-1"], ["shot-2", "shot-3"], ["shot-4"],
     ]);
+  });
+
+  it("超限时按时间轴均匀采样，始终保留首尾镜头且不丢弃结尾", () => {
+    const manyShots = Array.from({ length: 20 }, (_, index) => shot(index));
+    const batches = buildShotDescriptionBatches(manyShots, {
+      batchSize: 2,
+      maximumImages: 5,
+    });
+    const selectedIds = batches.flatMap((batch) => batch.shots.map((item) => item.id));
+    expect(selectedIds).toHaveLength(5);
+    expect(selectedIds[0]).toBe("shot-0");
+    expect(selectedIds[selectedIds.length - 1]).toBe("shot-19");
+    const selectedIndices = batches.flatMap((batch) => batch.shots.map((item) => item.index));
+    // Strictly increasing, evenly distributed across [0, 19]
+    for (let i = 1; i < selectedIndices.length; i++) {
+      expect(selectedIndices[i]).toBeGreaterThan(selectedIndices[i - 1]);
+    }
+    expect(selectedIndices[2]).toBeGreaterThanOrEqual(8);
+    expect(selectedIndices[2]).toBeLessThanOrEqual(11);
+  });
+
+  it("先过滤无效镜头再均匀采样，确保首尾有效镜头均被覆盖", () => {
+    const shots = Array.from({ length: 10 }, (_, index) => shot(index));
+    shots[0].keyframes[0].thumbnailUrl = "https://remote.example/0.jpg";
+    shots[9].keyframes[0].thumbnailUrl = "https://remote.example/9.jpg";
+    const batches = buildShotDescriptionBatches(shots, {
+      batchSize: 4,
+      maximumImages: 4,
+    });
+    const selectedIds = batches.flatMap((batch) => batch.shots.map((item) => item.id));
+    expect(selectedIds).toHaveLength(4);
+    expect(selectedIds[0]).toBe("shot-1");
+    expect(selectedIds[selectedIds.length - 1]).toBe("shot-8");
+  });
+
+  it("sampleShotsEvenly 处理边界数量（0、1、不超限、超限）", () => {
+    expect(sampleShotsEvenly([1, 2, 3], 0)).toEqual([]);
+    expect(sampleShotsEvenly([], 5)).toEqual([]);
+    expect(sampleShotsEvenly([1, 2, 3], 1)).toEqual([1]);
+    expect(sampleShotsEvenly([1, 2, 3], 5)).toEqual([1, 2, 3]);
+    expect(sampleShotsEvenly([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 4)).toEqual([0, 3, 6, 9]);
   });
 
   it("提示词绑定图片、镜头 ID 与时间范围", () => {

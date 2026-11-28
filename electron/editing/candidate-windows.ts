@@ -12,7 +12,7 @@ import {
   type PreservePostSpeechVisualTailOptions,
 } from "./visual-continuity";
 
-export const DEFAULT_CANDIDATE_WINDOW_MAX_DURATION_US = 6_000_000;
+export const DEFAULT_CANDIDATE_WINDOW_MAX_DURATION_US = 30_000_000;
 export const DEFAULT_CANDIDATE_WINDOW_MIN_DURATION_US = 800_000;
 
 export type CandidateWindow = {

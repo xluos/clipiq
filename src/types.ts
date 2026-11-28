@@ -1,7 +1,40 @@
-import type { EditPlan, Shot } from "./types/editing";
+import type { EditPlan, ProjectKind, Shot } from "./types/editing";
 export type * from "./types/editing";
 
 export type ModelInputMode = "auto" | "direct_video" | "keyframe_sequence";
+export type ProviderAdapterId =
+  | "dashscope"
+  | "openai_compatible"
+  | "local_llama"
+  | (string & {});
+
+export type ProviderPresetCapabilities = {
+  supportsDirectVideo: boolean;
+  supportsVision: boolean;
+  supportsJsonSchema: boolean;
+  supportsThinkingControl: boolean;
+  defaultContextSize: number;
+  recommendedConcurrency: number;
+};
+
+export type ProviderPresetModel = {
+  id: string;
+  label: string;
+  family?: string;
+  capabilities: ProviderPresetCapabilities;
+  recommendedRoles?: Array<"flash_vision" | "strong_vision" | "strong_text" | "fast_text">;
+  notes?: string;
+};
+
+export type ProviderPresetInfo = {
+  adapterId: ProviderAdapterId;
+  label: string;
+  description: string;
+  defaultBaseUrl: string;
+  defaultEndpointType: ProviderEndpointType | (string & {});
+  apiKeyPlaceholder?: string;
+  models: ProviderPresetModel[];
+};
 
 // Legacy: kept for v1 config compatibility. New code should read `source` + capabilities.
 export type ProviderKind = "video" | "audio";
@@ -161,6 +194,7 @@ export type ModelProvider = {
   id: string;
   name: string;
   source: ProviderSource;
+  adapterId?: ProviderAdapterId;
   builtin?: boolean; // builtin local_llama/local_whisper 不可删
   baseUrl: string;
   apiKeyRef: string;
@@ -684,6 +718,8 @@ export type AppConfig = {
     enabled: boolean;
     stages?: Record<string, boolean>;
   };
+  // 云边协同（false，默认）还是纯离线本地推理（true）
+  preferLocalOffline?: boolean;
   pipelineSlots?: PipelineSlots;
   schemaVersion: 2;
   // v1 残留字段,仅在 migrateConfigV1ToV2 内读取,迁移后写回时不再产生

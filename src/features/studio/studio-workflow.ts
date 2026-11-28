@@ -25,7 +25,7 @@ export type StudioWorkflowState = {
 
 export function deriveStudioWorkflow(input: {
   goal: string;
-  targetDurationSec: number;
+  targetDurationSec?: number;
   selectedAssets: StudioWorkflowAsset[];
   planningModelReady: boolean;
   planningModelMessage?: string;
@@ -34,11 +34,11 @@ export function deriveStudioWorkflow(input: {
   hasExport: boolean;
 }): StudioWorkflowState {
   const issues: StudioWorkflowIssue[] = [];
+  const durationValid = input.targetDurationSec === undefined
+    || (Number.isFinite(input.targetDurationSec) && input.targetDurationSec > 0);
   const briefProblems = [
     ...(input.goal.trim().length > 0 ? [] : ["填写剪辑目标"]),
-    ...(Number.isFinite(input.targetDurationSec) && input.targetDurationSec > 0
-      ? []
-      : ["设置有效目标时长"]),
+    ...(durationValid ? [] : ["设置有效目标时长"]),
   ];
   const briefReady = briefProblems.length === 0;
   if (!briefReady) issues.push({ id: "brief", message: briefProblems.join("；") });

@@ -714,6 +714,9 @@ declare global {
         maxClipDurationSec?: number;
         canvas?: EditPlan["canvas"];
         variantCount?: 1 | 2 | 3;
+        engine?: "v2" | "legacy";
+        stylePreset?: string;
+        extraInstructions?: string;
       }) => Promise<{
         ok: true;
         plan: EditPlan;
@@ -731,6 +734,18 @@ declare global {
         durationMode?: "auto" | "manual";
         recommendedTargetDurationSec?: number;
         evidenceQuality: AnalysisEvidenceQualityReport;
+        engine?: "v2" | "legacy";
+        v2Metrics?: {
+          totalDurationMs: number;
+          totalUsage: {
+            promptTokens: number;
+            completionTokens: number;
+            totalTokens: number;
+          };
+          materialCount: number;
+          selectedMaterialCount: number;
+          adjustmentCount: number;
+        };
       }>;
       regenerateLegacyEditPlans: (payload?: {
         sessionIds?: string[];
@@ -754,7 +769,8 @@ declare global {
       getEditPlanPreview: (planId: string) => Promise<EditPlanPreview | null>;
       renderEditPlanPreview: (payload: {
         planId: string;
-        subtitleMode?: "external" | "burn" | "none";
+        subtitleMode?: "soft" | "external" | "burn" | "none";
+        fastPreview?: boolean;
       }) => Promise<{
         ok: true;
         taskId?: string;
@@ -984,6 +1000,7 @@ declare global {
 
       // provider
       testProvider: (provider: ModelProvider) => Promise<ProviderTestResult>;
+      listProviderPresets: () => Promise<import("../electron/providers/types").ProviderPreset[]>;
 
       // yt-dlp
       checkYtDlpUpdate: () => Promise<YtDlpUpdateInfo>;

@@ -12,7 +12,14 @@ import type {
 import { useTaskQueueStore } from "../stores/tasks";
 import { queryClient } from "../queries/client";
 import { IDENTITY_QUERY_KEY } from "../queries/identity";
-import { ensureVideoUnderstood } from "../lib/video-understanding-service";
+import { Switch } from "@/components/ui/switch";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { PlayableVideoPlayer } from "../components/PlayableVideoPlayer";
 import { LibraryUploadScreen } from "./LibraryScreen";
 import { useSidecarReadiness } from "../hooks/useSidecarReadiness";
@@ -90,6 +97,8 @@ import {
   PanelRight,
   X,
   FolderOpen,
+  ChevronDown,
+  ChevronRight,
 } from "lucide-react";
 
 export function StudioScreen() {
@@ -298,8 +307,16 @@ const SessionCard: FunctionComponent<{ session: StudioSession; onClick: () => vo
 // ─────────────────────────────────────────────────────────────
 // 编辑器 — 三栏
 
+const AUTO_DURATION_OPTION = "自动";
 const PLATFORM_OPTIONS = ["B 站知识区", "B 站测评区", "抖音科技", "小红书种草", "YouTube"];
+const STYLE_PRESET_OPTIONS = [
+  { value: "freeform", label: "自由发挥" },
+  { value: "vlog", label: "叙事 Vlog" },
+  { value: "talking_head", label: "干货口播" },
+  { value: "highlight_reel", label: "快节奏集锦" },
+];
 const DURATION_OPTIONS = [
+  AUTO_DURATION_OPTION,
   "30 sec",
   "60 sec",
   "90 sec",
@@ -309,6 +326,11 @@ const DURATION_OPTIONS = [
   "15 min ± 2",
 ];
 const CANVAS_OPTIONS = ["横屏 16:9", "竖屏 9:16"];
+
+function parseOptionalStudioDuration(value: string): number | undefined {
+  if (!value || value === AUTO_DURATION_OPTION) return undefined;
+  return parseStudioDuration(value);
+}
 
 function canvasForMode(mode: string): EditPlan["canvas"] {
   return mode === "竖屏 9:16"
@@ -466,11 +488,16 @@ function StudioEditorScreen() {
 
   const [goalDraft, setGoalDraft] = useState(session?.goal || "");
   const [platform, setPlatform] = useState(session?.targetPlatform || PLATFORM_OPTIONS[0]);
+  const [stylePreset, setStylePreset] = useState<string>("freeform");
   const [duration, setDuration] = useState(
     formatStudioDuration(session?.targetDurationSec)
-    || DURATION_OPTIONS[1],
+    || AUTO_DURATION_OPTION,
   );
   const [canvasMode, setCanvasMode] = useState(modeForCanvas(session?.canvas));
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [multiVariantEnabled, setMultiVariantEnabled] = useState(false);
+  const [autoCriticEnabled, setAutoCriticEnabled] = useState(false);
+  const [burnPreviewSubtitles, setBurnPreviewSubtitles] = useState(false);
   const [appliedMethodologies, setAppliedMethodologies] = useState<string[]>(session?.appliedMethodologies || []);
   const [usedAssetIds, setUsedAssetIds] = useState<string[]>(session?.usedAssetIds || []);
   const [generating, setGenerating] = useState(false);
@@ -500,7 +527,7 @@ function StudioEditorScreen() {
     useState<JianyingDraftExportResult | null>(null);
   const [jianyingExportError, setJianyingExportError] = useState("");
   const [renderingPreview, setRenderingPreview] = useState(false);
-  const [subtitleMode, setSubtitleMode] = useState<"burn" | "external">("burn");
+  const [subtitleMode, setSubtitleMode] = useState<"soft" | "burn" | "none">("soft");
   const [musicBusy, setMusicBusy] = useState(false);
   const [musicError, setMusicError] = useState("");
   const [lutBusy, setLutBusy] = useState(false);
@@ -565,7 +592,7 @@ function StudioEditorScreen() {
     setPlatform(session.targetPlatform || PLATFORM_OPTIONS[0]);
     setDuration(
       formatStudioDuration(session.targetDurationSec)
-      || DURATION_OPTIONS[1],
+      || AUTO_DURATION_OPTION,
     );
     setCanvasMode(modeForCanvas(session.canvas));
     setAppliedMethodologies(session.appliedMethodologies || []);
@@ -603,7 +630,7 @@ function StudioEditorScreen() {
       ...session,
       goal: goalDraft,
       targetPlatform: platform,
-      targetDurationSec: parseStudioDuration(duration),
+      targetDurationSec: parseOptionalStudioDuration(duration),
       canvas: canvasForMode(canvasMode),
       appliedMethodologies,
       usedAssetIds,
@@ -614,7 +641,7 @@ function StudioEditorScreen() {
 
   const studioWorkflow = useMemo(() => deriveStudioWorkflow({
     goal: goalDraft,
-    targetDurationSec: parseStudioDuration(duration),
+    targetDurationSec: parseOptionalStudioDuration(duration),
     selectedAssets: usedAssetIds.map((id) => {
       const asset = assetProjects.find((item) => item.id === id);
       return {
@@ -656,7 +683,7 @@ function StudioEditorScreen() {
     });
   }, [currentPlan]);
 
-  const regenerateSteps = async (variantCount: 1 | 3 = 1) => {
+  const regenerateSteps = async (variantCountOverride?: 1 | 3) => {
     if (!session) return;
     if (!studioWorkflow.canGenerate) {
       setGenError(`生成前还需：${studioWorkflow.issues.map((issue) => issue.message).join("；")}`);
@@ -678,59 +705,60 @@ function StudioEditorScreen() {
       if (!window.videoAnalyzer?.generateEditPlan) {
         throw new Error("浏览器预览环境不能生成真实粗剪");
       }
-      const selectedAssets = usedAssetIds
-        .map((videoId) => assetProjects.find((asset) => asset.id === videoId))
-        .filter((asset): asset is NonNullable<typeof asset> => Boolean(asset));
-      for (let index = 0; index < selectedAssets.length; index += 1) {
-        const asset = selectedAssets[index];
-        setGenProgress(`准备素材 ${index + 1}/${selectedAssets.length} · ${asset.title}`);
-        await ensureVideoUnderstood(window.videoAnalyzer, asset.id, {
-          level: "editing",
-          onProgress: (event) => {
-            const detail = [event.capability, event.message]
-              .map((value) => String(value || "").trim())
-              .filter(Boolean)
-              .join(" · ");
-            setGenProgress(
-              `准备素材 ${index + 1}/${selectedAssets.length} · ${asset.title}`
-              + (detail ? ` · ${detail}` : ""),
-            );
-          },
-        });
-        await Promise.all([
-          queryClient.invalidateQueries({ queryKey: ["videos"] }),
-          queryClient.invalidateQueries({ queryKey: ["shots"] }),
-          queryClient.invalidateQueries({ queryKey: ["analyses"] }),
-          queryClient.invalidateQueries({ queryKey: IDENTITY_QUERY_KEY }),
-        ]);
-      }
-      setGenProgress("筛选有效内容、发现主题并生成剪辑脚本");
+      const effectiveVariantCount: 1 | 3 =
+        variantCountOverride ?? (multiVariantEnabled ? 3 : 1);
+      const targetDurationSec = parseOptionalStudioDuration(duration);
+      setGenProgress("理解素材并生成粗剪方案");
       const result = await window.videoAnalyzer.generateEditPlan({
         sessionId: session.id,
+        engine: "v2",
         goal: goalDraft,
-        durationMode: "manual",
-        targetDurationSec: parseStudioDuration(duration),
+        ...(stylePreset !== "freeform" ? { stylePreset } : {}),
+        durationMode: targetDurationSec == null ? "auto" : "manual",
+        ...(targetDurationSec == null ? {} : { targetDurationSec }),
         videoIds: usedAssetIds,
         methodologyIds: appliedMethodologies,
         canvas: canvasForMode(canvasMode),
-        variantCount,
+        variantCount: effectiveVariantCount,
       });
-      const steps = editPlanToStudioSteps(result.plan, assetProjects);
-      setCurrentPlan(result.plan);
-      setVariantPlans(variantPlansForActivePlan(result.plans, result.plan));
+      let activePlan = result.plan;
+      let activePlans = result.plans;
+      if (autoCriticEnabled && window.videoAnalyzer.iterateEditPlan) {
+        setGenProgress("审片并自动修订方案");
+        try {
+          const iteration = await window.videoAnalyzer.iterateEditPlan({
+            planId: activePlan.id,
+            maxRounds: 3,
+            targetScore: 85,
+          });
+          activePlan = iteration.bestPlan;
+          activePlans = replaceVariantBranch(activePlans, activePlan);
+        } catch {
+          // 审片不可用时保留已生成方案
+        }
+      }
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["videos"] }),
+        queryClient.invalidateQueries({ queryKey: ["shots"] }),
+        queryClient.invalidateQueries({ queryKey: ["analyses"] }),
+        queryClient.invalidateQueries({ queryKey: IDENTITY_QUERY_KEY }),
+      ]);
+      const steps = editPlanToStudioSteps(activePlan, assetProjects);
+      setCurrentPlan(activePlan);
+      setVariantPlans(variantPlansForActivePlan(activePlans, activePlan));
       setPreview(null);
       setPreviewError("");
       upsertSession({
         ...session,
-        goal: result.plan.provenance.goal,
+        goal: activePlan.provenance.goal,
         targetPlatform: platform,
-        targetDurationSec: result.plan.targetDurationUs / 1_000_000,
+        targetDurationSec: activePlan.targetDurationUs / 1_000_000,
         canvas: canvasForMode(canvasMode),
         appliedMethodologies,
         usedAssetIds,
         steps,
         missingShots: collectMissingShots(steps),
-        currentEditPlanId: result.plan.id,
+        currentEditPlanId: activePlan.id,
         output: { ...session.output, kind: "draft" },
         updatedAt: new Date().toISOString(),
       });
@@ -790,9 +818,11 @@ function StudioEditorScreen() {
     setPreviewError("");
     setRenderingPreview(true);
     try {
+      const effectiveSubtitleMode = burnPreviewSubtitles ? "burn" : subtitleMode;
       const result = await api.renderEditPlanPreview({
         planId,
-        subtitleMode,
+        subtitleMode: effectiveSubtitleMode,
+        fastPreview: effectiveSubtitleMode !== "burn",
       });
       setPreview(result.preview);
     } catch (error) {
@@ -1200,7 +1230,7 @@ function StudioEditorScreen() {
         resolveWorkflowIssue({ id: "model", message: planningModelMessage });
         break;
       case "generate_plan":
-        regenerateSteps(1);
+        regenerateSteps();
         break;
       case "render_preview":
         renderPreview();
@@ -1214,7 +1244,7 @@ function StudioEditorScreen() {
   const openWorkflowStage = (stage: StudioWorkflowStage) => {
     if (stage.id === "brief") return resolveWorkflowIssue({ id: "brief", message: "填写剪辑目标" });
     if (stage.id === "assets") return resolveWorkflowIssue({ id: "assets", message: "选择素材" });
-    if (stage.id === "plan" && !currentPlan) return regenerateSteps(1);
+    if (stage.id === "plan" && !currentPlan) return regenerateSteps();
     if (stage.id === "finish") {
       if (!preview) return renderPreview();
       setInspectorOpen(true);
@@ -1258,7 +1288,7 @@ function StudioEditorScreen() {
           )}
           <HeaderIconButton
             label={generating ? "正在生成脚本" : "生成脚本"}
-            onClick={() => regenerateSteps(1)}
+            onClick={() => regenerateSteps()}
             disabled={generating}
           >
             <RefreshCw className={`size-3 ${generating ? "animate-spin" : ""}`} strokeWidth={1.5} />
@@ -1331,12 +1361,17 @@ function StudioEditorScreen() {
               value={goalDraft}
               onChange={(e) => setGoalDraft(e.target.value)}
               onBlur={() => save()}
-              placeholder="做一条 10 分钟的「电池虚标」科普,适合 B 站知识区,前 30 秒必须给出反常识结论。"
+              placeholder="描述成片内容、节奏或结构重点"
               className="w-full min-h-[76px] p-2.5 text-[13px] resize-y rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-200 dark:focus:ring-indigo-900/40"
             />
           </div>
 
-          <KVRow label="目标平台" value={platform} options={PLATFORM_OPTIONS} onChange={(v) => { setPlatform(v); save({ targetPlatform: v }); }} />
+          <KVRow
+            label="风格预设"
+            value={stylePreset}
+            options={STYLE_PRESET_OPTIONS}
+            onChange={setStylePreset}
+          />
           <KVRow
             label="目标时长"
             value={duration}
@@ -1345,7 +1380,7 @@ function StudioEditorScreen() {
               : [duration, ...DURATION_OPTIONS]}
             onChange={(v) => {
               setDuration(v);
-              save({ targetDurationSec: parseStudioDuration(v) });
+              save({ targetDurationSec: parseOptionalStudioDuration(v) });
             }}
           />
           <KVRow
@@ -1357,6 +1392,91 @@ function StudioEditorScreen() {
               save({ canvas: canvasForMode(value) });
             }}
           />
+          <KVRow
+            label="目标平台"
+            value={platform}
+            options={PLATFORM_OPTIONS}
+            onChange={(v) => {
+              setPlatform(v);
+              save({ targetPlatform: v });
+            }}
+          />
+
+          <div className="mt-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setAdvancedOpen((open) => !open)}
+              aria-expanded={advancedOpen}
+              className="w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40"
+            >
+              <span className="inline-flex items-center gap-1.5 text-[10.5px] font-mono tracking-wider uppercase text-slate-500 dark:text-slate-400">
+                {advancedOpen
+                  ? <ChevronDown className="size-3.5" strokeWidth={1.5} />
+                  : <ChevronRight className="size-3.5" strokeWidth={1.5} />}
+                高级选项
+              </span>
+              {(() => {
+                const activeCount = [
+                  multiVariantEnabled,
+                  autoCriticEnabled,
+                  burnPreviewSubtitles,
+                ].filter(Boolean).length;
+                return activeCount > 0 ? (
+                  <span className="rounded-sm bg-indigo-50 dark:bg-indigo-950/40 px-1.5 py-0.5 text-[10px] font-mono text-indigo-700 dark:text-indigo-300">
+                    {activeCount} 项开启
+                  </span>
+                ) : (
+                  <span className="text-[10.5px] font-mono text-slate-400">默认关闭</span>
+                );
+              })()}
+            </button>
+            {advancedOpen && (
+              <div className="border-t border-slate-200 dark:border-slate-800 divide-y divide-slate-200 dark:divide-slate-800">
+                <label className="flex items-center justify-between gap-2 px-3 py-2 cursor-pointer">
+                  <div>
+                    <div className="text-[12.5px] text-slate-800 dark:text-slate-200">多方案对比</div>
+                    <div className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
+                      {multiVariantEnabled ? "3 方案" : "单方案"}
+                    </div>
+                  </div>
+                  <Switch
+                    size="sm"
+                    checked={multiVariantEnabled}
+                    onCheckedChange={setMultiVariantEnabled}
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-2 px-3 py-2 cursor-pointer">
+                  <div>
+                    <div className="text-[12.5px] text-slate-800 dark:text-slate-200">审片自动修订</div>
+                    <div className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
+                      {autoCriticEnabled ? "最多 3 轮" : "关闭"}
+                    </div>
+                  </div>
+                  <Switch
+                    size="sm"
+                    checked={autoCriticEnabled}
+                    onCheckedChange={setAutoCriticEnabled}
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-2 px-3 py-2 cursor-pointer">
+                  <div>
+                    <div className="text-[12.5px] text-slate-800 dark:text-slate-200">预览烧录字幕</div>
+                    <div className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
+                      {burnPreviewSubtitles ? "硬烧录" : "软字幕"}
+                    </div>
+                  </div>
+                  <Switch
+                    size="sm"
+                    checked={burnPreviewSubtitles}
+                    onCheckedChange={(checked) => {
+                      setBurnPreviewSubtitles(checked);
+                      setSubtitleMode(checked ? "burn" : "soft");
+                    }}
+                  />
+                </label>
+              </div>
+            )}
+          </div>
 
           <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500 mt-5 mb-2">应用的方法论</div>
           {accounts.length === 0 && (
@@ -1603,15 +1723,27 @@ function StudioEditorScreen() {
                         : "H.264 · AAC · 720p"}
                     </div>
                   </div>
-                  <select
+                  <Select
                     value={subtitleMode}
-                    onChange={(event) => setSubtitleMode(event.target.value as "burn" | "external")}
+                    onValueChange={(value) => {
+                      const next = value as "soft" | "burn" | "none";
+                      setSubtitleMode(next);
+                      setBurnPreviewSubtitles(next === "burn");
+                    }}
                     disabled={renderingPreview}
-                    className="h-8 px-2 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11.5px] text-slate-700 dark:text-slate-300"
                   >
-                    <option value="burn">烧录字幕</option>
-                    <option value="external">外挂 SRT</option>
-                  </select>
+                    <SelectTrigger
+                      size="sm"
+                      className="h-8 w-[108px] rounded-md border-slate-300 bg-white text-[11.5px] text-slate-700 shadow-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent align="end">
+                      <SelectItem value="soft">软字幕</SelectItem>
+                      <SelectItem value="burn">烧录字幕</SelectItem>
+                      <SelectItem value="none">无字幕</SelectItem>
+                    </SelectContent>
+                  </Select>
                   {previewTask?.status === "running" || previewTask?.status === "queued" ? (
                     <button
                       onClick={cancelPreview}
@@ -1787,7 +1919,7 @@ function StudioEditorScreen() {
                 选择素材后生成镜头顺序、字幕和去留理由
               </p>
               <button
-                onClick={() => regenerateSteps(1)}
+                onClick={() => regenerateSteps()}
                 disabled={generating}
                 className="mt-5 inline-flex items-center gap-1.5 h-9 px-4 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 text-white text-[13px] font-medium"
               >
@@ -2077,7 +2209,7 @@ function StudioEditorScreen() {
 
               <div className="flex gap-2.5 mt-5">
                 <button
-                  onClick={() => regenerateSteps(1)}
+                  onClick={() => regenerateSteps()}
                   className="inline-flex items-center gap-1.5 h-9 px-3 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[12.5px] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
                 >
                   <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.5} />

@@ -34,6 +34,9 @@ export type PlannerCandidateSelection = {
   confidence: number;
   emotion?: VideoClip["emotion"];
   transition?: "cut" | "dissolve" | "fade";
+  transitionDurationUs?: number;
+  speed?: number;
+  volume?: number;
   technique?: string;
 };
 
@@ -72,6 +75,12 @@ export type CompileEditPlanOptions = {
   evidenceQuality?: AnalysisEvidenceQualityReport;
   maxClipDurationUs?: number;
   minimumIdentityConfidence?: number;
+  /**
+   * "strict" (default): legacy behavior that trims/stops at targetDurationUs.
+   * "soft": preserves all planned clips (including trailing/ending clips) and
+   * emits a warning instead of dropping them if actualDurationUs > targetDurationUs.
+   */
+  targetDurationMode?: "strict" | "soft";
   voiceovers?: PlannerVoiceover[];
   sourceExists?: EditPlanValidationOptions["sourceExists"];
 };
@@ -188,6 +197,7 @@ export function buildEditorialPlannerCompiledPlanProjection(
 }
 
 const US_PER_SECOND = 1_000_000;
+const MIN_NON_CUT_TRANSITION_US = 50_000;
 
 function secondsToUs(value: number): number | null {
   if (!Number.isFinite(value) || value < 0) return null;
@@ -213,6 +223,7 @@ function stablePlannerDigest(
     plannerSeed: options.plannerSeed,
     methodologyIds: [...new Set(options.methodologyIds || [])].sort(),
     minimumIdentityConfidence: options.minimumIdentityConfidence,
+    ...(options.targetDurationMode ? { targetDurationMode: options.targetDurationMode } : {}),
     variant: options.variant,
     storyOutline: options.storyOutline,
     creativeBrief: options.creativeBrief,
@@ -561,6 +572,8 @@ export function compileEditPlan(
     throw new Error("plannerSeed 必须是 0～4294967295 的安全整数。");
   }
   const compileErrors: EditPlanIssue[] = [];
+  const compileWarnings: EditPlanIssue[] = [];
+  const isSoftTarget = options.targetDurationMode === "soft";
   const sourceByCandidateId = new Map<string, EditPlanShotSource>();
   const validationSources = new Map<string, ShotValidationSource>();
 
@@ -607,6 +620,7 @@ export function compileEditPlan(
   }
 
   const clips: VideoClip[] = [];
+  const clipSelections: PlannerCandidateSelection[] = [];
   const seenCandidateIds = new Set<string>();
   let timelineUs = 0;
 
@@ -648,14 +662,23 @@ export function compileEditPlan(
       });
       continue;
     }
-    if (timelineUs >= options.targetDurationUs) continue;
+    if (!isSoftTarget && timelineUs >= options.targetDurationUs) continue;
 
+    const speed = selection.speed != null && Number.isFinite(selection.speed) && selection.speed > 0
+      ? selection.speed
+      : 1;
+    const volume = selection.volume != null && Number.isFinite(selection.volume) && selection.volume >= 0
+      ? selection.volume
+      : 1;
     const fullDurationUs = source.sourceOutUs - source.sourceInUs;
     const maxClipDurationUs = options.maxClipDurationUs && options.maxClipDurationUs > 0
       ? Math.min(fullDurationUs, options.maxClipDurationUs)
       : fullDurationUs;
     const remainingUs = Math.max(0, options.targetDurationUs - timelineUs);
-    const desiredDurationUs = Math.min(maxClipDurationUs, remainingUs);
+    const remainingSourceUs = Math.round(remainingUs * speed);
+    const desiredDurationUs = isSoftTarget
+      ? maxClipDurationUs
+      : Math.min(maxClipDurationUs, remainingSourceUs);
     const fullSubtitles = shotSubtitleEvidence(source.shot);
     const desiredSourceOutUs = source.sourceInUs + desiredDurationUs;
     const speechSafeSourceOutUs = snapSpeechBoundaryForward(
@@ -684,7 +707,8 @@ export function compileEditPlan(
       fullEvents,
     );
     const durationUs = sourceOutUs - source.sourceInUs;
-    if (durationUs <= 0) continue;
+    const renderedDurationUs = Math.round(durationUs / speed);
+    if (durationUs <= 0 || renderedDurationUs <= 0) continue;
 
     const clipAppearances = (source.appearances || []).filter((appearance) => (
       appearance.videoId === source.videoId
@@ -705,8 +729,8 @@ export function compileEditPlan(
       sourceInUs: source.sourceInUs,
       sourceOutUs,
       timelineInUs: timelineUs,
-      speed: 1,
-      volume: 1,
+      speed,
+      volume,
       ...(crop ? { crop } : {}),
       selectionReason: selection.intent,
       confidence: selection.confidence,
@@ -718,25 +742,84 @@ export function compileEditPlan(
         options.minimumIdentityConfidence,
       ),
     });
-    timelineUs += durationUs;
+    clipSelections.push(selection);
+    timelineUs += renderedDurationUs;
   }
 
-  const selectionByCandidateId = new Map(
-    selections.map((selection) => [selection.candidateId, selection]),
-  );
-  const transitions = clips.slice(1).map((clip, index) => {
-    const requested = clip.candidateId
-      ? selectionByCandidateId.get(clip.candidateId)?.transition
-      : undefined;
-    const type = requested || "cut";
-    return {
-      id: `${options.planId}-transition-${index + 1}`,
-      fromClipId: clips[index].id,
+  const clipRenderedDurationUs = (clip: VideoClip): number =>
+    Math.max(0, Math.round((clip.sourceOutUs - clip.sourceInUs) / clip.speed));
+
+  const transitions: EditPlan["transitions"] = [];
+  let cursorTimelineUs = 0;
+  for (let i = 0; i < clips.length; i += 1) {
+    const clip = clips[i];
+    const clipDurUs = clipRenderedDurationUs(clip);
+    if (i === 0) {
+      clip.timelineInUs = 0;
+      cursorTimelineUs = clipDurUs;
+      continue;
+    }
+    const prevClip = clips[i - 1];
+    const prevDurUs = clipRenderedDurationUs(prevClip);
+    const selection = clipSelections[i];
+    const requested = selection?.transition || "cut";
+    let type: EditPlan["transitions"][number]["type"] = requested;
+    let durationUs = 0;
+    if (requested !== "cut") {
+      const nominalUs =
+        selection?.transitionDurationUs != null
+        && Number.isSafeInteger(selection.transitionDurationUs)
+        && selection.transitionDurationUs > 0
+          ? selection.transitionDurationUs
+          : requested === "fade"
+            ? 350_000
+            : 250_000;
+      const maxAllowedUs = Math.floor(Math.min(prevDurUs, clipDurUs) / 2);
+      const clampedUs = Math.min(nominalUs, maxAllowedUs);
+      if (clampedUs < MIN_NON_CUT_TRANSITION_US) {
+        type = "cut";
+        durationUs = 0;
+        compileWarnings.push({
+          code: "TRANSITION_FALLBACK_TO_CUT",
+          message: "相邻片段过短，非硬切转场已降级为硬切。",
+          path: `transitions[${i - 1}]`,
+          meta: {
+            fromClipId: prevClip.id,
+            toClipId: clip.id,
+            requestedType: requested,
+            maxAllowedUs,
+          },
+        });
+      } else {
+        durationUs = clampedUs;
+      }
+    }
+    const timelineInUs = prevClip.timelineInUs + prevDurUs - durationUs;
+    clip.timelineInUs = timelineInUs;
+    cursorTimelineUs = Math.max(cursorTimelineUs, timelineInUs + clipDurUs);
+    transitions.push({
+      id: `${options.planId}-transition-${i}`,
+      fromClipId: prevClip.id,
       toClipId: clip.id,
       type,
-      durationUs: type === "cut" ? 0 : type === "fade" ? 350_000 : 250_000,
-    };
-  });
+      durationUs,
+    });
+  }
+  timelineUs = cursorTimelineUs;
+
+  if (isSoftTarget && timelineUs > options.targetDurationUs) {
+    compileWarnings.push({
+      code: "TARGET_DURATION_SOFT_EXCEEDED",
+      message: "软目标时长模式下保留了全部规划片段，实际时长超出目标时长。",
+      path: "actualDurationUs",
+      meta: {
+        targetDurationUs: options.targetDurationUs,
+        actualDurationUs: timelineUs,
+        overflowUs: timelineUs - options.targetDurationUs,
+      },
+    });
+  }
+
   const captions: CaptionCue[] = clips.flatMap((clip) =>
     (clip.evidence?.subtitleSegments || []).flatMap((segment, index) => {
       const cue = captionCueFromEvidenceSegment(clip, segment, index);
@@ -841,12 +924,13 @@ export function compileEditPlan(
     sourceExists: options.sourceExists,
   });
   const errors = [...compileErrors, ...validation.errors];
+  const warnings = [...compileWarnings, ...validation.warnings];
   return {
     ...basePlan,
     status: errors.length === 0 ? "validated" : "draft",
     validation: {
       valid: errors.length === 0,
-      warnings: validation.warnings,
+      warnings,
       errors,
     },
   };

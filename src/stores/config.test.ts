@@ -100,3 +100,37 @@ describe("config store: 废弃 setter 仍维持兼容", () => {
     expect(useConfigStore.getState().taskSlots.complex_vision).toBeNull();
   });
 });
+
+describe("config store: preferLocalOffline 与 adapterId 兼容", () => {
+  it("旧 config.json 缺省 preferLocalOffline 时默认为 false (云边协同)", () => {
+    useConfigStore.getState().hydrate({ schemaVersion: 2 } as AppConfig);
+    expect(useConfigStore.getState().preferLocalOffline).toBe(false);
+  });
+
+  it("hydrate 读取 preferLocalOffline=true 且 setPreferLocalOffline 可切换", () => {
+    useConfigStore.getState().hydrate({ preferLocalOffline: true } as AppConfig);
+    expect(useConfigStore.getState().preferLocalOffline).toBe(true);
+    useConfigStore.getState().setPreferLocalOffline(false);
+    expect(useConfigStore.getState().preferLocalOffline).toBe(false);
+  });
+
+  it("保留 provider.adapterId 字段", () => {
+    useConfigStore.getState().hydrate({
+      providers: [
+        {
+          id: "ds-1",
+          name: "阿里百炼",
+          source: "remote",
+          adapterId: "dashscope",
+          baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+          apiKeyRef: "sk-test",
+          endpointType: "openai_chat_completions",
+          inputMode: "direct_video",
+          models: [{ id: "qwen3-vl-flash", label: "Qwen3-VL-Flash", capabilities: ["vision", "fast"] }],
+          kind: "video",
+        },
+      ],
+    } as AppConfig);
+    expect(useConfigStore.getState().providers[0].adapterId).toBe("dashscope");
+  });
+});

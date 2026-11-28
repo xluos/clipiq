@@ -15,6 +15,7 @@ describe("analysis frame budget", () => {
 
   it("keeps every detected scene represented", () => {
     expect(candidateFrameCount(60, { density: "sparse" }, true, 27)).toBe(27);
+    expect(candidateFrameCount(600, { density: "standard" }, true, 250)).toBe(250);
   });
 
   it("uses only the final budget when local prefiltering is unavailable", () => {
@@ -29,5 +30,18 @@ describe("analysis frame budget", () => {
     const dense = candidateFrameCount(300, { density: "dense" }, true, 10);
     expect(sparse).toBeLessThan(standard);
     expect(standard).toBeLessThan(dense);
+  });
+
+  it("preserves generous coverage for dense/detailed modes and longer videos without starving visual context", () => {
+    const dense10Min = targetFrameCount(600, { density: "dense", mode: "standard" });
+    const denseDetailed10Min = targetFrameCount(600, { density: "dense", mode: "detailed" });
+    expect(dense10Min).toBeGreaterThan(50);
+    expect(denseDetailed10Min).toBeGreaterThan(dense10Min);
+
+    const denseDetailed20Min = targetFrameCount(1200, { density: "dense", mode: "detailed" });
+    expect(denseDetailed20Min).toBeGreaterThan(100);
+
+    // Very long videos remain bounded cleanly
+    expect(targetFrameCount(7200, { density: "dense", mode: "detailed" })).toBeLessThanOrEqual(240);
   });
 });

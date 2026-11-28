@@ -46,6 +46,10 @@ import {
 } from "../types";
 import type { ExtensionBridgeStatus, LlamaProgress, LlamaStatus, RuntimeStatus, YtDlpUpdateInfo } from "../electron-api";
 import { DataSection } from "../features/settings/DataSettingsSections";
+import { ExecutionModeCard } from "../features/settings/ExecutionModeCard";
+import { QuickProviderPresetsCard } from "../features/settings/QuickProviderPresetsCard";
+import { RoughCutSlotsCard } from "../features/settings/RoughCutSlotsCard";
+import { resolveAdapterLabel } from "../features/settings/provider-presets";
 
 type Section = "providers" | "tasks" | "deps" | "local" | "analysis" | "douyin" | "bridge" | "data";
 
@@ -176,8 +180,30 @@ function ProvidersSection() {
   const setActiveAudioProviderId = useConfigStore((state) => state.setActiveAudioProviderId);
   const confirm = useConfirm();
 
-  const videoProviders = useMemo(() => providers.filter((p) => p.kind === "video"), [providers]);
-  const audioProviders = useMemo(() => providers.filter((p) => p.kind === "audio"), [providers]);
+  const videoProviders = useMemo(
+    () =>
+      providers.filter(
+        (p) =>
+          p.kind === "video" ||
+          (!p.kind &&
+            p.source !== "local_whisper" &&
+            p.endpointType !== "local_whisper_cpp" &&
+            p.endpointType !== "openai_audio_transcriptions"),
+      ),
+    [providers],
+  );
+  const audioProviders = useMemo(
+    () =>
+      providers.filter(
+        (p) =>
+          p.kind === "audio" ||
+          (!p.kind &&
+            (p.source === "local_whisper" ||
+              p.endpointType === "local_whisper_cpp" ||
+              p.endpointType === "openai_audio_transcriptions")),
+      ),
+    [providers],
+  );
 
   const updateProvider = useCallback(
     (id: string, patch: Partial<ModelProvider>) => {
@@ -255,6 +281,17 @@ function ProvidersSection() {
         管理可用的模型供应商。
       </p>
 
+      <QuickProviderPresetsCard
+        onAddProvider={(presetProvider) => {
+          setProviders((prev) => [...prev, presetProvider]);
+          if (!activeVideoProviderId) {
+            setActiveVideoProviderId(presetProvider.id);
+          }
+        }}
+      />
+
+
+
       <ProviderGroup
         kind="video"
         title="视觉模型"
@@ -266,6 +303,8 @@ function ProvidersSection() {
         onDelete={handleDelete}
         onUpdate={updateProvider}
       />
+
+
 
       <ProviderGroup
         kind="audio"
@@ -402,7 +441,14 @@ function TaskAssignmentSection() {
         每一步绑定独立模型,分别为两条管线配置默认值。
       </p>
 
+      <ExecutionModeCard />
+
       <ConcurrencyControl />
+
+      <RoughCutSlotsCard
+        readyLocalIds={readyLocalIds}
+        readyWhisperIds={readyWhisperIds}
+      />
 
       <h3 className="text-lg font-semibold text-slate-900 dark:text-slate-100 mt-2">内容分析</h3>
       <p className="text-[12.5px] text-slate-500 dark:text-slate-400 -mt-4">账号视频的轻量内容分析管线。</p>
@@ -514,6 +560,8 @@ function ProviderCard({
       "apiKeyRef",
       "model",
       "endpointType",
+      "adapterId",
+      "inputMode",
       "language",
       "localWhisperModel",
       "localWhisperMirror",
@@ -657,10 +705,13 @@ function ProviderCard({
       : "测试连接";
 
   return (
-    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E0E10] shadow-sm overflow-hidden">
+    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E0E10] overflow-hidden">
       <header className="flex items-center justify-between px-5 py-3 border-b border-slate-100 dark:border-slate-800/60 bg-slate-50/60 dark:bg-slate-900/20">
         <div className="flex items-center gap-2 min-w-0">
           <span className="truncate font-medium text-slate-800 dark:text-slate-100">{persisted.name}</span>
+          <span className="rounded px-1.5 py-0.5 font-mono text-[10.5px] bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300 shrink-0">
+            {resolveAdapterLabel(persisted)}
+          </span>
           {isDefault && (
             <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
               默认
@@ -786,6 +837,33 @@ function ProviderCard({
         </Field>
         {kind === "video" ? (
           <>
+            {!isLocalLlama && (
+              <Field label="适配器">
+                <Select
+                  value={provider.adapterId ?? "__auto__"}
+                  onValueChange={(v) => {
+                    const nextAdapter = v === "__auto__" ? undefined : v;
+                    onUpdate({
+                      adapterId: nextAdapter,
+                      ...(nextAdapter === "dashscope" ? { inputMode: "direct_video" } : {}),
+                    });
+                  }}
+                >
+                  <SelectTrigger className="w-[260px]">
+                    <SelectValue>
+                      {!provider.adapterId
+                        ? `自动识别 (${resolveAdapterLabel(provider)})`
+                        : resolveAdapterLabel(provider)}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__auto__">自动识别</SelectItem>
+                    <SelectItem value="dashscope">阿里百炼 (dashscope)</SelectItem>
+                    <SelectItem value="openai_compatible">OpenAI 兼容中转 (openai_compatible)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+            )}
             <Field
               label="API 协议"
               hint={
@@ -960,6 +1038,7 @@ function ModelManagerDialog({
   const confirm = useConfirm();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [manualModelId, setManualModelId] = useState("");
 
   // fetched 中尚未在 provider.models 里的 candidate
   const candidates = useMemo(() => {
@@ -972,8 +1051,40 @@ function ModelManagerDialog({
     if (!open) {
       setEditingId(null);
       setPicked(new Set());
+      setManualModelId("");
     }
   }, [open]);
+
+  const handleAddManualModel = () => {
+    const trimmed = manualModelId.trim();
+    if (!trimmed) return;
+    if ((provider.models || []).some((m) => m.id === trimmed)) {
+      setManualModelId("");
+      return;
+    }
+    const lower = trimmed.toLowerCase();
+    const caps: ModelCapability[] = [];
+    if (/(vl|vision|omni|gpt-4o|gpt-4\.1|gpt-5|gemini|claude)/i.test(lower)) {
+      caps.push("vision");
+    }
+    if (/(flash|mini|turbo|lite|haiku)/i.test(lower)) {
+      caps.push("fast");
+    }
+    if (/(max|pro|r1|reason|think|o1|o3|o4|qwen3)/i.test(lower)) {
+      caps.push("reasoning");
+    }
+    if (caps.length === 0) caps.push("text");
+    onPersistModels([
+      ...(provider.models || []),
+      {
+        id: trimmed,
+        label: trimmed,
+        capabilities: caps,
+        capabilitiesSource: "manual",
+      },
+    ]);
+    setManualModelId("");
+  };
 
   const handleAddPicked = () => {
     const adds: ProviderModel[] = candidates
@@ -1071,6 +1182,37 @@ function ModelManagerDialog({
               </div>
             )}
           </section>
+
+          {/* 手动添加模型 */}
+          {!readOnly && (
+            <section className="border-t border-slate-200 dark:border-slate-800 pt-4">
+              <div className="flex items-center gap-2">
+                <Input
+                  value={manualModelId}
+                  onChange={(e) => setManualModelId(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      handleAddManualModel();
+                    }
+                  }}
+                  placeholder="手动输入模型 ID，如 qwen3-vl-flash / gpt-4.1-mini"
+                  className="h-8 text-xs font-mono flex-1"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={handleAddManualModel}
+                  disabled={!manualModelId.trim()}
+                  className="h-8 text-xs"
+                >
+                  <Plus className="w-3.5 h-3.5 mr-1" />
+                  添加模型
+                </Button>
+              </div>
+            </section>
+          )}
 
           {/* 待添加 */}
           {!readOnly && candidates.length > 0 && (
@@ -1781,6 +1923,7 @@ function LocalInferenceSection() {
       </p>
 
       {/* Machine banner */}
+      <ExecutionModeCard />
       {machine && (
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E0E10] px-5 py-3.5 grid grid-cols-[auto_1fr_auto] gap-5 items-center">
           <div className="w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 grid place-items-center font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-300">

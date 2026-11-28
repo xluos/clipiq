@@ -14,12 +14,32 @@ import type {
 import type { UnderstandingProgressEvent } from "../electron-api";
 import { ensureVideoUnderstood } from "./video-understanding-service";
 
+export type AutoRoughCutEngine = "v2" | "legacy";
+
+export type AutoRoughCutStylePreset =
+  | "freeform"
+  | "vlog"
+  | "talking_head"
+  | "highlight_reel"
+  | (string & {});
+
+export type AutoRoughCutPreviewSubtitleMode =
+  | "soft"
+  | "external"
+  | "burn"
+  | "none";
+
 export type AutoRoughCutSettings = {
   mode?: "auto" | "advanced";
+  engine?: AutoRoughCutEngine;
   goal?: string;
+  stylePreset?: AutoRoughCutStylePreset;
   targetDurationSec?: number;
   canvas?: EditPlan["canvas"];
-  variantCount?: 2 | 3;
+  variantCount?: 1 | 2 | 3;
+  enableCriticLoop?: boolean;
+  subtitleMode?: AutoRoughCutPreviewSubtitleMode;
+  fastPreview?: boolean;
   pipelineId?: string;
   targetScore?: number;
   maxRounds?: number;
@@ -66,14 +86,16 @@ export type AutoRoughCutApi = {
   upsertSession(session: StudioSession): Promise<{ ok: true }>;
   generateEditPlan(payload: {
     sessionId: string;
+    engine?: AutoRoughCutEngine;
     goal: string;
+    stylePreset?: string;
     targetDurationSec?: number;
     durationMode?: "auto" | "manual";
     minimumUsefulContentRecall?: number;
     maximumCandidates?: number;
     videoIds: string[];
     canvas: EditPlan["canvas"];
-    variantCount: 2 | 3;
+    variantCount: 1 | 2 | 3;
   }): Promise<GenerateEditPlanResult>;
   iterateEditPlan(payload: {
     planId: string;
@@ -83,7 +105,8 @@ export type AutoRoughCutApi = {
   }): Promise<IterateEditPlanResult>;
   renderEditPlanPreview(payload: {
     planId: string;
-    subtitleMode: "burn";
+    subtitleMode: AutoRoughCutPreviewSubtitleMode;
+    fastPreview?: boolean;
   }): Promise<{ ok: true; preview: EditPlanPreview }>;
   activateEditPlan(payload: {
     sessionId: string;
@@ -107,6 +130,7 @@ type RunOptions = {
   createId?: () => string;
 };
 
+export const IMPORT_CONCURRENCY = 6;
 const ANALYSIS_CONCURRENCY = 2;
 const VARIANT_CONCURRENCY = 2;
 
@@ -142,32 +166,64 @@ export function resolveAutoRoughCutSettings(
   settings: AutoRoughCutSettings,
 ): {
   mode: "auto" | "advanced";
+  engine: AutoRoughCutEngine;
   goal: string;
+  stylePreset?: string;
   targetDurationSec?: number;
   canvas: EditPlan["canvas"];
-  variantCount: 2 | 3;
+  variantCount: 1 | 2 | 3;
+  enableCriticLoop: boolean;
+  subtitleMode: AutoRoughCutPreviewSubtitleMode;
+  fastPreview: boolean;
 } {
   const mode = settings.mode || "advanced";
+  const engine: AutoRoughCutEngine = settings.engine || "v2";
+  const enableCriticLoop = settings.enableCriticLoop === true;
+  const subtitleMode: AutoRoughCutPreviewSubtitleMode =
+    settings.subtitleMode || "soft";
+  const fastPreview = settings.fastPreview ?? (subtitleMode !== "burn");
+  const rawStylePreset = String(settings.stylePreset || "").trim();
+  const stylePreset =
+    rawStylePreset && rawStylePreset !== "freeform" ? rawStylePreset : undefined;
+
   if (mode === "auto") {
     return {
       mode,
+      engine,
       goal: "",
+      ...(stylePreset ? { stylePreset } : {}),
       canvas: automaticCanvas(videos),
-      variantCount: selection.files.length >= 40 ? 3 : 2,
+      variantCount:
+        engine === "legacy" ? (selection.files.length >= 40 ? 3 : 2) : 1,
+      enableCriticLoop,
+      subtitleMode,
+      fastPreview,
     };
   }
+
   const goal = String(settings.goal || "").trim();
-  const targetDurationSec = Number(settings.targetDurationSec);
   if (!goal) throw new Error("请先填写剪辑目标");
-  if (!(Number.isFinite(targetDurationSec) && targetDurationSec > 0)) {
-    throw new Error("请设置有效的目标时长");
+
+  let targetDurationSec: number | undefined;
+  if (settings.targetDurationSec !== undefined && settings.targetDurationSec !== null) {
+    const parsed = Number(settings.targetDurationSec);
+    if (!(Number.isFinite(parsed) && parsed > 0)) {
+      throw new Error("请设置有效的目标时长");
+    }
+    targetDurationSec = parsed;
   }
+
   return {
     mode,
+    engine,
     goal,
-    targetDurationSec,
+    ...(stylePreset ? { stylePreset } : {}),
+    ...(targetDurationSec === undefined ? {} : { targetDurationSec }),
     canvas: settings.canvas || { width: 1920, height: 1080, fps: 25 },
-    variantCount: settings.variantCount || 2,
+    variantCount: settings.variantCount || 1,
+    enableCriticLoop,
+    subtitleMode,
+    fastPreview,
   };
 }
 
@@ -230,122 +286,135 @@ export async function runAutoRoughCutWorkflow(
       .filter((video) => video.localPath)
       .map((video) => [normalizedLocalPath(video.localPath), video]),
   );
-  const importedVideos: Video[] = [];
+  const importedVideos: Video[] = new Array(selection.files.length);
+  let nextImportIndex = 0;
+  let completedImports = 0;
 
-  for (let index = 0; index < selection.files.length; index += 1) {
-    const entry = selection.files[index];
-    progress(
-      "import",
-      index + 1,
-      selection.files.length,
-      `读取素材 ${index + 1}/${selection.files.length} · ${entry.filename}`,
-    );
-    const existing = existingByPath.get(normalizedLocalPath(entry.filePath));
-    let inspected: InspectedVideo;
-    if (
-      existing
-      && existing.durationSec > 0
-      && existing.width > 0
-      && existing.height > 0
-    ) {
-      inspected = {
-        filePath: entry.filePath,
-        mediaUrl: existing.playUrl || entry.filePath,
-        filename: existing.title || entry.filename,
-        durationSec: existing.durationSec,
-        width: existing.width,
-        height: existing.height,
-        orientation: existing.orientation,
-        hasAudio: true,
-      };
-    } else {
-      inspected = await api.inspectVideoPath(entry.filePath);
-    }
-    const video = createImportedVideo(
-      entry,
-      inspected,
-      existing,
-      new Date(now()).toISOString(),
-    );
-    await api.upsertVideo(video);
-    importedVideos.push(video);
-  }
-  stageDurationMs.import = now() - stageStartedAt;
-
-  stageStartedAt = now();
-  let analyzedFileCount = 0;
-  let reusedAnalysisCount = 0;
-  let nextAnalysisIndex = 0;
-  const analyzeNext = async (): Promise<void> => {
-    while (nextAnalysisIndex < importedVideos.length) {
-      const index = nextAnalysisIndex;
-      nextAnalysisIndex += 1;
-      let video = importedVideos[index];
-      const ensured = await ensureVideoUnderstood(api, video.id, {
-        level: "editing",
-        onProgress: (event) => {
-          const detail = [event.capability, event.message]
-            .map((value) => String(value || "").trim())
-            .filter(Boolean)
-            .join(" · ");
-          options.onProgress?.({
-            stage: "analysis",
-            current: index + 1,
-            total: importedVideos.length,
-            message: `准备剪辑证据 ${index + 1}/${importedVideos.length} · ${video.title}`
-              + (detail ? ` · ${detail}` : ""),
-            itemProgress: Math.max(0, Math.min(100, (Number(event.progress) || 0) * 100)),
-          });
-        },
-      });
-      if (ensured.reused) {
-        reusedAnalysisCount += 1;
-        progress(
-          "analysis",
-          analyzedFileCount + reusedAnalysisCount,
-          importedVideos.length,
-          `复用理解结果 · ${video.title}`,
-        );
-        continue;
+  const importNext = async (): Promise<void> => {
+    while (nextImportIndex < selection.files.length) {
+      const index = nextImportIndex;
+      nextImportIndex += 1;
+      const entry = selection.files[index];
+      const existing = existingByPath.get(normalizedLocalPath(entry.filePath));
+      let inspected: InspectedVideo;
+      if (
+        existing
+        && existing.durationSec > 0
+        && existing.width > 0
+        && existing.height > 0
+      ) {
+        inspected = {
+          filePath: entry.filePath,
+          mediaUrl: existing.playUrl || entry.filePath,
+          filename: existing.title || entry.filename,
+          durationSec: existing.durationSec,
+          width: existing.width,
+          height: existing.height,
+          orientation: existing.orientation,
+          hasAudio: true,
+        };
+      } else {
+        inspected = await api.inspectVideoPath(entry.filePath);
       }
-      analyzedFileCount += 1;
-      progress(
-        "analysis",
-        analyzedFileCount + reusedAnalysisCount,
-        importedVideos.length,
-        `剪辑证据就绪 · ${video.title}`,
+      const video = createImportedVideo(
+        entry,
+        inspected,
+        existing,
+        new Date(now()).toISOString(),
       );
-      video = {
-        ...video,
-        updatedAt: new Date(now()).toISOString(),
-      };
+      await api.upsertVideo(video);
       importedVideos[index] = video;
+      completedImports += 1;
+      progress(
+        "import",
+        completedImports,
+        selection.files.length,
+        `读取素材 ${completedImports}/${selection.files.length} · ${entry.filename}`,
+      );
     }
   };
   await Promise.all(
     Array.from(
-      { length: Math.min(ANALYSIS_CONCURRENCY, importedVideos.length) },
-      () => analyzeNext(),
+      { length: Math.min(IMPORT_CONCURRENCY, selection.files.length) },
+      () => importNext(),
     ),
   );
-  // analyzeVideo persists the canonical video row, including the semantic title,
-  // thumbnail and analysis status produced by the main process. Re-read that row
-  // instead of writing the pre-analysis import object back over it.
-  const persistedVideos = await api.listVideos({});
-  const persistedById = new Map(
-    persistedVideos.map((video) => [video.id, video]),
-  );
-  for (let index = 0; index < importedVideos.length; index += 1) {
-    const persisted = persistedById.get(importedVideos[index].id);
-    if (persisted) importedVideos[index] = persisted;
-  }
-  stageDurationMs.analysis = now() - stageStartedAt;
+  stageDurationMs.import = now() - stageStartedAt;
 
   const resolved = resolveAutoRoughCutSettings(
     selection,
     importedVideos,
     settings,
   );
+
+  let analyzedFileCount = 0;
+  let reusedAnalysisCount = 0;
+  if (resolved.engine === "legacy") {
+    stageStartedAt = now();
+    let nextAnalysisIndex = 0;
+    const analyzeNext = async (): Promise<void> => {
+      while (nextAnalysisIndex < importedVideos.length) {
+        const index = nextAnalysisIndex;
+        nextAnalysisIndex += 1;
+        let video = importedVideos[index];
+        const ensured = await ensureVideoUnderstood(api, video.id, {
+          level: "editing",
+          onProgress: (event) => {
+            const detail = [event.capability, event.message]
+              .map((value) => String(value || "").trim())
+              .filter(Boolean)
+              .join(" · ");
+            options.onProgress?.({
+              stage: "analysis",
+              current: index + 1,
+              total: importedVideos.length,
+              message: `准备剪辑证据 ${index + 1}/${importedVideos.length} · ${video.title}`
+                + (detail ? ` · ${detail}` : ""),
+              itemProgress: Math.max(0, Math.min(100, (Number(event.progress) || 0) * 100)),
+            });
+          },
+        });
+        if (ensured.reused) {
+          reusedAnalysisCount += 1;
+          progress(
+            "analysis",
+            analyzedFileCount + reusedAnalysisCount,
+            importedVideos.length,
+            `复用理解结果 · ${video.title}`,
+          );
+          continue;
+        }
+        analyzedFileCount += 1;
+        progress(
+          "analysis",
+          analyzedFileCount + reusedAnalysisCount,
+          importedVideos.length,
+          `剪辑证据就绪 · ${video.title}`,
+        );
+        video = {
+          ...video,
+          updatedAt: new Date(now()).toISOString(),
+        };
+        importedVideos[index] = video;
+      }
+    };
+    await Promise.all(
+      Array.from(
+        { length: Math.min(ANALYSIS_CONCURRENCY, importedVideos.length) },
+        () => analyzeNext(),
+      ),
+    );
+    const persistedVideos = await api.listVideos({});
+    const persistedById = new Map(
+      persistedVideos.map((video) => [video.id, video]),
+    );
+    for (let index = 0; index < importedVideos.length; index += 1) {
+      const persisted = persistedById.get(importedVideos[index].id);
+      if (persisted) importedVideos[index] = persisted;
+    }
+    stageDurationMs.analysis = now() - stageStartedAt;
+  }
+
   const goal = resolved.goal;
   const sessionId = `studio-auto-${createId()}`;
   const session: StudioSession = {
@@ -363,15 +432,17 @@ export async function runAutoRoughCutWorkflow(
   await api.upsertSession(session);
 
   stageStartedAt = now();
-  progress("planning", 0, resolved.variantCount, "筛选素材并生成粗剪方案");
+  progress("planning", 0, resolved.variantCount, "理解素材并生成粗剪方案");
   const generated = await api.generateEditPlan({
     sessionId,
+    engine: resolved.engine,
     goal,
+    ...(resolved.stylePreset ? { stylePreset: resolved.stylePreset } : {}),
     ...(resolved.targetDurationSec == null
       ? {}
       : { targetDurationSec: resolved.targetDurationSec }),
-    durationMode: resolved.mode === "auto" ? "auto" : "manual",
-    ...(resolved.mode === "auto"
+    durationMode: resolved.targetDurationSec == null ? "auto" : "manual",
+    ...(resolved.engine === "legacy" && resolved.mode === "auto"
       ? {
         maximumCandidates: selection.files.length >= 40 ? 400 : 200,
       }
@@ -398,71 +469,75 @@ export async function runAutoRoughCutWorkflow(
     while (nextVariantIndex < sourcePlans.length) {
       const index = nextVariantIndex;
       nextVariantIndex += 1;
-    const sourcePlan = sourcePlans[index];
-    let finalPlan = sourcePlan;
-    let criticStatus: AutoRoughCutVariantRun["criticStatus"] = "failed";
-    let criticScore: number | undefined;
-    let rounds = 0;
-    let criticError: string | undefined;
+      const sourcePlan = sourcePlans[index];
+      let finalPlan = sourcePlan;
+      let criticStatus: AutoRoughCutVariantRun["criticStatus"] = "passed";
+      let criticScore: number | undefined;
+      let rounds = 0;
+      let criticError: string | undefined;
 
-    const criticStartedAt = now();
-    progress(
-      "critic",
-      index + 1,
-      sourcePlans.length,
-      `审片并修订 ${index + 1}/${sourcePlans.length}`,
-    );
-    try {
-      const iteration = await api.iterateEditPlan({
-        planId: sourcePlan.id,
-        maxRounds: settings.maxRounds || 3,
-        targetScore: settings.targetScore || 85,
-      });
-      finalPlan = iteration.bestPlan;
-      criticStatus = iteration.run.status;
-      criticScore = iteration.bestReview?.overallScore;
-      rounds = iteration.run.iterations.length;
-    } catch (error) {
-      criticError = errorMessage(error);
-    }
-    stageDurationMs.critic += now() - criticStartedAt;
+      if (resolved.enableCriticLoop) {
+        criticStatus = "failed";
+        const criticStartedAt = now();
+        progress(
+          "critic",
+          index + 1,
+          sourcePlans.length,
+          `审片并修订 ${index + 1}/${sourcePlans.length}`,
+        );
+        try {
+          const iteration = await api.iterateEditPlan({
+            planId: sourcePlan.id,
+            maxRounds: settings.maxRounds || 3,
+            targetScore: settings.targetScore || 85,
+          });
+          finalPlan = iteration.bestPlan;
+          criticStatus = iteration.run.status;
+          criticScore = iteration.bestReview?.overallScore;
+          rounds = iteration.run.iterations.length;
+        } catch (error) {
+          criticError = errorMessage(error);
+        }
+        stageDurationMs.critic += now() - criticStartedAt;
+      }
 
-    const renderStartedAt = now();
-    progress(
-      "render",
-      index + 1,
-      sourcePlans.length,
-      `渲染预览 ${index + 1}/${sourcePlans.length}`,
-    );
-    let preview: EditPlanPreview | undefined;
-    let renderError: string | undefined;
-    try {
-      preview = (
-        await api.renderEditPlanPreview({
-          planId: finalPlan.id,
-          subtitleMode: "burn",
-        })
-      ).preview;
-    } catch (error) {
-      renderError = errorMessage(error);
-    }
-    stageDurationMs.render += now() - renderStartedAt;
-    finalPlans[index] = finalPlan;
-    variantRuns[index] = {
-      sourcePlanId: sourcePlan.id,
-      finalPlanId: finalPlan.id,
-      variantKey:
-        finalPlan.provenance.variant?.key
-        || sourcePlan.provenance.variant?.key,
-      variantLabel:
-        finalPlan.provenance.variant?.label
-        || sourcePlan.provenance.variant?.label,
-      criticStatus,
-      criticScore,
-      rounds,
-      preview,
-      error: [criticError, renderError].filter(Boolean).join("；") || undefined,
-    };
+      const renderStartedAt = now();
+      progress(
+        "render",
+        index + 1,
+        sourcePlans.length,
+        `渲染预览 ${index + 1}/${sourcePlans.length}`,
+      );
+      let preview: EditPlanPreview | undefined;
+      let renderError: string | undefined;
+      try {
+        preview = (
+          await api.renderEditPlanPreview({
+            planId: finalPlan.id,
+            subtitleMode: resolved.subtitleMode,
+            fastPreview: resolved.fastPreview,
+          })
+        ).preview;
+      } catch (error) {
+        renderError = errorMessage(error);
+      }
+      stageDurationMs.render += now() - renderStartedAt;
+      finalPlans[index] = finalPlan;
+      variantRuns[index] = {
+        sourcePlanId: sourcePlan.id,
+        finalPlanId: finalPlan.id,
+        variantKey:
+          finalPlan.provenance.variant?.key
+          || sourcePlan.provenance.variant?.key,
+        variantLabel:
+          finalPlan.provenance.variant?.label
+          || sourcePlan.provenance.variant?.label,
+        criticStatus,
+        criticScore,
+        rounds,
+        preview,
+        error: [criticError, renderError].filter(Boolean).join("；") || undefined,
+      };
     }
   };
   await Promise.all(Array.from(

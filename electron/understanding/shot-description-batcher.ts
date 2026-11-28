@@ -22,6 +22,25 @@ function localImagePath(value: string): string | undefined {
   return value.startsWith("file://") ? decodeURIComponent(new URL(value).pathname) : value;
 }
 
+export function sampleShotsEvenly<T>(
+  items: readonly T[],
+  maximumCount: number,
+): T[] {
+  if (maximumCount <= 0 || items.length === 0) return [];
+  if (items.length <= maximumCount) return items.slice();
+  if (maximumCount === 1) return [items[0]];
+  const lastIndex = items.length - 1;
+  const step = lastIndex / (maximumCount - 1);
+  const selected: T[] = [];
+  for (let index = 0; index < maximumCount; index += 1) {
+    const sourceIndex = index === maximumCount - 1
+      ? lastIndex
+      : Math.round(index * step);
+    selected.push(items[sourceIndex]);
+  }
+  return selected;
+}
+
 export function buildShotDescriptionBatches(
   shots: ShotDescriptionInput[],
   options: {
@@ -33,9 +52,11 @@ export function buildShotDescriptionBatches(
   const batchSize = Math.max(1, Math.min(8, options.batchSize ?? 4));
   const maximumImages = Math.max(1, options.maximumImages ?? 120);
   const resolveImagePath = options.resolveImagePath ?? localImagePath;
-  const eligible = shots
-    .filter((shot) => shot.keyframes.some((frame) => resolveImagePath(frame.thumbnailUrl)))
-    .slice(0, maximumImages);
+  const eligible = sampleShotsEvenly(
+    shots.filter((shot) =>
+      shot.keyframes.some((frame) => resolveImagePath(frame.thumbnailUrl))),
+    maximumImages,
+  );
   const batches: ShotDescriptionBatch[] = [];
   for (let offset = 0; offset < eligible.length; offset += batchSize) {
     const batchShots = eligible.slice(offset, offset + batchSize);

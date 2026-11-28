@@ -58,6 +58,52 @@ function buildSummarySchema(allowedGenres) {
   };
 }
 
+const DEFAULT_CLOUD_TRANSCRIPT_CHARS = 16000;
+const DEFAULT_LOCAL_TRANSCRIPT_CHARS = 4000;
+const MIN_TRANSCRIPT_CHARS = 4000;
+const MAX_TRANSCRIPT_CHARS = 32000;
+
+function deriveTranscriptCharBudget(provider) {
+  const ctx = Number(provider?.contextSize);
+  if (Number.isFinite(ctx) && ctx > 0) {
+    return Math.max(
+      MIN_TRANSCRIPT_CHARS,
+      Math.min(MAX_TRANSCRIPT_CHARS, Math.round(ctx * 0.5)),
+    );
+  }
+  return provider?.source === "local_llama"
+    ? DEFAULT_LOCAL_TRANSCRIPT_CHARS
+    : DEFAULT_CLOUD_TRANSCRIPT_CHARS;
+}
+
+function sampleTranscriptBalanced(text, maxChars) {
+  const raw = String(text || "").trim();
+  const budget = Math.max(1, Math.floor(Number(maxChars) || DEFAULT_CLOUD_TRANSCRIPT_CHARS));
+  if (raw.length <= budget) return raw;
+
+  const marker1 = "\n...[前中段省略]...\n";
+  const marker2 = "\n...[中后段省略]...\n";
+  const markerBudget = marker1.length + marker2.length;
+
+  if (budget <= markerBudget + 12) {
+    const half = Math.max(1, Math.floor(budget / 2));
+    return `${raw.slice(0, half)}${raw.slice(raw.length - (budget - half))}`;
+  }
+
+  const usable = budget - markerBudget;
+  const headLen = Math.floor(usable * 0.35);
+  const tailLen = Math.floor(usable * 0.35);
+  const midLen = Math.max(1, usable - headLen - tailLen);
+  const head = raw.slice(0, headLen);
+  const tail = raw.slice(raw.length - tailLen);
+  const minMidStart = headLen;
+  const maxMidStart = Math.max(minMidStart, raw.length - tailLen - midLen);
+  const centeredMidStart = Math.floor((raw.length - midLen) / 2);
+  const midStart = Math.max(minMidStart, Math.min(maxMidStart, centeredMidStart));
+  const middle = raw.slice(midStart, midStart + midLen);
+  return `${head}${marker1}${middle}${marker2}${tail}`;
+}
+
 function formatShotListText(shots) {
   return shots
     .map((s, i) =>
@@ -94,8 +140,14 @@ async function summarizeVideo({
     .map(([k, v]) => `- ${k}: ${v}`)
     .join("\n");
 
-  const transcriptBlock = transcript?.text
-    ? `# 完整字幕\n${transcript.text.slice(0, 4000)}`
+  const rawTranscript = typeof transcript?.text === "string" ? transcript.text.trim() : "";
+  const transcriptBudget = deriveTranscriptCharBudget(provider);
+  const transcriptBlock = rawTranscript
+    ? (
+      rawTranscript.length > transcriptBudget
+        ? `# 字幕节选 (头/中/尾均衡采样，原文共 ${rawTranscript.length} 字)\n${sampleTranscriptBalanced(rawTranscript, transcriptBudget)}`
+        : `# 完整字幕\n${rawTranscript}`
+    )
     : "# 完整字幕\n(无音轨 / 未识别)";
 
   const statsBlock =
@@ -163,4 +215,8 @@ async function summarizeVideo({
   }
 }
 
-module.exports = { summarizeVideo };
+module.exports = {
+  summarizeVideo,
+  deriveTranscriptCharBudget,
+  sampleTranscriptBalanced,
+};
