@@ -46,27 +46,25 @@ import {
 } from "../types";
 import type { ExtensionBridgeStatus, LlamaProgress, LlamaStatus, RuntimeStatus, YtDlpUpdateInfo } from "../electron-api";
 import { DataSection } from "../features/settings/DataSettingsSections";
-import { ExecutionModeCard } from "../features/settings/ExecutionModeCard";
+import { ComputeTierSection } from "../features/settings/ComputeTierSection";
 import { QuickProviderPresetsCard } from "../features/settings/QuickProviderPresetsCard";
 import { RoughCutSlotsCard } from "../features/settings/RoughCutSlotsCard";
 import { resolveAdapterLabel } from "../features/settings/provider-presets";
 
-type Section = "providers" | "tasks" | "deps" | "local" | "analysis" | "douyin" | "bridge" | "data";
+type Section = "compute" | "analysis" | "deps" | "douyin" | "bridge" | "data";
 
 
 const SECTION_GROUPS: Array<{ label: string; sections: Array<{ key: Section; label: string }> }> = [
   {
-    label: "推荐配置",
+    label: "核心设置",
     sections: [
-      { key: "providers", label: "模型服务" },
+      { key: "compute", label: "算力与档位" },
       { key: "analysis", label: "默认分析" },
     ],
   },
   {
-    label: "高级配置",
+    label: "系统与数据",
     sections: [
-      { key: "tasks", label: "任务分配" },
-      { key: "local", label: "本地推理" },
       { key: "deps", label: "本地依赖" },
       { key: "douyin", label: "抖音账号" },
       { key: "bridge", label: "浏览器插件桥" },
@@ -112,7 +110,7 @@ function formatBytes(bytes: number) {
 
 export function SettingsScreen() {
   const setCurrentScreen = useNavigationStore((state) => state.setCurrentScreen);
-  const [section, setSection] = useState<Section>("providers");
+  const [section, setSection] = useState<Section>("compute");
 
   return (
     <div className="flex-1 flex h-full">
@@ -156,10 +154,15 @@ export function SettingsScreen() {
 
         <div className="flex-1 overflow-y-auto p-8 md:p-12">
           <div className="max-w-4xl space-y-8">
-            {section === "providers" && <ProvidersSection />}
-            {section === "tasks" && <TaskAssignmentSection />}
+            {section === "compute" && (
+              <ComputeTierSection
+                byokContent={<ByokProvidersAndSlotsPanel />}
+                advancedLocalContent={<LocalInferenceSection embedded />}
+              />
+            )}
+
             {section === "deps" && <DepsSection />}
-            {section === "local" && <LocalInferenceSection />}
+
             {section === "analysis" && <AnalysisDefaultsSection />}
             {section === "douyin" && <DouyinAccountSection />}
             {section === "bridge" && <ExtensionBridgeSection />}
@@ -171,7 +174,46 @@ export function SettingsScreen() {
   );
 }
 
-function ProvidersSection() {
+function ByokProvidersAndSlotsPanel() {
+  const { readyLocalIds, readyWhisperIds } = useSidecarReadiness();
+  const [legacySlotsOpen, setLegacySlotsOpen] = useState(false);
+
+  return (
+    <div className="space-y-6">
+      <ProvidersSection embedded />
+
+      <ConcurrencyControl />
+
+      <RoughCutSlotsCard
+        readyLocalIds={readyLocalIds}
+        readyWhisperIds={readyWhisperIds}
+      />
+
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#14151a] overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setLegacySlotsOpen((open) => !open)}
+          aria-expanded={legacySlotsOpen}
+          className="w-full px-4 py-3 flex items-center justify-between gap-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40"
+        >
+          <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
+            拉片分析管线槽位覆盖（手动指定各阶段模型）
+          </span>
+          <span className="font-mono text-[10.5px] text-slate-400">
+            {legacySlotsOpen ? "收起" : "展开"}
+          </span>
+        </button>
+        {legacySlotsOpen && (
+          <div className="border-t border-slate-200 dark:border-slate-800 p-4 space-y-5">
+            <TaskAssignmentSection embedded />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ProvidersSection({ embedded = false }: { embedded?: boolean }) {
   const providers = useConfigStore((state) => state.providers);
   const setProviders = useConfigStore((state) => state.setProviders);
   const activeVideoProviderId = useConfigStore((state) => state.taskSlots.complex_vision?.providerId ?? null);
@@ -276,10 +318,14 @@ function ProvidersSection() {
 
   return (
     <>
-      <h2 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">供应商</h2>
-      <p className="text-sm text-slate-500 dark:text-slate-400 -mt-4">
-        管理可用的模型供应商。
-      </p>
+      {!embedded && (
+        <>
+          <h2 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">供应商</h2>
+          <p className="text-sm text-slate-500 dark:text-slate-400 -mt-4">
+            管理可用的模型供应商。
+          </p>
+        </>
+      )}
 
       <QuickProviderPresetsCard
         onAddProvider={(presetProvider) => {
@@ -392,7 +438,7 @@ function ConcurrencyControl() {
   );
 }
 
-function TaskAssignmentSection() {
+function TaskAssignmentSection({ embedded = false }: { embedded?: boolean }) {
   const providers = useConfigStore((state) => state.providers);
   const getPipelineSlot = useConfigStore((state) => state.getPipelineSlot);
   const setPipelineSlot = useConfigStore((state) => state.setPipelineSlot);
@@ -436,19 +482,21 @@ function TaskAssignmentSection() {
 
   return (
     <>
-      <h2 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">任务分配</h2>
+      {!embedded && <h2 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">任务分配</h2>}
       <p className="text-sm text-slate-500 dark:text-slate-400 -mt-4">
         每一步绑定独立模型,分别为两条管线配置默认值。
       </p>
 
-      <ExecutionModeCard />
 
-      <ConcurrencyControl />
 
-      <RoughCutSlotsCard
-        readyLocalIds={readyLocalIds}
-        readyWhisperIds={readyWhisperIds}
-      />
+      {!embedded && <ConcurrencyControl />}
+
+      {!embedded && (
+        <RoughCutSlotsCard
+          readyLocalIds={readyLocalIds}
+          readyWhisperIds={readyWhisperIds}
+        />
+      )}
 
       <h3 className="text-lg font-semibold text-slate-900 dark:text-slate-100 mt-2">内容分析</h3>
       <p className="text-[12.5px] text-slate-500 dark:text-slate-400 -mt-4">账号视频的轻量内容分析管线。</p>
@@ -1724,7 +1772,7 @@ type MachineInfo = {
   recommendedQuant: string;
 };
 
-function LocalInferenceSection() {
+function LocalInferenceSection({ embedded = false }: { embedded?: boolean }) {
   const [status, setStatus] = useState<LlamaStatus | null>(null);
   const [machine, setMachine] = useState<MachineInfo | null>(null);
   const [manifestModels, setManifestModels] = useState<ModelDescriptor[]>([]);
@@ -1887,7 +1935,7 @@ function LocalInferenceSection() {
   if (!window.videoAnalyzer?.llama) {
     return (
       <>
-        <h2 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">本地推理</h2>
+        {!embedded && <h2 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">本地推理</h2>}
         <section className="bg-white dark:bg-[#0E0E10] border border-slate-200 dark:border-slate-800 rounded-xl p-6 shadow-sm text-sm text-slate-500">
           当前是浏览器预览环境,本地推理只在 Electron 中可用。
         </section>
@@ -1917,13 +1965,13 @@ function LocalInferenceSection() {
 
   return (
     <>
-      <h2 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">本地推理</h2>
+      {!embedded && <h2 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">本地推理</h2>}
       <p className="text-sm text-slate-500 dark:text-slate-400 -mt-4">
         下载与管理可在本机运行的开源模型。
       </p>
 
       {/* Machine banner */}
-      <ExecutionModeCard />
+
       {machine && (
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E0E10] px-5 py-3.5 grid grid-cols-[auto_1fr_auto] gap-5 items-center">
           <div className="w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 grid place-items-center font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-300">

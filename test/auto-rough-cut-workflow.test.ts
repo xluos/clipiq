@@ -526,4 +526,34 @@ describe("auto rough cut workflow", () => {
       && entry.preview
     )).toBe(true);
   });
+
+  it("forwards executionTier through resolveAutoRoughCutSettings and generateEditPlan", async () => {
+    const fixture = fakeApi();
+    const resolved = resolveAutoRoughCutSettings(selection, [completedVideo()], {
+      mode: "auto",
+      executionTier: "pro",
+    });
+    expect(resolved.executionTier).toBe("pro");
+
+    await runAutoRoughCutWorkflow(
+      fixture.api,
+      selection,
+      {
+        mode: "advanced",
+        goal: "高质感叙事成片",
+        executionTier: "local",
+      },
+      {
+        createId: () => "tier-session",
+        now: () => Date.parse("2026-07-27T00:00:00.000Z"),
+      },
+    );
+
+    expect(fixture.generateEditPlan).toHaveBeenCalledWith(
+      expect.objectContaining({
+        engine: "v2",
+        executionTier: "local",
+      }),
+    );
+  });
 });

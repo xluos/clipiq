@@ -7,6 +7,7 @@ import type {
   AutoRoughCutRunSummary,
   AutoRoughCutVariantRun,
   EditPlan,
+  ExecutionTier,
   Shot,
   StudioSession,
   Video,
@@ -32,6 +33,7 @@ export type AutoRoughCutPreviewSubtitleMode =
 export type AutoRoughCutSettings = {
   mode?: "auto" | "advanced";
   engine?: AutoRoughCutEngine;
+  executionTier?: ExecutionTier;
   goal?: string;
   stylePreset?: AutoRoughCutStylePreset;
   targetDurationSec?: number;
@@ -87,6 +89,7 @@ export type AutoRoughCutApi = {
   generateEditPlan(payload: {
     sessionId: string;
     engine?: AutoRoughCutEngine;
+    executionTier?: ExecutionTier;
     goal: string;
     stylePreset?: string;
     targetDurationSec?: number;
@@ -167,6 +170,7 @@ export function resolveAutoRoughCutSettings(
 ): {
   mode: "auto" | "advanced";
   engine: AutoRoughCutEngine;
+  executionTier?: ExecutionTier;
   goal: string;
   stylePreset?: string;
   targetDurationSec?: number;
@@ -178,6 +182,7 @@ export function resolveAutoRoughCutSettings(
 } {
   const mode = settings.mode || "advanced";
   const engine: AutoRoughCutEngine = settings.engine || "v2";
+  const executionTier = settings.executionTier;
   const enableCriticLoop = settings.enableCriticLoop === true;
   const subtitleMode: AutoRoughCutPreviewSubtitleMode =
     settings.subtitleMode || "soft";
@@ -190,6 +195,7 @@ export function resolveAutoRoughCutSettings(
     return {
       mode,
       engine,
+      ...(executionTier ? { executionTier } : {}),
       goal: "",
       ...(stylePreset ? { stylePreset } : {}),
       canvas: automaticCanvas(videos),
@@ -216,6 +222,7 @@ export function resolveAutoRoughCutSettings(
   return {
     mode,
     engine,
+    ...(executionTier ? { executionTier } : {}),
     goal,
     ...(stylePreset ? { stylePreset } : {}),
     ...(targetDurationSec === undefined ? {} : { targetDurationSec }),
@@ -436,6 +443,7 @@ export async function runAutoRoughCutWorkflow(
   const generated = await api.generateEditPlan({
     sessionId,
     engine: resolved.engine,
+    ...(resolved.executionTier ? { executionTier: resolved.executionTier } : {}),
     goal,
     ...(resolved.stylePreset ? { stylePreset: resolved.stylePreset } : {}),
     ...(resolved.targetDurationSec == null

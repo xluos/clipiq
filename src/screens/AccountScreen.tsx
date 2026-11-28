@@ -163,13 +163,15 @@ export function AccountGrid() {
           {accounts.length} 位 · {totalVideos} 条视频
         </span>
         <div className="flex-1" />
-        <button
-          onClick={(event) => openAddDialog(event.currentTarget)}
-          className="inline-flex items-center gap-1.5 h-9 px-3 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-medium"
-        >
-          <Plus className="w-3.5 h-3.5" strokeWidth={2} />
-          添加账号
-        </button>
+        {accounts.length > 0 && (
+          <button
+            onClick={(event) => openAddDialog(event.currentTarget)}
+            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-medium"
+          >
+            <Plus className="w-3.5 h-3.5" strokeWidth={2} />
+            添加账号
+          </button>
+        )}
       </div>
 
       {accounts.length === 0 ? (

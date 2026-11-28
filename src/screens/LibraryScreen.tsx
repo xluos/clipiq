@@ -10,7 +10,10 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import type { AppLocation, Person, Video, Shot } from "../types";
+import type { AppLocation, ExecutionTier, Person, Video, Shot } from "../types";
+import { useConfigStore } from "../stores/config";
+import { StudioTierBar } from "../features/studio/StudioTierBar";
+import { invalidateTierRuntimeSnapshot } from "../features/settings/useTierRuntime";
 import {
   Folder,
   Upload as UploadIcon,
@@ -406,21 +409,33 @@ function LibraryListScreen() {
             <div className="flex-1" />
             {view === "assets" && (
               <div className="flex items-center gap-2">
-                <button
-                  onClick={() => setLocation(uploadLoc)}
-                  className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
-                >
-                  <UploadIcon className="w-3.5 h-3.5" strokeWidth={1.5} />
-                  导入素材
-                </button>
-                <button
-                  onClick={() => analyzeAssets(pendingFiltered)}
-                  disabled={pendingFiltered.length === 0 || analyzingIds.size > 0}
-                  className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] disabled:opacity-50"
-                >
-                  <Sparkles className="w-3.5 h-3.5" strokeWidth={1.5} />
-                  理解当前筛选 · {pendingFiltered.length}
-                </button>
+                {pendingFiltered.length > 0 ? (
+                  <>
+                    <button
+                      onClick={() => setLocation(uploadLoc)}
+                      className="inline-flex items-center gap-1.5 h-9 px-3 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      <UploadIcon className="w-3.5 h-3.5" strokeWidth={1.5} />
+                      导入素材
+                    </button>
+                    <button
+                      onClick={() => analyzeAssets(pendingFiltered)}
+                      disabled={analyzingIds.size > 0}
+                      className="inline-flex items-center gap-1.5 h-9 px-3 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-medium disabled:opacity-50"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" strokeWidth={1.5} />
+                      理解待处理 · {pendingFiltered.length}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    onClick={() => setLocation(uploadLoc)}
+                    className="inline-flex items-center gap-1.5 h-9 px-3 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[13px] font-medium"
+                  >
+                    <UploadIcon className="w-3.5 h-3.5" strokeWidth={1.5} />
+                    导入素材
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -478,7 +493,7 @@ function LibraryListScreen() {
                 <button
                   onClick={toggleSelectFiltered}
                   disabled={filtered.length === 0}
-                  className="h-7 px-2.5 rounded-md text-[11.5px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+                  className="h-7 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11.5px] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40"
                 >
                   {filtered.length > 0 && filtered.every((asset) => selectedIds.has(asset.id))
                     ? "取消当前筛选"
@@ -691,9 +706,9 @@ const AssetCard: FunctionComponent<{
         : "待理解";
   return (
     <article
-      className="text-left bg-white dark:bg-slate-900/40 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden hover:border-slate-300 dark:hover:border-slate-700 transition-colors"
+      className="flex flex-col text-left bg-white dark:bg-slate-900/40 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden hover:border-slate-300 dark:hover:border-slate-700 transition-colors"
     >
-      <button onClick={onClick} className="w-full text-left">
+      <button onClick={onClick} className="flex-1 flex flex-col w-full text-left">
         <div className="aspect-video bg-gradient-to-br from-slate-700 to-slate-900 relative">
           {(asset.thumbnailUrl || shots[0]?.thumbnailUrl) && (
             <img
@@ -722,17 +737,12 @@ const AssetCard: FunctionComponent<{
             {statusLabel}
           </span>
         </div>
-        <div className="px-3 py-3">
-          <div className="text-[13px] font-medium text-slate-900 dark:text-slate-100 line-clamp-2 leading-snug" title={displayTitle}>
+        <div className="flex-1 flex flex-col px-3 py-2.5">
+          <div className="text-[13px] font-medium text-slate-900 dark:text-slate-100 truncate leading-snug" title={displayTitle}>
             {displayTitle}
           </div>
-          {displayTitle !== asset.title && (
-            <div className="mt-1 text-[10px] font-mono text-slate-400 dark:text-slate-500 truncate" title={asset.title}>
-              {asset.title}
-            </div>
-          )}
           {contentSummary && (
-            <p className="mt-2 text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-400 line-clamp-2" title={contentSummary}>
+            <p className="mt-1.5 text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-400 line-clamp-2" title={contentSummary}>
               {contentSummary}
             </p>
           )}
@@ -752,7 +762,7 @@ const AssetCard: FunctionComponent<{
           )}
         </div>
       </button>
-      <div className="h-9 border-t border-slate-200 dark:border-slate-800 px-2 flex items-center gap-2">
+      <div className="mt-auto h-9 border-t border-slate-200 dark:border-slate-800 px-2.5 flex items-center gap-2">
         <button
           onClick={onToggleSelected}
           aria-label={selected ? "取消选择素材" : "选择素材"}
@@ -788,20 +798,27 @@ const AssetCard: FunctionComponent<{
 export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boolean }) {
   const setLocation = useNavigationStore((state) => state.setLocation);
   const setActiveProjectId = useSelectionStore((state) => state.setActiveVideoId);
+  const defaultExecutionTier = useConfigStore((state) => state.executionTier);
   const upsertSessionMutation = useUpsertSession();
   const upsertVideoMutation = useUpsertVideo();
   const backToList: AppLocation = studioEntry
     ? { module: "studio", screen: "list" }
     : { module: "library", screen: "list" };
+  const [selectedTier, setSelectedTier] = useState<ExecutionTier>(defaultExecutionTier);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<string>("");
   const [goal, setGoal] = useState("从全部素材中剪出一条有起承转合、人物与环境兼顾的旅行短片");
   const [directoryPath, setDirectoryPath] = useState("");
+  const [directoryFileCount, setDirectoryFileCount] = useState(0);
   const [inputMode, setInputMode] = useState<"auto" | "advanced">("auto");
   const [targetDurationSec, setTargetDurationSec] = useState(90);
   const [canvasMode, setCanvasMode] = useState<"landscape" | "portrait">("landscape");
   const [variantCount, setVariantCount] = useState<2 | 3>(2);
   const [autoProgress, setAutoProgress] = useState<AutoRoughCutProgress | null>(null);
+
+  useEffect(() => {
+    setSelectedTier(defaultExecutionTier);
+  }, [defaultExecutionTier]);
 
   const canvas = canvasMode === "portrait"
     ? { width: 1080, height: 1920, fps: 25 }
@@ -814,6 +831,7 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
         selection,
         {
           mode: inputMode,
+          executionTier: selectedTier,
           goal,
           targetDurationSec,
           canvas,
@@ -829,6 +847,7 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
         )];
       });
       await refreshLibraryAnalysisData();
+      invalidateTierRuntimeSnapshot();
       upsertSessionMutation.mutate(result.session);
       try {
         window.sessionStorage.setItem(
@@ -850,7 +869,10 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
     try {
       setBusy("选择素材目录");
       const selection = await window.videoAnalyzer.openVideoDirectory();
-      if (selection) setDirectoryPath(selection.directoryPath);
+      if (selection) {
+        setDirectoryPath(selection.directoryPath);
+        setDirectoryFileCount(selection.files.length);
+      }
       setBusy("");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -1072,10 +1094,27 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
               </div>
             )}
 
+            <div className="mt-5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <span className="text-[12px] font-medium text-slate-700 dark:text-slate-300">执行档位</span>
+                {directoryFileCount > 0 && (
+                  <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    {directoryFileCount} 条素材
+                  </span>
+                )}
+              </div>
+              <StudioTierBar
+                tier={selectedTier}
+                onTierChange={setSelectedTier}
+                totalDurationSec={directoryFileCount > 0 ? directoryFileCount * 30 : 0}
+                disabled={!!busy}
+              />
+            </div>
+
             <button
               onClick={handleStartAutomaticCut}
               disabled={!!busy}
-              className="mt-6 w-full h-10 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[14px] font-medium inline-flex items-center justify-center gap-2 disabled:opacity-60"
+              className="mt-4 w-full h-10 rounded-lg bg-[#4f46e5] hover:bg-[#3730a3] text-white text-[14px] font-medium inline-flex items-center justify-center gap-2 disabled:opacity-60"
             >
               <Folder className="w-4 h-4" strokeWidth={1.5} />
               {busy || "开始自动剪片"}

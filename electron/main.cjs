@@ -94,8 +94,10 @@ const {
 const {
   registerRoughCutV2ProviderHandlers,
   canUseRoughCutV2,
+  canExecuteRoughCutV2,
   executeGenerateEditPlanV2,
 } = require("./ipc/roughcut-v2-handlers");
+const { registerTierHandlers } = require("./ipc/tier-handlers");
 setLocalLlamaSlotAcquirer((modelKey, opts) => llamaManager.acquire(modelKey, opts));
 const {
   createVideoUnderstandingRepository,
@@ -9626,6 +9628,16 @@ app.whenReady().then(async () => {
     redactSensitiveValue,
   });
   registerRoughCutV2ProviderHandlers({ ipcMain });
+  registerTierHandlers({
+    ipcMain,
+    readConfig: () => migrateConfigV1ToV2(readConfig()),
+    getVideoRepository,
+    getUserDataPath: () => app.getPath("userData"),
+    getDaemonClient: () => require("./daemon-client.cjs"),
+    broadcastLlamaProgress: (progress) => broadcastToWindows("llama:progress", progress),
+    broadcastWhisperProgress: (progress) => broadcastToWindows("whisperCpp:progress", progress),
+    log,
+  });
 
 
   ipcMain.handle("config:save", async (_event, config) => {
@@ -11284,7 +11296,7 @@ app.whenReady().then(async () => {
     if (!sessionId) throw new Error("生成粗剪需要 sessionId");
     const requestedEngine = payload.engine === "legacy" ? "legacy" : "v2";
     const v2Config = migrateConfigV1ToV2(readConfig());
-    if (requestedEngine === "v2" && canUseRoughCutV2(v2Config)) {
+    if (requestedEngine === "v2" && canExecuteRoughCutV2(v2Config, payload)) {
       return executeGenerateEditPlanV2(payload, {
         getStudioSessionRepository,
         getVideoRepository,
@@ -11295,6 +11307,7 @@ app.whenReady().then(async () => {
         commandPath,
         getVideoDir,
         getUserDataPath: () => app.getPath("userData"),
+        getMachineSpecs: async () => require("./daemon-client.cjs").getHardware(),
         ensureLightweightTranscript: async ({ video, signal }) => {
           if (signal?.aborted) return [];
           const sourcePath = video.localPath || video.localFilePath;

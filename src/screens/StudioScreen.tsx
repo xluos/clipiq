@@ -48,6 +48,9 @@ import {
 import { createStudioSessionFromAssets } from "../features/studio/create-session";
 import { useNavigationStore } from "../stores/navigation";
 import { useConfigStore } from "../stores/config";
+import { invalidateTierRuntimeSnapshot } from "../features/settings/useTierRuntime";
+import { StudioTierBar } from "../features/studio/StudioTierBar";
+import { SessionCard, STUDIO_OUTPUT_KIND_META } from "../features/studio/SessionCard";
 import { useAccounts } from "../queries/accounts";
 import { useSessions, useUpsertSession } from "../queries/sessions";
 import { useVideos } from "../queries/videos";
@@ -62,6 +65,7 @@ import type {
   EditPlan,
   EditScriptReviewReport,
   EmotionTone,
+  ExecutionTier,
   MaterialAudit,
   OverlayItem,
   OverlayTemplateDefinition,
@@ -175,11 +179,16 @@ function replaceVariantBranch(
 
 function StudioListScreen() {
   const sessions = useSessions().data ?? [];
+  const videos = useVideos().data ?? [];
   const setLocation = useNavigationStore((state) => state.setLocation);
   const upsertSessionMutation = useUpsertSession();
   const upsertSession = (session: StudioSession) => upsertSessionMutation.mutate(session);
   const editorLoc: AppLocation = { module: "studio", screen: "editor" };
   const automaticLoc: AppLocation = { module: "studio", screen: "automatic" };
+  const videoById = useMemo(
+    () => new Map(videos.map((video) => [video.id, video])),
+    [videos],
+  );
 
   const newSession = () => {
     const blank = createStudioSessionFromAssets([]);
@@ -223,13 +232,13 @@ function StudioListScreen() {
       </header>
 
       <main className="flex-1 overflow-y-auto">
-        <div className="max-w-3xl mx-auto px-8 py-8">
+        <div className="max-w-5xl mx-auto px-8 py-8">
           {sessions.length === 0 ? (
             <EmptySessions onCreate={newSession} onAutomatic={() => setLocation(automaticLoc)} />
           ) : (
             <div className="space-y-3">
               {sessions.map((s) => (
-                <SessionCard key={s.id} session={s} onClick={() => openSession(s)} />
+                <SessionCard key={s.id} session={s} videoById={videoById} onClick={() => openSession(s)} />
               ))}
             </div>
           )}
@@ -238,7 +247,6 @@ function StudioListScreen() {
     </div>
   );
 }
-
 function EmptySessions({ onCreate, onAutomatic }: { onCreate: () => void; onAutomatic: () => void }) {
   return (
     <div className="border border-dashed border-slate-300 dark:border-slate-700 rounded-xl bg-white/50 dark:bg-slate-900/30 px-8 py-16 text-center">
@@ -268,41 +276,6 @@ function EmptySessions({ onCreate, onAutomatic }: { onCreate: () => void; onAuto
     </div>
   );
 }
-
-const STUDIO_OUTPUT_KIND_META = {
-  draft: { label: "草稿", cls: "bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300" },
-  "cut-list": { label: "剪辑清单", cls: "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300" },
-  idea: { label: "构思", cls: "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300" },
-} as const;
-
-const SessionCard: FunctionComponent<{ session: StudioSession; onClick: () => void }> = ({ session, onClick }) => {
-  const outputKind = session.output?.kind ?? "idea";
-  const badge = STUDIO_OUTPUT_KIND_META[outputKind];
-
-  return (
-    <button
-      onClick={onClick}
-      className="w-full text-left p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/40 hover:border-slate-300 dark:hover:border-slate-700 transition-colors"
-    >
-      <div className="flex items-start gap-3.5">
-        <div className="w-9 h-9 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 flex items-center justify-center shrink-0">
-          <Scissors className="w-4 h-4" strokeWidth={1.5} />
-        </div>
-        <div className="flex-1 min-w-0">
-          <div className="text-[14.5px] font-semibold tracking-tight text-slate-900 dark:text-slate-100 truncate">
-            {session.goal || "未命名会话"}
-          </div>
-          <div className="flex items-center gap-4 mt-2 text-[10.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">
-            <span>应用方法论 · {session.appliedMethodologies?.length ?? 0}</span>
-            <span>引用素材 · {session.usedAssetIds?.length ?? 0}</span>
-            <span>{session.updatedAt ? new Date(session.updatedAt).toLocaleDateString("zh-CN") : "—"}</span>
-          </div>
-        </div>
-        <span className={`text-[10.5px] font-mono px-1.5 py-0.5 rounded ${badge.cls}`}>{badge.label}</span>
-      </div>
-    </button>
-  );
-};
 
 // ─────────────────────────────────────────────────────────────
 // 编辑器 — 三栏
@@ -373,11 +346,25 @@ function HeaderIconButton({
 function StudioWorkflowBar({
   stages,
   nextAction,
+  tier,
+  onTierChange,
+  totalDurationSec,
+  cachedDurationSec,
+  operation,
+  tierDisabled,
+  hasSteps,
   onStage,
   onNext,
 }: {
   stages: StudioWorkflowStage[];
   nextAction: string;
+  tier: ExecutionTier;
+  onTierChange: (tier: ExecutionTier) => void;
+  totalDurationSec: number;
+  cachedDurationSec: number;
+  operation: "roughcut" | "replan";
+  tierDisabled?: boolean;
+  hasSteps?: boolean;
   onStage: (stage: StudioWorkflowStage) => void;
   onNext: () => void;
 }) {
@@ -385,15 +372,16 @@ function StudioWorkflowBar({
     complete_brief: "填写 Brief",
     select_assets: "选择素材",
     fix_model: "配置模型",
-    generate_plan: "生成方案",
+    generate_plan: "重新生成",
     render_preview: "生成预览",
     export: "导出成片",
     done: "已完成",
   };
+  const showInlineGenerateInEmpty = !hasSteps && nextAction === "generate_plan";
   return (
     <div className="shrink-0 border-b border-slate-200 bg-white px-6 py-2.5 dark:border-slate-800 dark:bg-slate-900/50">
-      <div className="flex items-center gap-3">
-        <div className="grid min-w-0 flex-1 grid-cols-4 gap-1.5">
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="grid min-w-[280px] flex-1 grid-cols-4 gap-1.5">
           {stages.map((stage) => (
             <button
               key={stage.id}
@@ -416,14 +404,27 @@ function StudioWorkflowBar({
             </button>
           ))}
         </div>
-        <button
-          type="button"
-          onClick={onNext}
-          disabled={nextAction === "done"}
-          className="h-8 shrink-0 rounded-md bg-indigo-600 px-3 text-[12px] font-medium text-white hover:bg-indigo-700 disabled:bg-slate-200 disabled:text-slate-500 dark:disabled:bg-slate-800"
-        >
-          {nextLabel[nextAction] || "下一步"}
-        </button>
+        {!showInlineGenerateInEmpty && (
+          <div className="flex items-center gap-2 shrink-0">
+            <StudioTierBar
+              compact
+              tier={tier}
+              onTierChange={onTierChange}
+              totalDurationSec={totalDurationSec}
+              cachedDurationSec={cachedDurationSec}
+              operation={operation}
+              disabled={tierDisabled}
+            />
+            <button
+              type="button"
+              onClick={onNext}
+              disabled={nextAction === "done"}
+              className="h-8 shrink-0 rounded-md bg-[#4f46e5] px-3 text-[12px] font-medium text-white hover:bg-[#3730a3] disabled:bg-slate-200 disabled:text-slate-500 dark:disabled:bg-slate-800"
+            >
+              {nextLabel[nextAction] || "下一步"}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -483,8 +484,15 @@ function StudioEditorScreen() {
   const setLocation = useNavigationStore((state) => state.setLocation);
   const providers = useConfigStore((state) => state.providers);
   const getPipelineSlot = useConfigStore((state) => state.getPipelineSlot);
+  const defaultExecutionTier = useConfigStore((state) => state.executionTier);
+  const billingMode = useConfigStore((state) => state.billingMode);
+  const [selectedTier, setSelectedTier] = useState<ExecutionTier>(defaultExecutionTier);
   const sid = activeStudioSessionId();
   const session = sessions.find((x) => x.id === sid);
+
+  useEffect(() => {
+    setSelectedTier(defaultExecutionTier);
+  }, [defaultExecutionTier]);
 
   const [goalDraft, setGoalDraft] = useState(session?.goal || "");
   const [platform, setPlatform] = useState(session?.targetPlatform || PLATFORM_OPTIONS[0]);
@@ -541,6 +549,18 @@ function StudioEditorScreen() {
   const { readyLocalIds } = useSidecarReadiness();
 
   const assetProjects = useMemo(() => projects.filter((p) => p.videoRole === "asset"), [projects]);
+  const { selectedTotalDurationSec, selectedCachedDurationSec } = useMemo(() => {
+    let total = 0;
+    let cached = 0;
+    for (const id of usedAssetIds) {
+      const asset = assetProjects.find((item) => item.id === id);
+      if (!asset) continue;
+      const dur = Math.max(0, Number(asset.durationSec) || 0);
+      total += dur;
+      if (asset.status === "completed") cached += dur;
+    }
+    return { selectedTotalDurationSec: total, selectedCachedDurationSec: cached };
+  }, [assetProjects, usedAssetIds]);
   const planningAssignment = getPipelineSlot("pipeline", "complex_text")
     || getPipelineSlot("pipeline", "medium_text");
   const planningProvider = planningAssignment
@@ -549,7 +569,7 @@ function StudioEditorScreen() {
   const planningModel = planningAssignment
     ? planningProvider?.models.find((model) => model.id === planningAssignment.modelId)
     : undefined;
-  const planningModelReady = Boolean(
+  const byokModelReady = Boolean(
     planningProvider
     && planningModel
     && (
@@ -557,15 +577,18 @@ function StudioEditorScreen() {
       || (planningProvider.baseUrl && planningProvider.apiKeyRef)
     ),
   );
+  const planningModelReady =
+    selectedTier === "local" || billingMode === "managed" || byokModelReady;
   const planningModelMessage = !planningProvider || !planningModel
-    ? "配置可用的文本规划模型"
+    ? "配置可用的自带密钥模型"
     : planningProvider.source === "remote" && !planningProvider.apiKeyRef
       ? `${planningProvider.name} 需要 API Key`
-      : "文本规划模型当前不可用";
-  const planningSetupMessage = planningProvider?.source === "local_llama"
+      : "当前自带密钥模型不可用";
+  const planningSetupMessage = selectedTier === "local"
+    && planningProvider?.source === "local_llama"
     && planningAssignment
     && !readyLocalIds.has(planningAssignment.modelId)
-      ? `首次生成将自动下载 ${planningModel?.label || planningAssignment.modelId}`
+      ? `首次本地运行将自动准备匹配模型`
       : null;
   const previewTask = useMemo(() => {
     if (!session?.currentEditPlanId) return undefined;
@@ -712,6 +735,7 @@ function StudioEditorScreen() {
       const result = await window.videoAnalyzer.generateEditPlan({
         sessionId: session.id,
         engine: "v2",
+        executionTier: selectedTier,
         goal: goalDraft,
         ...(stylePreset !== "freeform" ? { stylePreset } : {}),
         durationMode: targetDurationSec == null ? "auto" : "manual",
@@ -743,6 +767,7 @@ function StudioEditorScreen() {
         queryClient.invalidateQueries({ queryKey: ["analyses"] }),
         queryClient.invalidateQueries({ queryKey: IDENTITY_QUERY_KEY }),
       ]);
+      invalidateTierRuntimeSnapshot();
       const steps = editPlanToStudioSteps(activePlan, assetProjects);
       setCurrentPlan(activePlan);
       setVariantPlans(variantPlansForActivePlan(activePlans, activePlan));
@@ -1337,6 +1362,13 @@ function StudioEditorScreen() {
       <StudioWorkflowBar
         stages={studioWorkflow.stages}
         nextAction={studioWorkflow.nextAction}
+        tier={selectedTier}
+        onTierChange={setSelectedTier}
+        totalDurationSec={selectedTotalDurationSec}
+        cachedDurationSec={selectedCachedDurationSec}
+        operation={currentPlan ? "replan" : "roughcut"}
+        tierDisabled={generating}
+        hasSteps={steps.length > 0}
         onStage={openWorkflowStage}
         onNext={runWorkflowNext}
       />
@@ -1362,7 +1394,8 @@ function StudioEditorScreen() {
               onChange={(e) => setGoalDraft(e.target.value)}
               onBlur={() => save()}
               placeholder="描述成片内容、节奏或结构重点"
-              className="w-full min-h-[76px] p-2.5 text-[13px] resize-y rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-200 dark:focus:ring-indigo-900/40"
+              rows={4}
+              className="w-full min-h-[112px] p-2.5 text-[13px] leading-relaxed resize-none rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-200 dark:focus:ring-indigo-900/40"
             />
           </div>
 
@@ -1481,7 +1514,7 @@ function StudioEditorScreen() {
           <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500 mt-5 mb-2">应用的方法论</div>
           {accounts.length === 0 && (
             <div className="text-[12px] text-slate-500 px-2 py-2.5 border border-dashed border-slate-300 dark:border-slate-700 rounded-md">
-              先在「账号分析」里添加并分析账号,这里会出现可应用的方法论
+              在「研究库」添加并分析对标账号后，可在此引用方法论
             </div>
           )}
           {accounts.map((a) => {
@@ -1914,14 +1947,25 @@ function StudioEditorScreen() {
           {steps.length === 0 ? (
             <div className="border border-dashed border-slate-300 dark:border-slate-700 rounded-xl bg-white dark:bg-slate-900/30 px-8 py-12 text-center">
               <Wand2 className="w-5 h-5 mx-auto text-slate-400 dark:text-slate-500 mb-3" strokeWidth={1.5} />
-              <p className="text-[13.5px] text-slate-700 dark:text-slate-300 font-medium">填写 Brief 并选择素材</p>
-              <p className="text-[12.5px] text-slate-500 dark:text-slate-400 mt-2 max-w-md mx-auto">
-                选择素材后生成镜头顺序、字幕和去留理由
+              <p className="text-[14px] text-slate-800 dark:text-slate-200 font-medium">准备就绪，开始生成粗剪方案</p>
+              <p className="text-[12.5px] text-slate-500 dark:text-slate-400 mt-1.5 max-w-md mx-auto">
+                已选 {usedAssetIds.length} 条素材，选择执行档位后自动生成镜头顺序与字幕
               </p>
+              <div className="mt-5 flex justify-center">
+                <StudioTierBar
+                  compact
+                  tier={selectedTier}
+                  onTierChange={setSelectedTier}
+                  totalDurationSec={selectedTotalDurationSec}
+                  cachedDurationSec={selectedCachedDurationSec}
+                  operation={currentPlan ? "replan" : "roughcut"}
+                  disabled={generating}
+                />
+              </div>
               <button
                 onClick={() => regenerateSteps()}
                 disabled={generating}
-                className="mt-5 inline-flex items-center gap-1.5 h-9 px-4 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 text-white text-[13px] font-medium"
+                className="mt-4 inline-flex items-center gap-1.5 h-9 px-5 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 text-white text-[13px] font-medium"
               >
                 <RefreshCw className="w-3.5 h-3.5" strokeWidth={2} />
                 {generating ? "正在生成" : "生成粗剪方案"}
@@ -2241,7 +2285,7 @@ function StudioEditorScreen() {
               </div>
               <p className="text-[12.5px] leading-relaxed text-slate-700 dark:text-slate-300">
                 {accounts.find((a) => a.id === appliedMethodologies[0])?.methodology?.hooks?.summary ||
-                  "该账号还未生成方法论 — 先在账号分析里跑完视频"}
+                  "该账号还未生成方法论 — 先在研究库里跑完视频"}
               </p>
             </div>
           )}

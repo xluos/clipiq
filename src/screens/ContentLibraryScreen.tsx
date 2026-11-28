@@ -51,7 +51,7 @@ function ContentLibraryHub() {
       <header className="border-b border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-slate-900/40 px-8 pt-5 shrink-0">
         <div className="max-w-6xl mx-auto">
           <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500 dark:text-slate-400">
-            LIBRARY
+            研究库 · RESEARCH
           </div>
           <div className="flex items-baseline gap-3 mt-1.5">
             <h1 className="text-[22px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">研究库</h1>

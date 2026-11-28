@@ -2,7 +2,9 @@ import { create } from "zustand";
 import { subscribeWithSelector } from "zustand/middleware";
 import type {
   AppConfig,
+  BillingMode,
   DefaultAnalysis,
+  ExecutionTier,
   ModelProvider,
   PipelineId,
   PipelineSlotConfig,
@@ -12,6 +14,9 @@ import type {
   TaskSlotKey,
   TaskSlots,
 } from "../types";
+
+export const DEFAULT_CLOUD_GATEWAY_URL = "http://127.0.0.1:8787";
+export const DEFAULT_CLOUD_AUTH_TOKEN = "dev-local-token";
 
 const LOCAL_STORAGE_KEY = "video-analyzer-state";
 
@@ -58,6 +63,11 @@ interface ConfigState {
   pipelineSlots: PipelineSlots;
   defaultAnalysis: DefaultAnalysis;
   localModelOverrides: Record<string, { contextSize?: number }>;
+  executionTier: ExecutionTier;
+  billingMode: BillingMode;
+  cloudGatewayUrl: string;
+  cloudAuthToken: string;
+  autoCloudAsrOnWeakHardware: boolean;
   preferLocalOffline: boolean;
   pendingSlotOverrides: Record<string, SlotOverrides>;
   _hydrated: boolean;
@@ -69,6 +79,11 @@ interface ConfigState {
   getPipelineSlot: (pipelineId: PipelineId, slotKey: TaskSlotKey | "__audio__") => SlotAssignment;
   setDefaultAnalysis: (fn: DefaultAnalysis | ((prev: DefaultAnalysis) => DefaultAnalysis)) => void;
   updateLocalModelOverride: (modelKey: string, patch: { contextSize?: number } | null) => void;
+  setExecutionTier: (tier: ExecutionTier) => void;
+  setBillingMode: (mode: BillingMode) => void;
+  setCloudGatewayUrl: (url: string) => void;
+  setCloudAuthToken: (token: string) => void;
+  setAutoCloudAsrOnWeakHardware: (value: boolean) => void;
   setPreferLocalOffline: (value: boolean) => void;
   setPendingSlotOverrides: (fn: Record<string, SlotOverrides> | ((prev: Record<string, SlotOverrides>) => Record<string, SlotOverrides>)) => void;
 
@@ -92,6 +107,11 @@ export const useConfigStore = create<ConfigState>()(
     pipelineSlots: buildDefaultPipelineSlots(DEFAULT_TASK_SLOTS, null),
     defaultAnalysis: DEFAULT_ANALYSIS,
     localModelOverrides: {},
+    executionTier: "standard",
+    billingMode: "managed",
+    cloudGatewayUrl: DEFAULT_CLOUD_GATEWAY_URL,
+    cloudAuthToken: DEFAULT_CLOUD_AUTH_TOKEN,
+    autoCloudAsrOnWeakHardware: true,
     preferLocalOffline: false,
     pendingSlotOverrides: {},
     _hydrated: false,
@@ -140,7 +160,34 @@ export const useConfigStore = create<ConfigState>()(
       return { localModelOverrides: next };
     }),
 
-    setPreferLocalOffline: (value) => set({ preferLocalOffline: value === true }),
+    setExecutionTier: (tier) => set({
+      executionTier: tier,
+      preferLocalOffline: tier === "local",
+    }),
+
+    setBillingMode: (mode) => set({
+      billingMode: mode === "byok" ? "byok" : "managed",
+    }),
+
+    setCloudGatewayUrl: (url) => set({
+      cloudGatewayUrl: url,
+    }),
+
+    setCloudAuthToken: (token) => set({
+      cloudAuthToken: token,
+    }),
+
+    setAutoCloudAsrOnWeakHardware: (value) => set({
+      autoCloudAsrOnWeakHardware: value === true,
+    }),
+
+    setPreferLocalOffline: (value) => set((s) => {
+      const nextOffline = value === true;
+      return {
+        preferLocalOffline: nextOffline,
+        executionTier: nextOffline ? "local" : (s.executionTier === "local" ? "standard" : s.executionTier),
+      };
+    }),
 
     setPendingSlotOverrides: (fn) => set((s) => ({
       pendingSlotOverrides: typeof fn === "function" ? fn(s.pendingSlotOverrides) : fn,
@@ -172,16 +219,39 @@ export const useConfigStore = create<ConfigState>()(
       });
     },
 
-    hydrate: (config) => set({
-      providers: config.providers?.length ? config.providers : DEFAULT_PROVIDERS,
-      taskSlots: config.taskSlots || DEFAULT_TASK_SLOTS,
-      audioSlot: config.audioSlot !== undefined ? config.audioSlot : null,
-      pipelineSlots: config.pipelineSlots || buildDefaultPipelineSlots(config.taskSlots || DEFAULT_TASK_SLOTS, config.audioSlot ?? null),
-      defaultAnalysis: config.defaultAnalysis || DEFAULT_ANALYSIS,
-      localModelOverrides: config.localModelOverrides && typeof config.localModelOverrides === "object" ? config.localModelOverrides : {},
-      preferLocalOffline: config.preferLocalOffline === true,
-      _hydrated: true,
-    }),
+    hydrate: (config) => {
+      const resolvedTier: ExecutionTier =
+        config.executionTier === "local" || config.executionTier === "standard" || config.executionTier === "pro"
+          ? config.executionTier
+          : config.preferLocalOffline === true
+            ? "local"
+            : "standard";
+      const resolvedBillingMode: BillingMode = config.billingMode === "byok" ? "byok" : "managed";
+      const resolvedGatewayUrl =
+        typeof config.cloudGatewayUrl === "string" && config.cloudGatewayUrl.trim()
+          ? config.cloudGatewayUrl.trim()
+          : DEFAULT_CLOUD_GATEWAY_URL;
+      const resolvedAuthToken =
+        typeof config.cloudAuthToken === "string" && config.cloudAuthToken.trim()
+          ? config.cloudAuthToken.trim()
+          : DEFAULT_CLOUD_AUTH_TOKEN;
+
+      set({
+        providers: config.providers?.length ? config.providers : DEFAULT_PROVIDERS,
+        taskSlots: config.taskSlots || DEFAULT_TASK_SLOTS,
+        audioSlot: config.audioSlot !== undefined ? config.audioSlot : null,
+        pipelineSlots: config.pipelineSlots || buildDefaultPipelineSlots(config.taskSlots || DEFAULT_TASK_SLOTS, config.audioSlot ?? null),
+        defaultAnalysis: config.defaultAnalysis || DEFAULT_ANALYSIS,
+        localModelOverrides: config.localModelOverrides && typeof config.localModelOverrides === "object" ? config.localModelOverrides : {},
+        executionTier: resolvedTier,
+        billingMode: resolvedBillingMode,
+        cloudGatewayUrl: resolvedGatewayUrl,
+        cloudAuthToken: resolvedAuthToken,
+        autoCloudAsrOnWeakHardware: config.autoCloudAsrOnWeakHardware !== false,
+        preferLocalOffline: resolvedTier === "local",
+        _hydrated: true,
+      });
+    },
   })),
 );
 
@@ -194,6 +264,11 @@ const PERSIST_FIELDS = (s: ConfigState) => [
   s.pipelineSlots,
   s.defaultAnalysis,
   s.localModelOverrides,
+  s.executionTier,
+  s.billingMode,
+  s.cloudGatewayUrl,
+  s.cloudAuthToken,
+  s.autoCloudAsrOnWeakHardware,
   s.preferLocalOffline,
 ] as const;
 
@@ -210,11 +285,16 @@ useConfigStore.subscribe(
         audioSlot: s.audioSlot,
         defaultAnalysis: s.defaultAnalysis,
         localModelOverrides: s.localModelOverrides,
+        executionTier: s.executionTier,
+        billingMode: s.billingMode,
+        cloudGatewayUrl: s.cloudGatewayUrl,
+        cloudAuthToken: s.cloudAuthToken,
+        autoCloudAsrOnWeakHardware: s.autoCloudAsrOnWeakHardware,
         preferLocalOffline: s.preferLocalOffline,
         pipelineSlots: s.pipelineSlots,
         schemaVersion: 2,
       };
-      if (window.videoAnalyzer) {
+      if (typeof window.videoAnalyzer?.saveConfig === "function") {
         window.videoAnalyzer.saveConfig(config).catch((err: unknown) => console.warn("saveConfig failed", err));
       } else {
         const existing = JSON.parse(window.localStorage.getItem(LOCAL_STORAGE_KEY) || "{}");

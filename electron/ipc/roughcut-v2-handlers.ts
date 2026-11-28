@@ -16,11 +16,25 @@ import type {
   Video,
 } from "../../src/types";
 import {
+  ClipIQCloudClient,
+  DEFAULT_CLOUD_AUTH_TOKEN,
+  DEFAULT_CLOUD_GATEWAY_URL,
   createCompleteJsonFn,
   listProviderPresets,
   resolveAdapter,
+  type ClipIQCloudClientOptions,
   type ProviderConfig,
 } from "../providers";
+import {
+  detectFallbackMachineSpecs,
+  estimateCreditsLocal,
+  matchLocalHardwareModel,
+  normalizeBillingMode,
+  normalizeExecutionTier,
+  type BillingMode,
+  type ExecutionTier,
+  type MachineSpecsInput,
+} from "../tiers";
 import {
   runRoughCutV2,
   type ModelStageClient,
@@ -69,6 +83,11 @@ export type AppConfigLike = {
   taskSlots?: Record<string, SlotAssignmentLike | null | undefined>;
   audioSlot?: SlotAssignmentLike | null;
   preferLocalOffline?: boolean;
+  executionTier?: ExecutionTier;
+  billingMode?: BillingMode;
+  cloudGatewayUrl?: string;
+  cloudAuthToken?: string;
+  autoCloudAsrOnWeakHardware?: boolean;
 };
 
 export type GenerateEditPlanV2Payload = {
@@ -83,6 +102,7 @@ export type GenerateEditPlanV2Payload = {
   canvas?: EditPlan["canvas"];
   variantCount?: 1 | 2 | 3;
   engine?: "v2" | "legacy";
+  executionTier?: ExecutionTier;
 };
 
 export type RoughCutV2HandlerDeps = {
@@ -107,6 +127,8 @@ export type RoughCutV2HandlerDeps = {
   commandPath: (bin: string) => Promise<string | null>;
   getVideoDir: (videoId: string) => string;
   getUserDataPath: () => string;
+  getMachineSpecs?: () => Promise<MachineSpecsInput>;
+  createCloudClient?: (options: ClipIQCloudClientOptions) => ClipIQCloudClient;
   ensureLightweightTranscript?: (input: {
     video: Video;
     signal?: AbortSignal;
@@ -286,6 +308,123 @@ export function resolveRoughCutV2Clients(config: AppConfigLike): {
 
 export function canUseRoughCutV2(config: AppConfigLike): boolean {
   return resolveRoughCutV2Clients(config) !== null;
+}
+
+export function canExecuteRoughCutV2(
+  config: AppConfigLike,
+  payload?: Pick<GenerateEditPlanV2Payload, "executionTier">,
+): boolean {
+  const effectiveTier = normalizeExecutionTier(
+    payload?.executionTier ??
+      config.executionTier ??
+      (config.preferLocalOffline ? "local" : "standard"),
+    "standard",
+  );
+  if (effectiveTier === "local") return true;
+  const billingMode = normalizeBillingMode(config.billingMode, "managed");
+  if (billingMode === "managed") return true;
+  return canUseRoughCutV2(config);
+}
+
+export function buildSingleLocalStageClients(
+  specs: MachineSpecsInput,
+): {
+  flashClient: ModelStageClient;
+  strongClient: ModelStageClient;
+  matchedModelKey: string;
+  matchedModelName: string;
+} {
+  const match = matchLocalHardwareModel(specs);
+  // Both Stage 2 (understanding) and Stage 3 (planning) share ONE hardware-matched
+  // local multimodal model so llama.cpp never unloads/reloads between stages.
+  const singleLocalConfig: ProviderConfig & { model: string } = {
+    id: "builtin-local-llama",
+    name: `本地推理 (${match.llmModelName})`,
+    adapterId: "local_llama",
+    source: "local_llama",
+    endpointType: "local_llama_server",
+    baseUrl: "http://127.0.0.1:0/v1",
+    apiKeyRef: "local",
+    apiKey: "local",
+    model: match.llmModelKey,
+    contextSize: match.llmContextSize,
+  };
+  const sharedClient = buildStageClient(singleLocalConfig);
+  return {
+    flashClient: sharedClient,
+    strongClient: sharedClient,
+    matchedModelKey: match.llmModelKey,
+    matchedModelName: match.llmModelName,
+  };
+}
+
+export function buildManagedCloudStageClients(options: {
+  tier: Exclude<ExecutionTier, "local">;
+  gatewayUrl: string;
+  authToken: string;
+  jobId?: string;
+}): {
+  flashClient: ModelStageClient;
+  strongClient: ModelStageClient;
+} {
+  const label = options.tier === "pro" ? "ClipIQ 专业精剪" : "ClipIQ 智能标准";
+  const flashConfig: ProviderConfig & { model: string } = {
+    id: `clipiq-cloud-${options.tier}-vision`,
+    name: label,
+    adapterId: "clipiq_cloud",
+    source: "clipiq_cloud",
+    endpointType: "clipiq_cloud_gateway",
+    gatewayUrl: options.gatewayUrl,
+    baseUrl: options.gatewayUrl,
+    authToken: options.authToken,
+    executionTier: options.tier,
+    taskType: "material_analyze",
+    ...(options.jobId ? { jobId: options.jobId } : {}),
+    model: `clipiq-${options.tier}-vision`,
+  };
+  const strongConfig: ProviderConfig & { model: string } = {
+    id: `clipiq-cloud-${options.tier}-planner`,
+    name: label,
+    adapterId: "clipiq_cloud",
+    source: "clipiq_cloud",
+    endpointType: "clipiq_cloud_gateway",
+    gatewayUrl: options.gatewayUrl,
+    baseUrl: options.gatewayUrl,
+    authToken: options.authToken,
+    executionTier: options.tier,
+    taskType: "roughcut_plan",
+    ...(options.jobId ? { jobId: options.jobId } : {}),
+    model: `clipiq-${options.tier}-planner`,
+  };
+  return {
+    flashClient: buildStageClient(flashConfig),
+    strongClient: buildStageClient(strongConfig),
+  };
+}
+
+function estimateCachedDurationForVideos(
+  videos: Video[],
+  cacheDir: string,
+): { totalDurationSec: number; cachedDurationSec: number } {
+  let totalDurationSec = 0;
+  let cachedDurationSec = 0;
+  const materialsCacheDir = path.join(cacheDir, "materials");
+  let cachedFiles: string[] = [];
+  if (fsSync.existsSync(materialsCacheDir)) {
+    try {
+      cachedFiles = fsSync.readdirSync(materialsCacheDir);
+    } catch {
+      cachedFiles = [];
+    }
+  }
+  for (const video of videos) {
+    const dur = Math.max(0.5, Number(video.durationSec) || 1);
+    totalDurationSec += dur;
+    if (cachedFiles.some((name) => name.includes(video.id))) {
+      cachedDurationSec += dur;
+    }
+  }
+  return { totalDurationSec, cachedDurationSec };
 }
 
 async function readCachedTranscriptSegments(
@@ -566,10 +705,13 @@ export async function executeGenerateEditPlanV2(
   if (videoIds.length === 0) throw new Error("Studio 会话没有选择素材");
 
   const config = deps.readConfig();
-  const clients = resolveRoughCutV2Clients(config);
-  if (!clients) {
-    throw new Error("未配置可用的云端或本地视觉/推理模型，请先在设置中配置供应商");
-  }
+  const effectiveTier = normalizeExecutionTier(
+    payload.executionTier ??
+      config.executionTier ??
+      (config.preferLocalOffline ? "local" : "standard"),
+    "standard",
+  );
+  const billingMode = normalizeBillingMode(config.billingMode, "managed");
 
   const allVideos = deps.getVideoRepository().list({});
   const videos = allVideos
@@ -591,6 +733,119 @@ export async function executeGenerateEditPlanV2(
     const p = video.localPath || video.localFilePath;
     return Boolean(p && fsSync.existsSync(p));
   });
+
+  const variantCount: 1 | 2 | 3 = payload.variantCount === 3
+    ? 3
+    : payload.variantCount === 2
+      ? 2
+      : 1;
+  const cacheDir = path.join(deps.getUserDataPath(), "cache", "roughcut-v2");
+
+  // Resolve execution clients by tier & billingMode:
+  // - local: single hardware-matched local multimodal model (zero model switching!)
+  // - managed cloud (standard/pro): startJob(hold) -> ClipIQCloudAdapter -> completeJob / cancelJob
+  // - byok (or managed fallback when gateway unreachable & BYOK configured): user's DashScope / OpenAI-compat providers
+  let clients: { flashClient: ModelStageClient; strongClient: ModelStageClient } | null = null;
+  let activeBillingMode: "local" | "managed" | "byok" = "byok";
+  let activeCloudClient: ClipIQCloudClient | null = null;
+  let activeCloudJobId: string | null = null;
+  let heldEstimatedCredits = 0;
+
+  if (effectiveTier === "local") {
+    let specs: MachineSpecsInput;
+    try {
+      specs = deps.getMachineSpecs
+        ? await deps.getMachineSpecs()
+        : detectFallbackMachineSpecs();
+    } catch {
+      specs = detectFallbackMachineSpecs();
+    }
+    const localResolved = buildSingleLocalStageClients(specs);
+    clients = {
+      flashClient: localResolved.flashClient,
+      strongClient: localResolved.strongClient,
+    };
+    activeBillingMode = "local";
+    deps.log?.info(
+      "roughcut-v2:tier",
+      `本地免费档位：双阶段共享单一硬件匹配模型 ${localResolved.matchedModelKey} (${localResolved.matchedModelName})`,
+    );
+  } else if (billingMode === "managed") {
+    const gatewayUrl =
+      String(config.cloudGatewayUrl || DEFAULT_CLOUD_GATEWAY_URL).trim() ||
+      DEFAULT_CLOUD_GATEWAY_URL;
+    const authToken =
+      String(config.cloudAuthToken || DEFAULT_CLOUD_AUTH_TOKEN).trim() ||
+      DEFAULT_CLOUD_AUTH_TOKEN;
+    const cloudClient = deps.createCloudClient
+      ? deps.createCloudClient({ gatewayUrl, authToken })
+      : new ClipIQCloudClient({ gatewayUrl, authToken });
+
+    const health = await cloudClient.checkHealth({ timeoutMs: 2500, signal: deps.signal });
+    if (health.ok) {
+      const durations = estimateCachedDurationForVideos(availableVideos, cacheDir);
+      const localEstimate = estimateCreditsLocal({
+        tier: effectiveTier,
+        totalDurationSec: durations.totalDurationSec,
+        cachedDurationSec: durations.cachedDurationSec,
+        operation: "roughcut",
+        variantCount,
+      });
+      const started = await cloudClient.startJob(
+        {
+          tier: effectiveTier,
+          estimatedCredits: localEstimate.estimatedCredits,
+          totalDurationSec: durations.totalDurationSec,
+          cachedDurationSec: durations.cachedDurationSec,
+          operation: "roughcut",
+          metadata: {
+            sessionId,
+            videoCount: availableVideos.length,
+            variantCount,
+          },
+        },
+        { signal: deps.signal },
+      );
+      activeCloudClient = cloudClient;
+      activeCloudJobId = started.jobId;
+      heldEstimatedCredits = started.heldCredits;
+      activeBillingMode = "managed";
+      clients = buildManagedCloudStageClients({
+        tier: effectiveTier,
+        gatewayUrl,
+        authToken,
+        jobId: started.jobId,
+      });
+      deps.log?.info(
+        "roughcut-v2:tier",
+        `托管云端档位 (${effectiveTier})：已冻结 ${started.heldCredits} 积分，jobId=${started.jobId}`,
+      );
+    } else {
+      const byokFallback = resolveRoughCutV2Clients({
+        ...config,
+        preferLocalOffline: false,
+      });
+      if (byokFallback && byokFallback.flashClient.providerId !== "local_llama") {
+        clients = byokFallback;
+        activeBillingMode = "byok";
+        deps.log?.warn(
+          "roughcut-v2:tier",
+          `ClipIQ 云网关不可达 (${gatewayUrl})，已自动降级使用用户自带密钥 (BYOK) 供应商`,
+        );
+      } else {
+        throw new Error(
+          `ClipIQ 云端算力网关暂不可用 (${gatewayUrl})，请启动云网关、配置自带 API Key 或切换至「本地免费」档位`,
+        );
+      }
+    }
+  } else {
+    clients = resolveRoughCutV2Clients({ ...config, preferLocalOffline: false });
+    activeBillingMode = "byok";
+  }
+
+  if (!clients) {
+    throw new Error("未配置可用的云端或本地视觉/推理模型，请先在设置中配置供应商");
+  }
 
   const allShots = deps.getShotRepository().list();
   const allAppearances = deps.getIdentityRepository().listAppearances();
@@ -648,103 +903,142 @@ export async function executeGenerateEditPlanV2(
   const targetDurationSec = Number.isFinite(Number(rawTargetDurationSec)) && Number(rawTargetDurationSec) > 0
     ? Number(rawTargetDurationSec)
     : undefined;
-  const variantCount: 1 | 2 | 3 = payload.variantCount === 3
-    ? 3
-    : payload.variantCount === 2
-      ? 2
-      : 1;
   const variantGroupId = variantCount > 1 ? `v2-group-${randomUUID().slice(0, 8)}` : undefined;
   const canvas = inferCanvas(availableVideos, payload.canvas);
   const ffmpegPath = (await deps.commandPath("ffmpeg")) || "ffmpeg";
-  const cacheDir = path.join(deps.getUserDataPath(), "cache", "roughcut-v2");
   const generatedAt = Date.now();
 
   const plans: EditPlan[] = [];
   let primaryResult: RoughCutV2Result | null = null;
+  let billingSettlement: {
+    mode: "local" | "managed" | "byok";
+    tier: ExecutionTier;
+    jobId?: string;
+    chargedCredits: number;
+    refundedCredits: number;
+    remainingBalance?: number;
+  } = {
+    mode: activeBillingMode,
+    tier: effectiveTier,
+    chargedCredits: 0,
+    refundedCredits: 0,
+  };
 
-  for (let variantIndex = 0; variantIndex < variantCount; variantIndex += 1) {
-    const variantSpec = VARIANT_DIRECTIONS[variantIndex];
-    const planId = `plan-v2-${randomUUID().slice(0, 12)}`;
-    const extraInstructions = [
-      payload.extraInstructions?.trim(),
-      variantCount > 1 ? variantSpec.instruction : "",
-    ].filter(Boolean).join("\n") || undefined;
+  try {
+    for (let variantIndex = 0; variantIndex < variantCount; variantIndex += 1) {
+      const variantSpec = VARIANT_DIRECTIONS[variantIndex];
+      const planId = `plan-v2-${randomUUID().slice(0, 12)}`;
+      const extraInstructions = [
+        payload.extraInstructions?.trim(),
+        variantCount > 1 ? variantSpec.instruction : "",
+      ].filter(Boolean).join("\n") || undefined;
 
-    const result = await runRoughCutV2(
-      {
-        planId,
-        sessionId,
-        goal,
-        videos: sourceVideos,
-        ...(payload.stylePreset ? { stylePreset: payload.stylePreset } : {}),
-        ...(targetDurationSec ? { targetDurationSec } : {}),
-        ...(extraInstructions ? { extraInstructions } : {}),
-        canvas,
-      },
-      {
-        flashClient: clients.flashClient,
-        strongClient: clients.strongClient,
-        cacheDir,
-        packagingOptions: {
-          ffmpegPath,
-          inlineBase64: true,
+      const result = await runRoughCutV2(
+        {
+          planId,
+          sessionId,
+          goal,
+          videos: sourceVideos,
+          ...(payload.stylePreset ? { stylePreset: payload.stylePreset } : {}),
+          ...(targetDurationSec ? { targetDurationSec } : {}),
+          ...(extraInstructions ? { extraInstructions } : {}),
+          canvas,
         },
-        boundaryGuardOptions: {
-          generatedAt,
-          sourceExists: (p) => fsSync.existsSync(p),
+        {
+          flashClient: clients.flashClient,
+          strongClient: clients.strongClient,
+          cacheDir,
+          packagingOptions: {
+            ffmpegPath,
+            inlineBase64: true,
+          },
+          boundaryGuardOptions: {
+            generatedAt,
+            sourceExists: (p) => fsSync.existsSync(p),
+          },
+          signal: deps.signal,
+          onProgress: (ev) => {
+            const basePct = stageProgressToPercent(ev);
+            const pct = variantCount > 1
+              ? Math.round(((variantIndex + basePct / 100) / variantCount) * 100)
+              : basePct;
+            deps.broadcastProgress?.({
+              sessionId,
+              planId,
+              stage: `roughcut-v2:${ev.stage}`,
+              progress: pct,
+              message: variantCount > 1
+                ? `[方案 ${variantIndex + 1}/${variantCount}] ${ev.message}`
+                : ev.message,
+              videoId: ev.videoId,
+            });
+          },
         },
-        signal: deps.signal,
-        onProgress: (ev) => {
-          const basePct = stageProgressToPercent(ev);
-          const pct = variantCount > 1
-            ? Math.round(((variantIndex + basePct / 100) / variantCount) * 100)
-            : basePct;
-          deps.broadcastProgress?.({
-            sessionId,
-            planId,
-            stage: `roughcut-v2:${ev.stage}`,
-            progress: pct,
-            message: variantCount > 1
-              ? `[方案 ${variantIndex + 1}/${variantCount}] ${ev.message}`
-              : ev.message,
-            videoId: ev.videoId,
-          });
+      );
+
+      const compat = buildCompatibilityArtifacts(result, availableVideos, goal, generatedAt);
+      const selectionSignature = createHash("sha256")
+        .update(JSON.stringify(result.draft.selections))
+        .digest("hex");
+
+      const enrichedPlan: EditPlan = {
+        ...result.plan,
+        provenance: {
+          ...result.plan.provenance,
+          methodologyIds: [...new Set(payload.methodologyIds || session.appliedMethodologies || [])],
+          creativeBrief: compat.creativeBrief,
+          materialAudit: compat.materialAudit,
+          evidenceQuality: compat.evidenceQuality,
+          ...(variantGroupId
+            ? {
+                variant: {
+                  groupId: variantGroupId,
+                  key: variantSpec.key,
+                  label: variantSpec.label,
+                  description: variantSpec.description,
+                  index: variantIndex,
+                  count: variantCount,
+                  selectionSignature,
+                },
+              }
+            : {}),
         },
-      },
-    );
+      };
 
-    const compat = buildCompatibilityArtifacts(result, availableVideos, goal, generatedAt);
-    const selectionSignature = createHash("sha256")
-      .update(JSON.stringify(result.draft.selections))
-      .digest("hex");
+      deps.getEditPlanRepository().save(enrichedPlan);
+      plans.push(enrichedPlan);
+      if (!primaryResult) primaryResult = result;
+    }
 
-    const enrichedPlan: EditPlan = {
-      ...result.plan,
-      provenance: {
-        ...result.plan.provenance,
-        methodologyIds: [...new Set(payload.methodologyIds || session.appliedMethodologies || [])],
-        creativeBrief: compat.creativeBrief,
-        materialAudit: compat.materialAudit,
-        evidenceQuality: compat.evidenceQuality,
-        ...(variantGroupId
-          ? {
-              variant: {
-                groupId: variantGroupId,
-                key: variantSpec.key,
-                label: variantSpec.label,
-                description: variantSpec.description,
-                index: variantIndex,
-                count: variantCount,
-                selectionSignature,
-              },
-            }
-          : {}),
-      },
-    };
-
-    deps.getEditPlanRepository().save(enrichedPlan);
-    plans.push(enrichedPlan);
-    if (!primaryResult) primaryResult = result;
+    if (activeCloudClient && activeCloudJobId) {
+      const settled = await activeCloudClient.completeJob(activeCloudJobId, {
+        actualCredits: heldEstimatedCredits,
+        usageSummary: primaryResult?.metrics?.totalUsage as unknown as Record<string, unknown>,
+      });
+      billingSettlement = {
+        mode: "managed",
+        tier: effectiveTier,
+        jobId: activeCloudJobId,
+        chargedCredits: settled.chargedCredits,
+        refundedCredits: settled.refundedCredits,
+        remainingBalance: settled.remainingBalance,
+      };
+    }
+  } catch (err) {
+    if (activeCloudClient && activeCloudJobId) {
+      const reason = deps.signal?.aborted
+        ? "client_aborted"
+        : err instanceof Error
+          ? err.message.slice(0, 200)
+          : "execution_failed";
+      await activeCloudClient.cancelJob(activeCloudJobId, reason).catch((cancelErr) => {
+        deps.log?.warn(
+          "roughcut-v2:billing",
+          `退款取消云端任务 ${activeCloudJobId} 失败: ${cancelErr instanceof Error ? cancelErr.message : String(cancelErr)}`,
+        );
+      });
+    }
+    throw err;
   }
 
   const primaryPlan = plans[0];
@@ -763,6 +1057,8 @@ export async function executeGenerateEditPlanV2(
   return {
     ok: true as const,
     engine: "v2" as const,
+    executionTier: effectiveTier,
+    billing: billingSettlement,
     plan: primaryPlan,
     plans,
     ...(variantGroupId ? { variantGroupId } : {}),

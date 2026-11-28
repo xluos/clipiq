@@ -8,6 +8,7 @@
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "node --require ./scripts/windows-wsl-realpath.cjs ./node_modules/vite/bin/vite.js --port=5757 --host=0.0.0.0",
+    "gateway:dev": "tsx server/cloud-gateway/server.ts",
     "electron:dev": "node scripts/clean-electron-ts-js.cjs && node scripts/build-daemon.cjs && concurrently -k \"npm run dev\" \"wait-on http://127.0.0.1:5757 && VITE_DEV_SERVER_URL=http://127.0.0.1:5757 electron .\"",
     "build": "node --require ./scripts/windows-wsl-realpath.cjs ./node_modules/vite/bin/vite.js build && node scripts/build-electron.cjs",
     "bundle:check": "node scripts/check-renderer-bundle-budget.cjs",

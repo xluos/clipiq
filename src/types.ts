@@ -3,10 +3,138 @@ export type * from "./types/editing";
 
 export type ModelInputMode = "auto" | "direct_video" | "keyframe_sequence";
 export type ProviderAdapterId =
+  | "clipiq_cloud"
   | "dashscope"
   | "openai_compatible"
   | "local_llama"
   | (string & {});
+
+export type ExecutionTier = "local" | "standard" | "pro";
+export type BillingMode = "managed" | "byok";
+
+export type HardwareLocalMatchReadiness = {
+  llmDownloaded: boolean;
+  whisperDownloaded: boolean;
+  llamaBinaryReady: boolean;
+  whisperBinaryReady: boolean;
+  allReady: boolean;
+  daemonAvailable: boolean;
+};
+
+export type HardwareLocalMatch = {
+  llmModelKey: string;
+  llmModelName: string;
+  llmParams: string;
+  llmQuantLabel: string;
+  llmSizeBytes: number;
+  llmContextSize: number;
+  whisperModelKey: string;
+  whisperShortName: "large-v3-turbo" | "medium" | "small" | "base";
+  whisperModelLabel: string;
+  localFeasibility: "optimal" | "good" | "limited";
+  recommendCloudAsr: boolean;
+  hardwareSummary: string;
+  hardwareBadge: string;
+  machine: {
+    platform: string;
+    arch: string;
+    totalMemoryGB: number;
+    availableMemoryGB: number;
+    isAppleSilicon: boolean;
+    backend: "metal" | "cuda" | "rocm" | "cpu";
+    cpuModel: string;
+  };
+  readiness?: HardwareLocalMatchReadiness;
+};
+
+export type TierDefinition = {
+  id: ExecutionTier;
+  name: string;
+  tagline: string;
+  description: string;
+  creditsPerMinute: number;
+  minCredits: number;
+  replanCredits: number;
+  recommended: boolean;
+  requiresCloud: boolean;
+  speedLabel: string;
+  highlights: string[];
+};
+
+export type CreditBalanceResponse = {
+  balance: number;
+  held: number;
+  currency: "credits";
+  connected: boolean;
+  gatewayUrl: string;
+  userId?: string;
+  error?: string;
+};
+
+export type TierCatalogResponse = {
+  tiers: TierDefinition[];
+  hardwareMatch: HardwareLocalMatch;
+  billingMode: BillingMode;
+  executionTier: ExecutionTier;
+  gatewayUrl: string;
+  gatewayConnected: boolean;
+  creditBalance: number;
+  creditHeld: number;
+  autoCloudAsrOnWeakHardware: boolean;
+  hasByokProviders: boolean;
+};
+
+export type EstimateCreditsPayload = {
+  tier?: ExecutionTier;
+  totalDurationSec?: number;
+  cachedDurationSec?: number;
+  videoIds?: string[];
+  operation?: "roughcut" | "replan" | "analyze";
+  variantCount?: number;
+};
+
+export type CreditEstimateResponse = {
+  estimatedCredits: number;
+  uncachedMinutes: number;
+  cachedMinutesSaved: number;
+  unitRate: number;
+  tier: ExecutionTier;
+  operation: "roughcut" | "replan" | "analyze";
+  source: "gateway" | "local_estimate";
+  affordable?: boolean;
+  currentBalance?: number;
+};
+
+export type TopupCreditsResponse = {
+  ok: boolean;
+  balance: number;
+  held: number;
+  addedAmount: number;
+  error?: string;
+};
+
+export type AutoPrepareLocalResponse = {
+  ok: boolean;
+  hardwareMatch: HardwareLocalMatch;
+  llm: {
+    modelKey: string;
+    modelName: string;
+    ready: boolean;
+    downloadedNow: boolean;
+  };
+  whisper: {
+    modelKey: string;
+    modelLabel: string;
+    ready: boolean;
+    downloadedNow: boolean;
+    skipped?: boolean;
+  };
+  binaries: {
+    llamaReady: boolean;
+    whisperReady: boolean;
+  };
+  error?: string;
+};
 
 export type ProviderPresetCapabilities = {
   supportsDirectVideo: boolean;
@@ -718,7 +846,13 @@ export type AppConfig = {
     enabled: boolean;
     stages?: Record<string, boolean>;
   };
-  // 云边协同（false，默认）还是纯离线本地推理（true）
+  // 统一算力档位与计费模式
+  executionTier?: ExecutionTier;
+  billingMode?: BillingMode;
+  cloudGatewayUrl?: string;
+  cloudAuthToken?: string;
+  autoCloudAsrOnWeakHardware?: boolean;
+  // 云边协同（false，默认）还是纯离线本地推理（true），与 executionTier === "local" 同步
   preferLocalOffline?: boolean;
   pipelineSlots?: PipelineSlots;
   schemaVersion: 2;

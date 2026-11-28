@@ -171,6 +171,13 @@ const CHANNELS = [
   { method: "testProvider", channel: "provider:testConnection", kind: "invoke" },
   { method: "listProviderPresets", channel: "providers:listPresets", kind: "invoke" },
 
+  // ── 算力档位与平台积分 ──
+  { method: "getTierCatalog", channel: "tiers:getCatalog", kind: "invoke" },
+  { method: "estimateCredits", channel: "tiers:estimateCredits", kind: "invoke" },
+  { method: "getCreditBalance", channel: "tiers:getCreditBalance", kind: "invoke" },
+  { method: "topupCredits", channel: "tiers:topupCredits", kind: "invoke" },
+  { method: "autoPrepareLocalEngine", channel: "tiers:autoPrepareLocal", kind: "invoke" },
+
   // ── yt-dlp ──
   { method: "checkYtDlpUpdate", channel: "ytdlp:checkUpdate", kind: "invoke" },
   { method: "installYtDlp", channel: "ytdlp:install", kind: "invoke" },

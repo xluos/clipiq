@@ -8,6 +8,8 @@ import { TaskQueueButton } from "./TaskQueuePanel";
 import { useYtDlpUpdateStatus } from "../hooks/useYtDlpUpdateStatus";
 import { BetaFeedbackButton } from "./BetaFeedbackDialog";
 import { useNavigationStore } from "../stores/navigation";
+import { useTierRuntime } from "../features/settings/useTierRuntime";
+import { TIER_LABELS } from "../features/settings/tier-helpers";
 import type { AppModule } from "../types";
 import {
   BarChart3,
@@ -18,6 +20,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Activity,
+  Sparkles,
 } from "lucide-react";
 
 type Item = {
@@ -38,7 +41,23 @@ export function Sidebar() {
   const activeModule = currentLocation.module === "video" ? "account" : currentLocation.module;
   const collapsed = sidebarCollapsed;
   const ytDlpInfo = useYtDlpUpdateStatus();
-  const settingsBadge = ytDlpInfo && (!ytDlpInfo.installed || ytDlpInfo.updateAvailable);
+  const settingsBadge = Boolean(ytDlpInfo && !ytDlpInfo.installed);
+  const { executionTier, billingMode, gatewayConnected, creditBalance } = useTierRuntime();
+
+  const tierStatusLabel =
+    billingMode === "byok"
+      ? "自带密钥 · BYOK"
+      : executionTier === "local"
+        ? "本地免费 · 0 积分"
+        : gatewayConnected && creditBalance != null
+          ? `${TIER_LABELS[executionTier]} · ${creditBalance.balance} 积分`
+          : TIER_LABELS[executionTier];
+  const tierDotClass =
+    billingMode === "byok"
+      ? "bg-slate-400"
+      : executionTier === "local"
+        ? "bg-[#0c6e3d] dark:bg-emerald-400"
+        : "bg-[#4f46e5] dark:bg-indigo-400";
 
   const items: Item[] = [
     { id: "analysis", label: "工作台",   icon: <BarChart3 className="w-4 h-4 shrink-0" strokeWidth={1.5} /> },
@@ -109,6 +128,29 @@ export function Sidebar() {
 
       <BetaFeedbackButton collapsed={collapsed} />
 
+      {/* Active tier & credit pill */}
+      <button
+        type="button"
+        onClick={() => goModule("settings")}
+        title={tierStatusLabel}
+        data-testid="sidebar-tier-pill"
+        className={[
+          "my-1.5 flex items-center rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-slate-300 dark:hover:border-slate-700 transition-colors text-left",
+          collapsed ? "justify-center py-2 px-0" : "gap-2 px-2.5 py-2",
+        ].join(" ")}
+      >
+        {collapsed ? (
+          <Sparkles className="w-3.5 h-3.5 text-[#4f46e5] dark:text-indigo-400 shrink-0" strokeWidth={1.75} />
+        ) : (
+          <>
+            <span className={`size-1.5 rounded-full shrink-0 ${tierDotClass}`} />
+            <span className="truncate font-mono text-[11px] text-slate-700 dark:text-slate-300">
+              {tierStatusLabel}
+            </span>
+          </>
+        )}
+      </button>
+
       {/* Diagnostics + Settings */}
       <button
         onClick={() => goModule("diagnostics")}
@@ -138,7 +180,7 @@ export function Sidebar() {
         <span className="relative shrink-0">
           <Settings className="w-4 h-4" strokeWidth={1.5} />
           {settingsBadge && (
-            <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-red-500 ring-2 ring-slate-50 dark:ring-slate-900" />
+            <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-amber-500 ring-2 ring-slate-50 dark:ring-slate-900" />
           )}
         </span>
         {!collapsed && <span className="flex-1">设置</span>}

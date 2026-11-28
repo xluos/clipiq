@@ -29,3 +29,6 @@ vendor/DouYin_Spider/**/__pycache__/
 vendor/DouYin_Spider/**/*.pyc
 vendor/DouYin_Spider/.env
 vendor/DouYin_Spider/outputs/
+
+# Local Cloud Gateway dev ledger
+.data/

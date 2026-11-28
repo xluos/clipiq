@@ -13,13 +13,20 @@ import type {
   AnalysisReport,
   AppConfig,
   Collection,
+  AutoPrepareLocalResponse,
+  CreditBalanceResponse,
+  CreditEstimateResponse,
   EditPlan,
   EditScriptArtifact,
   EditScriptReviewReport,
   EditFeedbackAction,
   EditFeedbackEvent,
+  EstimateCreditsPayload,
+  ExecutionTier,
   MaterialAudit,
   RenderedPreviewAnalysis,
+  TierCatalogResponse,
+  TopupCreditsResponse,
   UsefulContentInventory,
   UsefulRetentionMetrics,
   VlogReviewReport,
@@ -715,6 +722,7 @@ declare global {
         canvas?: EditPlan["canvas"];
         variantCount?: 1 | 2 | 3;
         engine?: "v2" | "legacy";
+        executionTier?: ExecutionTier;
         stylePreset?: string;
         extraInstructions?: string;
       }) => Promise<{
@@ -735,6 +743,15 @@ declare global {
         recommendedTargetDurationSec?: number;
         evidenceQuality: AnalysisEvidenceQualityReport;
         engine?: "v2" | "legacy";
+        executionTier?: ExecutionTier;
+        billing?: {
+          mode: "local" | "managed" | "byok";
+          tier: ExecutionTier;
+          jobId?: string;
+          chargedCredits: number;
+          refundedCredits: number;
+          remainingBalance?: number;
+        };
         v2Metrics?: {
           totalDurationMs: number;
           totalUsage: {
@@ -1001,6 +1018,13 @@ declare global {
       // provider
       testProvider: (provider: ModelProvider) => Promise<ProviderTestResult>;
       listProviderPresets: () => Promise<import("../electron/providers/types").ProviderPreset[]>;
+
+      // unified tiers & credits
+      getTierCatalog: () => Promise<TierCatalogResponse>;
+      estimateCredits: (payload?: EstimateCreditsPayload) => Promise<CreditEstimateResponse>;
+      getCreditBalance: () => Promise<CreditBalanceResponse>;
+      topupCredits: (payload?: number | { amount: number; note?: string }) => Promise<TopupCreditsResponse>;
+      autoPrepareLocalEngine: (payload?: { includeWhisper?: boolean; startServer?: boolean }) => Promise<AutoPrepareLocalResponse>;
 
       // yt-dlp
       checkYtDlpUpdate: () => Promise<YtDlpUpdateInfo>;

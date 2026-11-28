@@ -1,7 +1,8 @@
 export type BuiltinProviderAdapterId =
   | "dashscope"
   | "openai_compatible"
-  | "local_llama";
+  | "local_llama"
+  | "clipiq_cloud";
 
 /**
  * Extensible provider adapter identifier.
@@ -80,13 +81,21 @@ export type ProviderEndpointKind =
   | "openai_chat_completions"
   | "openai_responses"
   | "local_llama_server"
+  | "clipiq_cloud_gateway"
   | (string & {});
+
+export type CloudExecutionTier = "local" | "standard" | "pro";
+export type CloudGatewayTaskType =
+  | "material_analyze"
+  | "roughcut_plan"
+  | "video_analyze"
+  | "asr";
 
 export type ProviderConfig = {
   id?: string;
   name?: string;
   adapterId?: ProviderAdapterId;
-  source?: "remote" | "local_llama" | "local_whisper" | (string & {});
+  source?: "remote" | "local_llama" | "local_whisper" | "clipiq_cloud" | (string & {});
   baseUrl?: string;
   apiKeyRef?: string;
   apiKey?: string;
@@ -99,6 +108,12 @@ export type ProviderConfig = {
   enableThinking?: boolean;
   timeoutMs?: number;
   extraHeaders?: Record<string, string>;
+  /** ClipIQ Cloud Gateway options (when adapterId === "clipiq_cloud"). */
+  executionTier?: CloudExecutionTier;
+  taskType?: CloudGatewayTaskType;
+  jobId?: string;
+  gatewayUrl?: string;
+  authToken?: string;
   /** True when the caller has already acquired a local llama.cpp slot. */
   _preacquired?: boolean;
 };
@@ -135,7 +150,9 @@ export type AdapterErrorCode =
   | "HTTP_ERROR"
   | "INVALID_REQUEST"
   | "LOCAL_SLOT_UNAVAILABLE"
-  | "ADAPTER_NOT_FOUND";
+  | "ADAPTER_NOT_FOUND"
+  | "INSUFFICIENT_CREDITS"
+  | "GATEWAY_UNAVAILABLE";
 
 export class ProviderAdapterError extends Error {
   readonly code: AdapterErrorCode;

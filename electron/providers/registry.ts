@@ -1,3 +1,4 @@
+import { clipiqCloudAdapter } from "./clipiq-cloud-adapter";
 import { dashscopeAdapter } from "./dashscope-adapter";
 import { AsyncConcurrencyPool } from "./http-utils";
 import { localLlamaAdapter } from "./local-llama-adapter";
@@ -92,6 +93,7 @@ export class ProviderAdapterRegistry {
 
 export function createDefaultProviderRegistry(): ProviderAdapterRegistry {
   return new ProviderAdapterRegistry([
+    clipiqCloudAdapter,
     localLlamaAdapter,
     dashscopeAdapter,
     openaiCompatAdapter,

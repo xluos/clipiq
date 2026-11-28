@@ -134,3 +134,55 @@ describe("config store: preferLocalOffline 与 adapterId 兼容", () => {
     expect(useConfigStore.getState().providers[0].adapterId).toBe("dashscope");
   });
 });
+
+describe("config store: 统一算力档位与计费字段", () => {
+  it("缺省配置使用 standard / managed / 本地开发网关与自动云端转写", () => {
+    useConfigStore.getState().hydrate({ schemaVersion: 2 } as AppConfig);
+    const s = useConfigStore.getState();
+    expect(s.executionTier).toBe("standard");
+    expect(s.billingMode).toBe("managed");
+    expect(s.cloudGatewayUrl).toBe("http://127.0.0.1:8787");
+    expect(s.cloudAuthToken).toBe("dev-local-token");
+    expect(s.autoCloudAsrOnWeakHardware).toBe(true);
+    expect(s.preferLocalOffline).toBe(false);
+  });
+
+  it("executionTier 与 preferLocalOffline 双向同步", () => {
+    const s = useConfigStore.getState();
+    s.setExecutionTier("local");
+    expect(useConfigStore.getState().executionTier).toBe("local");
+    expect(useConfigStore.getState().preferLocalOffline).toBe(true);
+
+    s.setExecutionTier("pro");
+    expect(useConfigStore.getState().executionTier).toBe("pro");
+    expect(useConfigStore.getState().preferLocalOffline).toBe(false);
+
+    s.setPreferLocalOffline(true);
+    expect(useConfigStore.getState().executionTier).toBe("local");
+    expect(useConfigStore.getState().preferLocalOffline).toBe(true);
+
+    s.setPreferLocalOffline(false);
+    expect(useConfigStore.getState().executionTier).toBe("standard");
+    expect(useConfigStore.getState().preferLocalOffline).toBe(false);
+  });
+
+  it("旧配置仅含 preferLocalOffline=true 时 hydrate 自动映射为 local", () => {
+    useConfigStore.getState().hydrate({ preferLocalOffline: true } as AppConfig);
+    expect(useConfigStore.getState().executionTier).toBe("local");
+    expect(useConfigStore.getState().preferLocalOffline).toBe(true);
+  });
+
+  it("支持切换 billingMode、gatewayUrl、authToken 与 autoCloudAsrOnWeakHardware", () => {
+    const s = useConfigStore.getState();
+    s.setBillingMode("byok");
+    s.setCloudGatewayUrl("https://gateway.clipiq.example");
+    s.setCloudAuthToken("tok-123");
+    s.setAutoCloudAsrOnWeakHardware(false);
+
+    const next = useConfigStore.getState();
+    expect(next.billingMode).toBe("byok");
+    expect(next.cloudGatewayUrl).toBe("https://gateway.clipiq.example");
+    expect(next.cloudAuthToken).toBe("tok-123");
+    expect(next.autoCloudAsrOnWeakHardware).toBe(false);
+  });
+});

@@ -101,8 +101,11 @@ function formatDate(date: Date) {
 
 function formatDuration(sec: number) {
   if (!Number.isFinite(sec) || sec <= 0) return "—";
-  const m = Math.floor(sec / 60);
-  const s = Math.round(sec - m * 60);
+  const total = Math.round(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
@@ -564,7 +567,7 @@ export function HomeScreen() {
                   </span>
                 </div>
                 <p className="text-[12.5px] text-slate-600 dark:text-slate-400 mt-1">
-                  粘贴 B 站链接、拖入本地视频,或输入本地路径。Enter 开始,Shift + Enter 换行。
+                  粘贴视频链接、拖入文件，或输入本地路径。
                 </p>
               </div>
             </div>
@@ -694,7 +697,8 @@ export function HomeScreen() {
           )}
         </section>
 
-        {/* Other 3 modules — equal launcher cards */}
+        {/* 仅空态展示模块引导，有项目时首屏直达最近项目 */}
+        {projects.length === 0 && (
         <section className="grid grid-cols-3 gap-2.5">
           <ModuleLaunchCard
             icon={<Folder className="w-3.5 h-3.5" strokeWidth={1.5} />}
@@ -715,6 +719,7 @@ export function HomeScreen() {
             onClick={() => goModule("studio")}
           />
         </section>
+        )}
 
         {/* Recent projects */}
         {projects.length > 0 ? (
