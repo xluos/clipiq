@@ -54,7 +54,8 @@ function build(targetKey) {
   const outPath = path.join(outDir, t.exe);
   console.log(`[build-daemon] ${targetKey} → ${outPath}`);
 
-  execSync(`go build -buildvcs=false -trimpath -ldflags="-s -w" -o "${outPath}" .`, {
+  const ldflags = t.GOOS === "windows" ? "-s -w -H=windowsgui" : "-s -w";
+  execSync(`go build -buildvcs=false -trimpath -ldflags="${ldflags}" -o "${outPath}" .`, {
     cwd: DAEMON_SRC,
     stdio: "inherit",
     env: { ...process.env, GOOS: t.GOOS, GOARCH: t.GOARCH, CGO_ENABLED: "0" },

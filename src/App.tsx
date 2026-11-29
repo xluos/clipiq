@@ -8,6 +8,7 @@ import { YtDlpUpdateToast } from './components/YtDlpUpdateToast';
 import { ConfirmDialogProvider } from './components/ConfirmDialog';
 import { markRouteInteractive } from './product/performance';
 import { useNavigationStore } from './stores/navigation';
+import { useWindowState } from './hooks/useWindowState';
 
 const WorkspaceScreen = lazy(() => import('./screens/WorkspaceScreen').then((module) => ({ default: module.WorkspaceScreen })));
 const ReportScreen = lazy(() => import('./screens/ReportScreen').then((module) => ({ default: module.ReportScreen })));
@@ -36,6 +37,9 @@ function RouteReadyMarker({ routeKey }: { routeKey: string }) {
 
 export default function App() {
   const currentLocation = useNavigationStore((state) => state.currentLocation);
+  const windowState = useWindowState();
+  const showCustomWindowBorder =
+    windowState.platform === 'win32' && !windowState.isMaximized && !windowState.isFullScreen;
   // 用于 AnimatePresence key — module + screen 唯一标识
   const routeKey = currentLocation.module === 'settings' || currentLocation.module === 'diagnostics'
     ? currentLocation.module
@@ -43,8 +47,12 @@ export default function App() {
 
   return (
     <ConfirmDialogProvider>
-      <div className="h-screen w-screen bg-slate-50 dark:bg-[#0A0A0B] text-slate-900 dark:text-slate-200 overflow-hidden font-sans flex flex-col">
-        <TitleBar />
+      <div
+        className={`h-screen w-screen bg-slate-50 dark:bg-[#0A0A0B] text-slate-900 dark:text-slate-200 overflow-hidden font-sans flex flex-col box-border ${
+          showCustomWindowBorder ? 'border border-[#d5d9e2] dark:border-slate-700/90' : ''
+        }`}
+      >
+        <TitleBar windowState={windowState} />
         <div className="flex-1 min-h-0 flex">
           <Sidebar />
           <div className="flex-1 min-w-0 relative">

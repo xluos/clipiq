@@ -241,6 +241,13 @@ const CHANNELS = [
   { ns: "cache", method: "openDir", channel: "cache:openDir", kind: "invoke" },
   { ns: "cache", method: "getPolicy", channel: "cache:getPolicy", kind: "invoke" },
   { ns: "cache", method: "setPolicy", channel: "cache:setPolicy", kind: "invoke" },
+
+  // ── 窗口控制 (ns: window) ──
+  { ns: "window", method: "getState", channel: "window:getState", kind: "invoke" },
+  { ns: "window", method: "minimize", channel: "window:minimize", kind: "invoke" },
+  { ns: "window", method: "toggleMaximize", channel: "window:toggleMaximize", kind: "invoke" },
+  { ns: "window", method: "close", channel: "window:close", kind: "invoke" },
+  { ns: "window", method: "onStateChanged", channel: "window:stateChanged", kind: "event" },
 ];
 
 // 某条目的唯一 key(ns.method 形式),用于 OVERRIDES 命中判断

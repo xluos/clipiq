@@ -1107,8 +1107,21 @@ declare global {
         getPolicy: () => Promise<CachePolicy>;
         setPolicy: (policy: CachePolicy) => Promise<{ ok: true }>;
       };
+      window: {
+        getState: () => Promise<WindowState>;
+        minimize: () => Promise<void>;
+        toggleMaximize: () => Promise<WindowState>;
+        close: () => Promise<void>;
+        onStateChanged: (callback: (state: WindowState) => void) => () => void;
+      };
     };
   }
 }
+
+export type WindowState = {
+  platform: string;
+  isMaximized: boolean;
+  isFullScreen: boolean;
+};
 
 export {};

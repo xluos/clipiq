@@ -98,6 +98,7 @@ const {
   executeGenerateEditPlanV2,
 } = require("./ipc/roughcut-v2-handlers");
 const { registerTierHandlers } = require("./ipc/tier-handlers");
+const { attachWindowStateEvents, registerWindowHandlers } = require("./ipc/window-handlers");
 setLocalLlamaSlotAcquirer((modelKey, opts) => llamaManager.acquire(modelKey, opts));
 const {
   createVideoUnderstandingRepository,
@@ -9039,13 +9040,19 @@ function notifyIfBackground({ title, body, urgency } = {}) {
 
 async function createWindow() {
   const icon = getAppIcon();
+  const isWin = process.platform === "win32";
+  const isMac = process.platform === "darwin";
   const mainWindow = new BrowserWindow({
     width: 1320,
     height: 860,
     minWidth: 1080,
     minHeight: 720,
     title: app.isPackaged ? "ClipIQ · 看懂每一帧的逻辑" : "ClipIQ [DEV] · 看懂每一帧的逻辑",
-    titleBarStyle: "hiddenInset",
+    ...(isMac
+      ? { titleBarStyle: "hiddenInset" }
+      : isWin
+        ? { frame: false, autoHideMenuBar: true, thickFrame: true }
+        : { autoHideMenuBar: true }),
     backgroundColor: "#0F172A",
     icon: icon || undefined,
     webPreferences: {
@@ -9055,7 +9062,13 @@ async function createWindow() {
     },
   });
 
+  if (isWin) {
+    mainWindow.setMenuBarVisibility(false);
+    Menu.setApplicationMenu(null);
+  }
+
   mainWindowRef = mainWindow;
+  attachWindowStateEvents(mainWindow);
 
   // 关窗 = 隐藏到托盘,真退出走 isQuitting 标志(托盘"退出"或 Cmd+Q before-quit 会设)。
   mainWindow.on("close", (event) => {
@@ -9628,6 +9641,10 @@ app.whenReady().then(async () => {
     redactSensitiveValue,
   });
   registerRoughCutV2ProviderHandlers({ ipcMain });
+  registerWindowHandlers({
+    ipcMain,
+    getMainWindow: () => mainWindowRef,
+  });
   registerTierHandlers({
     ipcMain,
     readConfig: () => migrateConfigV1ToV2(readConfig()),

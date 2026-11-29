@@ -243,7 +243,9 @@ async function ensureDaemon() {
   const port = httpPort();
   const child = spawn(binary, ["serve", "--http", `:${port}`], {
     stdio: ["ignore", "pipe", "pipe"],
-    detached: true,
+    // Windows 下 detached:true 会触发 libuv CREATE_NEW_CONSOLE, 覆盖 windowsHide 弹出空终端窗口;
+    // 设为 false 后由 windowsHide 走 CREATE_NO_WINDOW 静默后台运行, 仍可通过 child.unref() 独立存活。
+    detached: process.platform !== "win32",
     windowsHide: true,
   });
 
