@@ -32,3 +32,6 @@ vendor/DouYin_Spider/outputs/
 
 # Local Cloud Gateway dev ledger
 .data/
+
+server/cloud-gateway/dist/
+server/cloud-gateway/.env

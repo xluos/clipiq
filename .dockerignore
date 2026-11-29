@@ -1,0 +1,14 @@
+node_modules
+.git
+release
+dist
+build
+vendor
+test
+docs
+.data
+.mocks
+*.log
+*.mp4
+*.mov
+*.mkv

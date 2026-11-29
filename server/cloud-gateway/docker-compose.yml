@@ -1,0 +1,27 @@
+services:
+  clipiq-cloud-gateway:
+    build:
+      context: ../..
+      dockerfile: server/cloud-gateway/Dockerfile
+    image: clipiq-cloud-gateway:latest
+    container_name: clipiq-cloud-gateway
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      CLIPIQ_GATEWAY_HOST: "0.0.0.0"
+      CLIPIQ_GATEWAY_PORT: "8787"
+      CLIPIQ_GATEWAY_DATA_PATH: "/data/cloud-gateway-ledger.json"
+      CLIPIQ_GATEWAY_DEV_MODE: "${CLIPIQ_GATEWAY_DEV_MODE:-true}"
+      CLIPIQ_GATEWAY_STARTER_CREDITS: "${CLIPIQ_GATEWAY_STARTER_CREDITS:-500}"
+      CLIPIQ_GATEWAY_ADMIN_TOKEN: "${CLIPIQ_GATEWAY_ADMIN_TOKEN:-}"
+      DASHSCOPE_API_KEY: "${DASHSCOPE_API_KEY:-}"
+      DASHSCOPE_BASE_URL: "${DASHSCOPE_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}"
+      OPENAI_RELAY_API_KEY: "${OPENAI_RELAY_API_KEY:-}"
+      OPENAI_RELAY_BASE_URL: "${OPENAI_RELAY_BASE_URL:-https://api.openai.com/v1}"
+    volumes:
+      - clipiq-gateway-data:/data
+
+volumes:
+  clipiq-gateway-data:
+    name: clipiq-gateway-data
