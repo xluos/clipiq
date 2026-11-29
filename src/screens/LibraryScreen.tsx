@@ -10,6 +10,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import type { AppLocation, ExecutionTier, Person, Video, Shot } from "../types";
 import { useConfigStore } from "../stores/config";
 import { StudioTierBar } from "../features/studio/StudioTierBar";
@@ -29,6 +30,8 @@ import {
   Tags,
   X,
   Scissors,
+  ChevronDown,
+  ChevronRight,
 } from "lucide-react";
 import { PeopleManager } from "../components/PeopleManager";
 import {
@@ -804,38 +807,70 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
   const backToList: AppLocation = studioEntry
     ? { module: "studio", screen: "list" }
     : { module: "library", screen: "list" };
+  const allVideos = useVideos().data ?? [];
   const [selectedTier, setSelectedTier] = useState<ExecutionTier>(defaultExecutionTier);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<string>("");
-  const [goal, setGoal] = useState("从全部素材中剪出一条有起承转合、人物与环境兼顾的旅行短片");
+  const [goal, setGoal] = useState("");
   const [directoryPath, setDirectoryPath] = useState("");
   const [directoryFileCount, setDirectoryFileCount] = useState(0);
-  const [inputMode, setInputMode] = useState<"auto" | "advanced">("auto");
-  const [targetDurationSec, setTargetDurationSec] = useState(90);
-  const [canvasMode, setCanvasMode] = useState<"landscape" | "portrait">("landscape");
-  const [variantCount, setVariantCount] = useState<2 | 3>(2);
+  const [directoryEstimatedSec, setDirectoryEstimatedSec] = useState(0);
+  const [directoryDurationMeasured, setDirectoryDurationMeasured] = useState(false);
+  const [stylePreset, setStylePreset] = useState<"freeform" | "vlog" | "talking_head" | "highlight_reel">("freeform");
+  const [durationChoice, setDurationChoice] = useState<string>("auto");
+  const [canvasMode, setCanvasMode] = useState<"auto" | "landscape" | "portrait">("auto");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [variantCount, setVariantCount] = useState<1 | 2 | 3>(1);
+  const [enableCriticLoop, setEnableCriticLoop] = useState(false);
+  const [burnSubtitles, setBurnSubtitles] = useState(false);
   const [autoProgress, setAutoProgress] = useState<AutoRoughCutProgress | null>(null);
 
   useEffect(() => {
     setSelectedTier(defaultExecutionTier);
   }, [defaultExecutionTier]);
 
-  const canvas = canvasMode === "portrait"
-    ? { width: 1080, height: 1920, fps: 25 }
-    : { width: 1920, height: 1080, fps: 25 };
+  const estimateSelectionDuration = (selection: SelectedVideoDirectory) => {
+    const byPath = new Map(
+      allVideos
+        .filter((v) => v.localPath && v.durationSec > 0)
+        .map((v) => [String(v.localPath).replace(/\\/g, "/").toLowerCase(), v.durationSec]),
+    );
+    let knownSec = 0;
+    let unknownCount = 0;
+    for (const file of selection.files) {
+      const hit = byPath.get(String(file.filePath).replace(/\\/g, "/").toLowerCase());
+      if (hit) knownSec += hit;
+      else unknownCount += 1;
+    }
+    setDirectoryFileCount(selection.files.length);
+    setDirectoryEstimatedSec(Math.round(knownSec + unknownCount * 30));
+    setDirectoryDurationMeasured(unknownCount === 0 && knownSec > 0);
+  };
 
   const runAutomaticCut = async (selection: SelectedVideoDirectory) => {
-      setBusy("自动剪片运行中");
+      setBusy("正在生成粗剪方案…");
+      const trimmedGoal = goal.trim();
+      const parsedDuration = durationChoice === "auto" ? undefined : Number(durationChoice);
+      const explicitCanvas =
+        canvasMode === "portrait"
+          ? { width: 1080, height: 1920, fps: 25 }
+          : canvasMode === "landscape"
+            ? { width: 1920, height: 1080, fps: 25 }
+            : undefined;
       const result = await runAutoRoughCutWorkflow(
         window.videoAnalyzer as unknown as AutoRoughCutApi,
         selection,
         {
-          mode: inputMode,
+          mode: trimmedGoal || parsedDuration ? "advanced" : "auto",
+          engine: "v2",
           executionTier: selectedTier,
-          goal,
-          targetDurationSec,
-          canvas,
+          ...(trimmedGoal ? { goal: trimmedGoal } : {}),
+          ...(stylePreset !== "freeform" ? { stylePreset } : {}),
+          ...(parsedDuration ? { targetDurationSec: parsedDuration } : {}),
+          ...(explicitCanvas ? { canvas: explicitCanvas } : {}),
           variantCount,
+          enableCriticLoop,
+          subtitleMode: burnSubtitles ? "burn" : "soft",
           maxRounds: 3,
           targetScore: 85,
         },
@@ -871,7 +906,7 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
       const selection = await window.videoAnalyzer.openVideoDirectory();
       if (selection) {
         setDirectoryPath(selection.directoryPath);
-        setDirectoryFileCount(selection.files.length);
+        estimateSelectionDuration(selection);
       }
       setBusy("");
     } catch (e) {
@@ -891,16 +926,13 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
       setError("请选择素材目录");
       return;
     }
-    if (inputMode === "advanced" && !goal.trim()) {
-      setError("请填写剪辑目标");
-      return;
-    }
     try {
       setBusy("读取素材目录");
       const selection = await window.videoAnalyzer.inspectVideoDirectory(
         directoryPath,
       );
       setDirectoryPath(selection.directoryPath);
+      estimateSelectionDuration(selection);
       await runAutomaticCut(selection);
     } catch (e) {
       setError(automaticCutErrorMessage(e));
@@ -970,12 +1002,12 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
         <div className="max-w-4xl mx-auto px-8 py-10 space-y-6">
           {studioEntry && <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/40 p-6">
             <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 flex items-center justify-center shrink-0">
-                <Sparkles className="w-4 h-4 text-slate-600 dark:text-slate-300" strokeWidth={1.5} />
+              <div className="w-10 h-10 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                <Sparkles className="w-4 h-4" strokeWidth={1.75} />
               </div>
               <div>
-                <h2 className="text-[17px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">从目录自动剪片</h2>
-                <p className="mt-1 text-[12.5px] text-slate-500 dark:text-slate-400">分析全部素材，生成并渲染多个粗剪方案。</p>
+                <h2 className="text-[17px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">从目录自动粗剪</h2>
+                <p className="mt-1 text-[12.5px] text-slate-500 dark:text-slate-400">选择拍摄文件夹，自动理解画面与台词，快速生成可预览、可导出的粗剪成片。</p>
               </div>
             </div>
 
@@ -986,127 +1018,143 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
                   value={directoryPath}
                   onChange={(event) => setDirectoryPath(event.target.value)}
                   disabled={!!busy}
-                  placeholder="输入或选择目录"
+                  placeholder="输入或选择包含视频素材的文件夹"
                   className="min-w-0 flex-1 h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 font-mono text-[12px] text-slate-900 dark:text-slate-100 outline-none focus:border-indigo-500 disabled:opacity-60"
                 />
                 <button
                   type="button"
                   onClick={handlePickDirectory}
                   disabled={!!busy}
-                  className="h-10 px-4 rounded-lg border border-slate-300 dark:border-slate-700 text-[13px] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60"
+                  className="h-10 px-4 rounded-lg border border-slate-300 dark:border-slate-700 text-[13px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-60"
                 >
-                  选择
+                  选择文件夹
                 </button>
               </div>
+              {directoryFileCount > 0 && (
+                <div className="mt-2 flex items-center gap-2 text-[11.5px] font-mono text-slate-500 dark:text-slate-400">
+                  <span>已识别 {directoryFileCount} 条素材</span>
+                  {directoryEstimatedSec > 0 && (
+                    <span>· {directoryDurationMeasured ? "总时长" : "约"} {formatTotalDuration(directoryEstimatedSec)}</span>
+                  )}
+                </div>
+              )}
             </label>
 
-            <div className="mt-5 flex items-center justify-between gap-4">
-              <span className="text-[11.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">剪辑设置</span>
-              <div className="inline-flex rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-1">
-                <button
-                  type="button"
-                  onClick={() => setInputMode("auto")}
-                  disabled={!!busy}
-                  className={`h-7 rounded-md px-3 text-[12.5px] transition-colors disabled:opacity-60 ${
-                    inputMode === "auto"
-                      ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
-                      : "text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
-                  }`}
-                >
-                  自动
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setInputMode("advanced")}
-                  disabled={!!busy}
-                  className={`h-7 rounded-md px-3 text-[12.5px] transition-colors disabled:opacity-60 ${
-                    inputMode === "advanced"
-                      ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
-                      : "text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
-                  }`}
-                >
-                  高级
-                </button>
+            <label className="block mt-5">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[11.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">剪辑想法</span>
+                <span className="text-[11px] text-slate-400 dark:text-slate-500">可选，留空由 AI 自动提炼主题</span>
+              </div>
+              <textarea
+                value={goal}
+                onChange={(event) => setGoal(event.target.value)}
+                disabled={!!busy}
+                rows={2}
+                placeholder="例如：按时间顺序剪一条 2 分钟的轻松旅行 Vlog，保留人物互动和风景转场"
+                className="w-full resize-none rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2.5 text-[13.5px] leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-indigo-500 disabled:opacity-60"
+              />
+            </label>
+
+            <div className="mt-4 grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <span className="block mb-1.5 text-[11px] font-mono tracking-wider text-slate-500 dark:text-slate-400">风格预设</span>
+                <Select value={stylePreset} onValueChange={(v) => setStylePreset(v as typeof stylePreset)} disabled={!!busy}>
+                  <SelectTrigger className="w-full h-9 rounded-lg border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] shadow-none">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="freeform">自由发挥</SelectItem>
+                    <SelectItem value="vlog">叙事 Vlog</SelectItem>
+                    <SelectItem value="talking_head">干货口播</SelectItem>
+                    <SelectItem value="highlight_reel">快节奏集锦</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div>
+                <span className="block mb-1.5 text-[11px] font-mono tracking-wider text-slate-500 dark:text-slate-400">目标时长</span>
+                <Select value={durationChoice} onValueChange={setDurationChoice} disabled={!!busy}>
+                  <SelectTrigger className="w-full h-9 rounded-lg border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] shadow-none">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">自动匹配素材</SelectItem>
+                    <SelectItem value="30">约 30 秒</SelectItem>
+                    <SelectItem value="60">约 1 分钟</SelectItem>
+                    <SelectItem value="90">约 90 秒</SelectItem>
+                    <SelectItem value="180">约 3 分钟</SelectItem>
+                    <SelectItem value="300">约 5 分钟</SelectItem>
+                    <SelectItem value="600">约 10 分钟</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div>
+                <span className="block mb-1.5 text-[11px] font-mono tracking-wider text-slate-500 dark:text-slate-400">成片画幅</span>
+                <Select value={canvasMode} onValueChange={(v) => setCanvasMode(v as typeof canvasMode)} disabled={!!busy}>
+                  <SelectTrigger className="w-full h-9 rounded-lg border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] shadow-none">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">自动匹配素材</SelectItem>
+                    <SelectItem value="landscape">横屏 16:9</SelectItem>
+                    <SelectItem value="portrait">竖屏 9:16</SelectItem>
+                  </SelectContent>
+                </Select>
               </div>
             </div>
 
-            {inputMode === "auto" ? (
-              <div className="mt-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-4 py-3 flex items-center justify-between gap-4">
-                <span className="text-[13px] text-slate-700 dark:text-slate-300">自动确定</span>
-                <span className="text-[11.5px] font-mono text-slate-500 dark:text-slate-400">主题 · 片长 · 画幅 · 方案数</span>
-              </div>
-            ) : (
-              <div className="mt-3 rounded-xl border border-slate-200 dark:border-slate-800 p-4">
-                <label className="block">
-                  <span className="block mb-2 text-[11.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">剪辑目标</span>
-                  <textarea
-                    value={goal}
-                    onChange={(event) => setGoal(event.target.value)}
-                    disabled={!!busy}
-                    rows={3}
-                    className="w-full resize-none rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent px-3 py-2.5 text-[14px] leading-relaxed text-slate-900 dark:text-slate-100 outline-none focus:border-indigo-500 disabled:opacity-60"
-                  />
-                </label>
-
-                <div className="mt-4 grid grid-cols-3 gap-4">
-                  <label>
-                    <span className="block mb-2 text-[11.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">目标时长</span>
-                    <div className="relative">
-                      <input
-                        type="number"
-                        min={15}
-                        step={15}
-                        value={targetDurationSec}
-                        onChange={(event) => setTargetDurationSec(
-                          Math.max(0, Number(event.target.value) || 0),
-                        )}
-                        disabled={!!busy}
-                        className="w-full h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-3 pr-10 font-mono text-[12px] text-slate-900 dark:text-slate-100"
-                      />
-                      <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11.5px] text-slate-500 dark:text-slate-400">秒</span>
-                    </div>
+            <div className="mt-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setAdvancedOpen((v) => !v)}
+                className="w-full flex items-center justify-between px-3.5 py-2.5 text-left hover:bg-slate-100/70 dark:hover:bg-slate-800/40 transition-colors"
+              >
+                <span className="inline-flex items-center gap-1.5 text-[11.5px] font-mono text-slate-600 dark:text-slate-300">
+                  {advancedOpen ? <ChevronDown className="w-3.5 h-3.5" strokeWidth={1.5} /> : <ChevronRight className="w-3.5 h-3.5" strokeWidth={1.5} />}
+                  高级选项
+                </span>
+                <span className="text-[11px] font-mono text-slate-400">
+                  {variantCount > 1 || enableCriticLoop || burnSubtitles
+                    ? [
+                        variantCount > 1 ? `${variantCount} 方案` : null,
+                        enableCriticLoop ? "自动审片" : null,
+                        burnSubtitles ? "烧录字幕" : null,
+                      ].filter(Boolean).join(" · ")
+                    : "单方案极速直出"}
+                </span>
+              </button>
+              {advancedOpen && (
+                <div className="border-t border-slate-200 dark:border-slate-800 px-3.5 py-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="flex items-center justify-between gap-2 rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2">
+                    <span className="text-[12px] text-slate-700 dark:text-slate-300">生成方案数</span>
+                    <Select value={String(variantCount)} onValueChange={(v) => setVariantCount(Number(v) as 1 | 2 | 3)} disabled={!!busy}>
+                      <SelectTrigger size="sm" className="h-7 w-[88px] rounded border-slate-200 dark:border-slate-700 text-[12px] shadow-none">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="1">1 个</SelectItem>
+                        <SelectItem value="2">2 个</SelectItem>
+                        <SelectItem value="3">3 个</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <label className="flex items-center justify-between gap-2 rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 cursor-pointer">
+                    <span className="text-[12px] text-slate-700 dark:text-slate-300">审片自动修订</span>
+                    <Switch size="sm" checked={enableCriticLoop} onCheckedChange={setEnableCriticLoop} disabled={!!busy} />
                   </label>
-                  <label>
-                    <span className="block mb-2 text-[11.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">画幅</span>
-                    <select
-                      value={canvasMode}
-                      onChange={(event) => setCanvasMode(event.target.value as "landscape" | "portrait")}
-                      disabled={!!busy}
-                      className="w-full h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-[13px] text-slate-900 dark:text-slate-100"
-                    >
-                      <option value="landscape">横屏 16:9</option>
-                      <option value="portrait">竖屏 9:16</option>
-                    </select>
-                  </label>
-                  <label>
-                    <span className="block mb-2 text-[11.5px] font-mono tracking-wider text-slate-500 dark:text-slate-400">粗剪方案</span>
-                    <select
-                      value={variantCount}
-                      onChange={(event) => setVariantCount(Number(event.target.value) as 2 | 3)}
-                      disabled={!!busy}
-                      className="w-full h-10 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-[13px] text-slate-900 dark:text-slate-100"
-                    >
-                      <option value={2}>2 个方案</option>
-                      <option value={3}>3 个方案</option>
-                    </select>
+                  <label className="flex items-center justify-between gap-2 rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 cursor-pointer">
+                    <span className="text-[12px] text-slate-700 dark:text-slate-300">预览烧录字幕</span>
+                    <Switch size="sm" checked={burnSubtitles} onCheckedChange={setBurnSubtitles} disabled={!!busy} />
                   </label>
                 </div>
-              </div>
-            )}
+              )}
+            </div>
 
-            <div className="mt-5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <span className="text-[12px] font-medium text-slate-700 dark:text-slate-300">执行档位</span>
-                {directoryFileCount > 0 && (
-                  <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                    {directoryFileCount} 条素材
-                  </span>
-                )}
-              </div>
+            <div className="mt-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <span className="text-[12.5px] font-medium text-slate-700 dark:text-slate-300">执行档位</span>
               <StudioTierBar
                 tier={selectedTier}
                 onTierChange={setSelectedTier}
-                totalDurationSec={directoryFileCount > 0 ? directoryFileCount * 30 : 0}
+                totalDurationSec={directoryEstimatedSec}
                 disabled={!!busy}
               />
             </div>
@@ -1117,7 +1165,7 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
               className="mt-4 w-full h-10 rounded-lg bg-[#4f46e5] hover:bg-[#3730a3] text-white text-[14px] font-medium inline-flex items-center justify-center gap-2 disabled:opacity-60"
             >
               <Folder className="w-4 h-4" strokeWidth={1.5} />
-              {busy || "开始自动剪片"}
+              {busy || "开始自动粗剪"}
             </button>
 
             {autoProgress && (

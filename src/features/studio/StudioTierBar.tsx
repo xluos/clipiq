@@ -67,6 +67,7 @@ type StudioTierBarProps = {
   operation?: "roughcut" | "replan" | "analyze";
   disabled?: boolean;
   compact?: boolean;
+  centered?: boolean;
 };
 
 export function StudioTierBar({
@@ -77,6 +78,7 @@ export function StudioTierBar({
   operation = "roughcut",
   disabled = false,
   compact = false,
+  centered = false,
 }: StudioTierBarProps) {
   const billingMode = useConfigStore((state) => state.billingMode);
   const estimate = useLiveCreditEstimate({
@@ -99,7 +101,7 @@ export function StudioTierBar({
           : "bg-[#eef0ff] text-[#3730a3] dark:bg-indigo-500/15 dark:text-indigo-300";
 
   return (
-    <div className={`flex flex-wrap items-center ${compact ? "gap-2" : "gap-2.5"}`}>
+    <div className={`flex flex-wrap items-center ${centered ? "justify-center" : ""} ${compact ? "gap-2" : "gap-2.5"}`}>
       <div
         role="radiogroup"
         aria-label="执行档位"
@@ -129,21 +131,32 @@ export function StudioTierBar({
         })}
       </div>
 
-      <span
-        data-testid="studio-credit-estimate"
-        title={
-          insufficient && estimate.currentBalance != null
-            ? `余额不足（当前 ${estimate.currentBalance} 积分）`
-            : undefined
-        }
-        className={`inline-flex items-center gap-1 rounded px-2 font-mono text-[11px] whitespace-nowrap ${
-          compact ? "h-6" : "h-7"
-        } ${badgeTone}`}
-      >
-        <span>{badge.primary}</span>
-        {badge.detail && <span className="opacity-80">· {badge.detail}</span>}
-        {insufficient && <span className="opacity-90">· 余额不足</span>}
-      </span>
+      {!(tier !== "local" && billingMode === "managed" && totalDurationSec <= 0 && operation !== "replan") ? (
+        <span
+          data-testid="studio-credit-estimate"
+          title={
+            insufficient && estimate.currentBalance != null
+              ? `余额不足（当前 ${estimate.currentBalance} 积分）`
+              : undefined
+          }
+          className={`inline-flex items-center gap-1 rounded px-2 font-mono text-[11px] whitespace-nowrap ${
+            compact ? "h-6" : "h-7"
+          } ${badgeTone}`}
+        >
+          <span>{badge.primary}</span>
+          {badge.detail && <span className="opacity-80">· {badge.detail}</span>}
+          {insufficient && <span className="opacity-90">· 余额不足</span>}
+        </span>
+      ) : (
+        <span
+          data-testid="studio-credit-estimate"
+          className={`inline-flex items-center rounded px-2 font-mono text-[11px] whitespace-nowrap bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400 ${
+            compact ? "h-6" : "h-7"
+          }`}
+        >
+          {tier === "pro" ? "3 积分/分钟" : "1 积分/分钟"}
+        </span>
+      )}
     </div>
   );
 }

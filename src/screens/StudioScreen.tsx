@@ -51,6 +51,9 @@ import { useConfigStore } from "../stores/config";
 import { invalidateTierRuntimeSnapshot } from "../features/settings/useTierRuntime";
 import { StudioTierBar } from "../features/studio/StudioTierBar";
 import { SessionCard, STUDIO_OUTPUT_KIND_META } from "../features/studio/SessionCard";
+import { StudioExportMenu } from "../features/studio/StudioExportMenu";
+import { AssetPoolSelector } from "../features/studio/AssetPoolSelector";
+import { ReplacementPickerDialog } from "../features/studio/ReplacementPickerDialog";
 import { useAccounts } from "../queries/accounts";
 import { useSessions, useUpsertSession } from "../queries/sessions";
 import { useVideos } from "../queries/videos";
@@ -369,7 +372,7 @@ function StudioWorkflowBar({
   onNext: () => void;
 }) {
   const nextLabel: Record<string, string> = {
-    complete_brief: "填写 Brief",
+    complete_brief: "填写剪辑目标",
     select_assets: "选择素材",
     fix_model: "配置模型",
     generate_plan: "重新生成",
@@ -543,12 +546,17 @@ function StudioEditorScreen() {
   const [scriptReviewBusy, setScriptReviewBusy] = useState(false);
   const [scriptReviewError, setScriptReviewError] = useState("");
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const tasksById = useTaskQueueStore((state) => state.tasksById);
   const goalInputRef = useRef<HTMLTextAreaElement>(null);
   const assetSectionRef = useRef<HTMLDivElement>(null);
   const { readyLocalIds } = useSidecarReadiness();
 
   const assetProjects = useMemo(() => projects.filter((p) => p.videoRole === "asset"), [projects]);
+  const videoById = useMemo(
+    () => new Map(assetProjects.map((video) => [video.id, video])),
+    [assetProjects],
+  );
   const { selectedTotalDurationSec, selectedCachedDurationSec } = useMemo(() => {
     let total = 0;
     let cached = 0;
@@ -787,6 +795,26 @@ function StudioEditorScreen() {
         output: { ...session.output, kind: "draft" },
         updatedAt: new Date().toISOString(),
       });
+      // 生成方案后自动触发快速预览渲染，减少一次手动点击
+      if (window.videoAnalyzer?.renderEditPlanPreview) {
+        const effectiveSubtitleMode = burnPreviewSubtitles ? "burn" : subtitleMode;
+        setRenderingPreview(true);
+        void window.videoAnalyzer
+          .renderEditPlanPreview({
+            planId: activePlan.id,
+            subtitleMode: effectiveSubtitleMode,
+            fastPreview: effectiveSubtitleMode !== "burn",
+          })
+          .then((previewRes) => {
+            setPreview(previewRes.preview);
+          })
+          .catch((err) => {
+            setPreviewError(err instanceof Error ? err.message : String(err));
+          })
+          .finally(() => {
+            setRenderingPreview(false);
+          });
+      }
     } catch (e) {
       setGenError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1298,64 +1326,55 @@ function StudioEditorScreen() {
             {STUDIO_OUTPUT_KIND_META[session.output?.kind ?? "idea"].label}
           </span>
         </div>
-        <div className="flex shrink-0 items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-2">
           {currentPlan?.parentPlanId && (
-            <HeaderIconButton
-              label="撤销上一步"
+            <button
+              type="button"
               onClick={() => applyFeedback({
                 type: "restore_plan",
                 targetPlanId: currentPlan.parentPlanId as string,
               })}
               disabled={Boolean(editingAction)}
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-[12px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45"
             >
-              <Undo2 className="size-3" strokeWidth={1.5} />
-            </HeaderIconButton>
+              <Undo2 className="size-3.5" strokeWidth={1.5} />
+              撤销
+            </button>
           )}
-          <HeaderIconButton
-            label={generating ? "正在生成脚本" : "生成脚本"}
-            onClick={() => regenerateSteps()}
-            disabled={generating}
-          >
-            <RefreshCw className={`size-3 ${generating ? "animate-spin" : ""}`} strokeWidth={1.5} />
-          </HeaderIconButton>
-          <HeaderIconButton
-            label="生成对比"
-            onClick={() => regenerateSteps(3)}
-            disabled={generating}
-          >
-            <Scissors className="size-3" strokeWidth={1.5} />
-          </HeaderIconButton>
-          <HeaderIconButton
-            label={exportingPackage ? "正在导出素材包" : "导出素材包"}
-            onClick={exportPackage}
-            disabled={studioCapabilities.packageExport.state !== "ready" || exportingPackage}
-          >
-            <PackageOpen className="size-3" strokeWidth={1.5} />
-          </HeaderIconButton>
-          <HeaderIconButton
-            label={exportingJianying ? "正在导出剪映草稿" : "导出剪映草稿"}
-            onClick={exportJianyingDraft}
-            disabled={studioCapabilities.jianyingExport.state !== "ready" || exportingJianying}
-          >
-            <FileDown className="size-3" strokeWidth={1.5} />
-          </HeaderIconButton>
-          <div className="xl:hidden">
-            <HeaderIconButton
-              label="打开精修面板"
-              onClick={() => setInspectorOpen(true)}
+          {steps.length > 0 && (
+            <button
+              type="button"
+              onClick={() => regenerateSteps()}
+              disabled={generating}
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-[12px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-45"
             >
-              <PanelRight className="size-3" strokeWidth={1.5} />
-            </HeaderIconButton>
-          </div>
-          <button
-            type="button"
-            onClick={exportVideo}
-            disabled={studioCapabilities.videoExport.state !== "ready" || exportingVideo}
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-indigo-600 px-3 text-[12.5px] text-white hover:bg-indigo-700 disabled:opacity-50"
-          >
-            <Download className="size-3" strokeWidth={1.5} />
-            {exportingVideo ? "导出中…" : "导出成片"}
-          </button>
+              <RefreshCw className={`size-3.5 ${generating ? "animate-spin" : ""}`} strokeWidth={1.5} />
+              {generating ? "生成中…" : "重新生成"}
+            </button>
+          )}
+          {(currentPlan || steps.length > 0) && (
+            <div className="xl:hidden">
+              <button
+                type="button"
+                onClick={() => setInspectorOpen(true)}
+                className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-[12px] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                <PanelRight className="size-3.5" strokeWidth={1.5} />
+                精修
+              </button>
+            </div>
+          )}
+          <StudioExportMenu
+            videoExport={studioCapabilities.videoExport}
+            jianyingExport={studioCapabilities.jianyingExport}
+            packageExport={studioCapabilities.packageExport}
+            exportingVideo={exportingVideo}
+            exportingJianying={exportingJianying}
+            exportingPackage={exportingPackage}
+            onExportVideo={exportVideo}
+            onExportJianying={exportJianyingDraft}
+            onExportPackage={exportPackage}
+          />
         </div>
       </header>
 
@@ -1373,7 +1392,13 @@ function StudioEditorScreen() {
         onNext={runWorkflowNext}
       />
 
-      <div className="relative flex-1 grid min-h-0 grid-cols-[280px_minmax(0,1fr)] xl:grid-cols-[320px_minmax(0,1fr)_280px]">
+      <div
+        className={`relative flex-1 grid min-h-0 ${
+          currentPlan || steps.length > 0
+            ? "grid-cols-[280px_minmax(0,1fr)] xl:grid-cols-[320px_minmax(0,1fr)_280px]"
+            : "grid-cols-[280px_minmax(0,1fr)] xl:grid-cols-[320px_minmax(0,1fr)]"
+        }`}
+      >
         {inspectorOpen && (
           <button
             type="button"
@@ -1547,80 +1572,32 @@ function StudioEditorScreen() {
           <div ref={assetSectionRef} className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500 mt-5 mb-2">
             引用素材池 · {usedAssetIds.length}
           </div>
-          {assetProjects.length === 0 && (
-            <div className="text-[12px] text-slate-500 px-2 py-2.5 border border-dashed border-slate-300 dark:border-slate-700 rounded-md">
-              先在「素材库」里上传素材,这里会出现可引用的素材
-            </div>
-          )}
-          {assetProjects.map((p) => {
-            const active = usedAssetIds.includes(p.id);
-            return (
-              <button
-                key={p.id}
-                onClick={() => {
-                  const next = active ? usedAssetIds.filter((x) => x !== p.id) : [...usedAssetIds, p.id];
-                  setUsedAssetIds(next);
-                  save({ usedAssetIds: next });
-                }}
-                className={`w-full flex gap-2.5 p-1.5 mb-1 rounded-md transition-colors text-left ${
-                  active ? "bg-indigo-50 dark:bg-indigo-950/40" : "bg-white dark:bg-slate-900/60 hover:bg-slate-50 dark:hover:bg-slate-800/40"
-                }`}
-              >
-                <div className="w-12 h-7 rounded bg-slate-300 dark:bg-slate-700 shrink-0 overflow-hidden">
-                  {p.thumbnailUrl && <img src={p.thumbnailUrl} alt={p.title} className="w-full h-full object-cover" />}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="text-[12px] text-slate-900 dark:text-slate-100 truncate">{p.title}</div>
-                  <div className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
-                    {p.shots?.length ?? 0} 镜头 · {formatTimeShort(p.durationSec)}
-                  </div>
-                </div>
-              </button>
-            );
-          })}
+          <AssetPoolSelector
+            assets={assetProjects}
+            selectedIds={usedAssetIds}
+            onChange={(next) => {
+              setUsedAssetIds(next);
+              save({ usedAssetIds: next });
+            }}
+          />
         </aside>
 
         {/* 中栏 推荐输出 */}
         <main className="overflow-y-auto px-7 py-6">
-          <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500 mb-2">推荐输出</div>
+          <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500 mb-2">粗剪方案</div>
           <h2 className="text-[18px] font-semibold tracking-tight text-slate-900 dark:text-slate-100 mb-2">
-            剪辑脚本 {steps.length > 0 ? `· ${steps.length} 个镜头` : "· 尚未生成"}
+            {(() => {
+              const clipTotal = steps.length > 0
+                ? steps.length
+                : (currentVideoTrack?.kind === "video" ? currentVideoTrack.items.length : 0);
+              return clipTotal > 0 ? `粗剪成片 · ${clipTotal} 个镜头` : "剪辑脚本 · 尚未生成";
+            })()}
           </h2>
           <StudioPreflightPanel
             issues={studioWorkflow.issues}
             setupMessage={planningSetupMessage}
             onResolve={resolveWorkflowIssue}
           />
-          {currentPlan && (
-            <section className="mb-4 rounded-lg border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900/60">
-              <div className="text-[10.5px] font-mono tracking-wider text-slate-500">交付兼容性</div>
-              <div className="mt-2 grid grid-cols-2 gap-2 lg:grid-cols-4">
-                {([
-                  ["预览", studioCapabilities.preview],
-                  ["成片", studioCapabilities.videoExport],
-                  ["素材包", studioCapabilities.packageExport],
-                  ["剪映草稿", studioCapabilities.jianyingExport],
-                ] as const).map(([label, capability]) => (
-                  <div
-                    key={label}
-                    title={capability.message}
-                    className={`rounded-md px-2 py-1.5 ${
-                      capability.state === "ready"
-                        ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300"
-                        : capability.state === "blocked"
-                          ? "bg-amber-50 text-amber-700 dark:bg-amber-950/30 dark:text-amber-300"
-                          : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
-                    }`}
-                  >
-                    <div className="text-[10px] font-mono">{label}</div>
-                    <div className="mt-0.5 truncate text-[11.5px]">
-                      {capability.state === "ready" ? "可用" : capability.message}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
-          )}
           {genError && (
             <div className="mb-3 rounded-md border border-amber-200 dark:border-amber-900/50 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-300">
               {genError}
@@ -1695,7 +1672,7 @@ function StudioEditorScreen() {
                         <div className="mt-1 text-[10px] font-mono text-slate-500 dark:text-slate-400">
                           {runVariant.preview ? "可播放" : "渲染失败"}
                           {criticScore != null
-                            ? ` · Critic ${criticScore.toFixed(0)}`
+                            ? ` · 评分 ${criticScore.toFixed(0)}`
                             : ""}
                           {runVariant.rounds > 0
                             ? ` · ${runVariant.rounds} 轮`
@@ -1713,22 +1690,6 @@ function StudioEditorScreen() {
               </div>
             </section>
           )}
-          {currentPlan && (
-            <ScriptReviewPanel
-              state={currentPlan.provenance.scriptReview}
-              busy={scriptReviewBusy}
-              error={scriptReviewError}
-              onReview={() => reviewScript(false)}
-              onFinalize={() => reviewScript(true)}
-            />
-          )}
-          {currentPlan?.provenance.materialAudit && (
-            <MaterialAuditPanel
-              audit={currentPlan.provenance.materialAudit}
-              assetTitle={(videoId) =>
-                assetProjects.find((asset) => asset.id === videoId)?.title || videoId}
-            />
-          )}
           {session.currentEditPlanId && (
             <section className="mb-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/40 overflow-hidden">
               {preview ? (
@@ -1736,24 +1697,27 @@ function StudioEditorScreen() {
                   key={preview.mediaUrl}
                   preload="metadata"
                   sourceUrl={preview.mediaUrl}
-                  title="低清代理预览"
+                  title="成片预览"
                   controllerClassName="h-[360px] w-full"
                 />
               ) : (
-                <div className="h-[320px] flex items-center justify-center bg-slate-100 dark:bg-slate-950">
+                <div className="h-[300px] flex flex-col items-center justify-center gap-2 bg-slate-100 dark:bg-slate-950 text-slate-500 dark:text-slate-400">
                   <Play className="w-7 h-7 text-slate-400" strokeWidth={1.5} />
+                  <span className="text-[12.5px]">
+                    {renderingPreview ? "正在快速渲染成片预览…" : "点击右侧按钮生成可播放预览"}
+                  </span>
                 </div>
               )}
               <div className="px-3.5 py-3 border-t border-slate-200 dark:border-slate-800">
                 <div className="flex items-center gap-2">
                   <div className="min-w-0 flex-1">
                     <div className="text-[12.5px] font-medium text-slate-900 dark:text-slate-100">
-                      {preview ? "低清代理预览" : "代理预览尚未生成"}
+                      {preview ? "成片预览" : renderingPreview ? "正在生成成片预览…" : "成片预览未生成"}
                     </div>
                     <div className="mt-0.5 text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
                       {preview
-                        ? `${preview.width}×${preview.height} · ${preview.fps} fps · 缓存命中 ${preview.cacheHits}`
-                        : "H.264 · AAC · 720p"}
+                        ? `${preview.width}×${preview.height} · ${preview.fps} fps`
+                        : "生成后可直接播放核对画面与节奏"}
                     </div>
                   </div>
                   <Select
@@ -1772,9 +1736,9 @@ function StudioEditorScreen() {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent align="end">
-                      <SelectItem value="soft">软字幕</SelectItem>
+                      <SelectItem value="soft">显示字幕</SelectItem>
                       <SelectItem value="burn">烧录字幕</SelectItem>
-                      <SelectItem value="none">无字幕</SelectItem>
+                      <SelectItem value="none">隐藏字幕</SelectItem>
                     </SelectContent>
                   </Select>
                   {previewTask?.status === "running" || previewTask?.status === "queued" ? (
@@ -1792,7 +1756,7 @@ function StudioEditorScreen() {
                       className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-[12px]"
                     >
                       <Play className="w-3 h-3" strokeWidth={1.5} />
-                      {preview ? "重新生成" : "生成预览"}
+                      {preview ? "刷新预览" : "生成预览"}
                     </button>
                   )}
                 </div>
@@ -1822,66 +1786,100 @@ function StudioEditorScreen() {
               </div>
             </section>
           )}
-          {evidenceQuality && (
-            <section className="mb-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 p-3">
-              <div className="flex items-center justify-between gap-3">
-                <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500">
-                  分析证据
-                </div>
-                <span className={`text-[10.5px] font-mono ${
-                  evidenceQuality.planning.readiness === "ready"
-                    ? "text-emerald-700 dark:text-emerald-300"
-                    : evidenceQuality.planning.readiness === "blocked"
-                      ? "text-rose-700 dark:text-rose-300"
-                      : "text-amber-700 dark:text-amber-300"
-                }`}>
-                  {evidenceQuality.planning.readiness === "ready"
-                    ? "可用"
-                    : evidenceQuality.planning.readiness === "blocked"
-                      ? "不可用"
-                      : "部分可用"}
+          {(currentPlan || evidenceQuality) && (
+            <div className="mb-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/50 overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setDiagnosticsOpen((v) => !v)}
+                className="w-full flex items-center justify-between px-3.5 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+              >
+                <span className="inline-flex items-center gap-1.5 text-[11.5px] font-mono text-slate-600 dark:text-slate-300">
+                  {diagnosticsOpen ? <ChevronDown className="size-3.5" strokeWidth={1.5} /> : <ChevronRight className="size-3.5" strokeWidth={1.5} />}
+                  复审报告与素材分析详情
+                  {currentPlan?.provenance.scriptReview?.review?.overallScore != null && (
+                    <span className="ml-1 rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10.5px] text-slate-600 dark:text-slate-300">
+                      评分 {currentPlan.provenance.scriptReview.review.overallScore.toFixed(1)}
+                    </span>
+                  )}
                 </span>
-              </div>
-              <div className="mt-2 grid grid-cols-4 gap-2">
-                {[
-                  ["语义", evidenceQuality.semantic.capability === "segment"
-                    ? `分段 ${Math.round(evidenceQuality.semantic.segmentCoverageRatio * 100)}%`
-                    : evidenceQuality.semantic.capability === "none"
-                      ? "无"
-                      : `镜头 ${Math.round(evidenceQuality.semantic.coverageRatio * 100)}%`],
-                  ["字幕", evidenceQuality.transcript.capability === "word"
-                    ? "逐字"
-                    : evidenceQuality.transcript.capability === "segment"
-                      ? "分段"
-                      : "无"],
-                  ["人物", evidenceQuality.identity.capability === "cross_video"
-                    ? `跨素材 ${evidenceQuality.identity.crossVideoPersonCount}`
-                    : evidenceQuality.identity.capability === "tracking"
-                      ? "单素材轨迹"
-                      : "无"],
-                  ["说话人", evidenceQuality.speakers.capability === "linked"
-                    ? "已关联人物"
-                    : evidenceQuality.speakers.capability === "diarized"
-                      ? "已分离"
-                      : "无"],
-                ].map(([label, value]) => (
-                  <div key={label} className="rounded-md bg-slate-50 dark:bg-slate-800/60 px-2 py-1.5">
-                    <div className="text-[10px] text-slate-500">{label}</div>
-                    <div className="mt-0.5 text-[11.5px] font-mono text-slate-800 dark:text-slate-200">
-                      {value}
-                    </div>
-                  </div>
-                ))}
-              </div>
-              {evidenceQuality.planning.issues.slice(0, 3).map((issue) => (
-                <div
-                  key={issue.code}
-                  className="mt-1.5 text-[11px] text-slate-600 dark:text-slate-400"
-                >
-                  {issue.message}
+                <span className="text-[11px] font-mono text-slate-400">
+                  {diagnosticsOpen ? "收起" : "展开查看"}
+                </span>
+              </button>
+              {diagnosticsOpen && (
+                <div className="border-t border-slate-200 dark:border-slate-800 p-3 space-y-3">
+                  {currentPlan && (
+                    <ScriptReviewPanel
+                      state={currentPlan.provenance.scriptReview}
+                      busy={scriptReviewBusy}
+                      error={scriptReviewError}
+                      onReview={() => reviewScript(false)}
+                      onFinalize={() => reviewScript(true)}
+                    />
+                  )}
+                  {currentPlan?.provenance.materialAudit && (
+                    <MaterialAuditPanel
+                      audit={currentPlan.provenance.materialAudit}
+                      assetTitle={(videoId) =>
+                        assetProjects.find((asset) => asset.id === videoId)?.title || videoId}
+                    />
+                  )}
+                  {evidenceQuality && (
+                    <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/60 p-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500">
+                          素材理解覆盖
+                        </div>
+                        <span className={`text-[10.5px] font-mono ${
+                          evidenceQuality.planning.readiness === "ready"
+                            ? "text-emerald-700 dark:text-emerald-300"
+                            : evidenceQuality.planning.readiness === "blocked"
+                              ? "text-rose-700 dark:text-rose-300"
+                              : "text-amber-700 dark:text-amber-300"
+                        }`}>
+                          {evidenceQuality.planning.readiness === "ready"
+                            ? "完整"
+                            : evidenceQuality.planning.readiness === "blocked"
+                              ? "不完整"
+                              : "部分可用"}
+                        </span>
+                      </div>
+                      <div className="mt-2 grid grid-cols-4 gap-2">
+                        {[
+                          ["画面理解", evidenceQuality.semantic.capability === "segment"
+                            ? `分段 ${Math.round(evidenceQuality.semantic.segmentCoverageRatio * 100)}%`
+                            : evidenceQuality.semantic.capability === "none"
+                              ? "无"
+                              : `镜头 ${Math.round(evidenceQuality.semantic.coverageRatio * 100)}%`],
+                          ["字幕识别", evidenceQuality.transcript.capability === "word"
+                            ? "逐字"
+                            : evidenceQuality.transcript.capability === "segment"
+                              ? "分段"
+                              : "无"],
+                          ["人物识别", evidenceQuality.identity.capability === "cross_video"
+                            ? `跨素材 ${evidenceQuality.identity.crossVideoPersonCount}`
+                            : evidenceQuality.identity.capability === "tracking"
+                              ? "单素材"
+                              : "未开启"],
+                          ["说话人", evidenceQuality.speakers.capability === "linked"
+                            ? "已关联"
+                            : evidenceQuality.speakers.capability === "diarized"
+                              ? "已分离"
+                              : "未开启"],
+                        ].map(([label, value]) => (
+                          <div key={label} className="rounded-md bg-white dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/60 px-2 py-1.5">
+                            <div className="text-[10px] text-slate-500">{label}</div>
+                            <div className="mt-0.5 text-[11.5px] font-mono text-slate-800 dark:text-slate-200">
+                              {value}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  )}
                 </div>
-              ))}
-            </section>
+              )}
+            </div>
           )}
           {editError && (
             <div className="mb-3 rounded-md border border-amber-200 dark:border-amber-900/50 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-300">
@@ -1954,6 +1952,7 @@ function StudioEditorScreen() {
               <div className="mt-5 flex justify-center">
                 <StudioTierBar
                   compact
+                  centered
                   tier={selectedTier}
                   onTierChange={setSelectedTier}
                   totalDurationSec={selectedTotalDurationSec}
@@ -2201,55 +2200,30 @@ function StudioEditorScreen() {
                             })}
                           />
                         )}
-                        {replacingClipId === currentVideoTrack.items[i].id && (
-                          <div className="basis-full mt-1 flex items-center gap-1.5">
-                            <select
-                              defaultValue=""
-                              disabled={Boolean(editingAction)}
-                              onChange={(event) => {
-                                if (!event.target.value) return;
-                                applyFeedback({
-                                  type: "replace_clip",
-                                  clipId: currentVideoTrack.items[i].id,
-                                  replacementCandidateId: event.target.value,
-                                  intent: "用户替换镜头",
-                                });
-                              }}
-                              className="h-8 flex-1 min-w-0 px-2 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-[12px] text-slate-700 dark:text-slate-200"
-                            >
-                              <option value="">
-                                {editingAction === "load_replacements"
-                                  ? "加载候选中…"
-                                  : (replacementCandidates[currentVideoTrack.items[i].id]?.length || 0) > 0
-                                    ? "选择候选片段"
-                                    : "没有未使用的候选片段"}
-                              </option>
-                              {(replacementCandidates[currentVideoTrack.items[i].id] || [])
-                                .map((candidate) => (
-                                  <option
-                                    key={candidate.candidateId}
-                                    value={candidate.candidateId}
-                                  >
-                                    {candidate.description || candidate.subtitle || candidate.shotId}
-                                    {" · "}
-                                    {(candidate.startUs / 1_000_000).toFixed(1)}-
-                                    {(candidate.endUs / 1_000_000).toFixed(1)}s
-                                  </option>
-                                ))}
-                            </select>
-                            <button
-                              onClick={() => setReplacingClipId("")}
-                              className="h-8 px-2 rounded-md border border-slate-300 dark:border-slate-700 text-[11.5px] text-slate-600 dark:text-slate-300"
-                            >
-                              取消
-                            </button>
-                          </div>
-                        )}
                       </div>
                     )}
                   </li>
                 ))}
               </ol>
+
+              <ReplacementPickerDialog
+                open={Boolean(replacingClipId)}
+                loading={editingAction === "load_replacements"}
+                disabled={Boolean(editingAction)}
+                candidates={replacingClipId ? (replacementCandidates[replacingClipId] || []) : []}
+                videoById={videoById}
+                onClose={() => setReplacingClipId("")}
+                onSelect={(candidateId) => {
+                  const targetClipId = replacingClipId;
+                  setReplacingClipId("");
+                  applyFeedback({
+                    type: "replace_clip",
+                    clipId: targetClipId,
+                    replacementCandidateId: candidateId,
+                    intent: "用户替换镜头",
+                  });
+                }}
+              />
 
               <div className="flex gap-2.5 mt-5">
                 <button
@@ -2264,7 +2238,8 @@ function StudioEditorScreen() {
           )}
         </main>
 
-        {/* 右栏 精修面板：宽屏常驻，窄屏作为可收起 Inspector。 */}
+        {/* 右栏 精修面板：生成方案后才展示，避免未生成前白占空间。 */}
+        {(currentPlan || steps.length > 0) && (
         <aside className={`${inspectorOpen ? "absolute inset-y-0 right-0 z-40 block w-[300px]" : "hidden"} overflow-y-auto border-l border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900 xl:static xl:block xl:w-auto xl:bg-white xl:dark:bg-slate-900/30`}>
           <div className="mb-2 flex items-center gap-2">
             <div className="min-w-0 flex-1 text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500">精修面板</div>
@@ -2318,9 +2293,6 @@ function StudioEditorScreen() {
                   <div className="mt-2 rounded-md bg-slate-50 dark:bg-slate-950/70 px-2 py-1.5">
                     <div className="truncate text-[12px] font-mono text-slate-900 dark:text-slate-100">
                       {currentPlan.color.lut.name}
-                    </div>
-                    <div className="mt-0.5 text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
-                      3D CUBE · {currentPlan.color.lut.size}³
                     </div>
                   </div>
                   <div className="mt-2 flex items-center gap-1.5">
@@ -2501,6 +2473,7 @@ function StudioEditorScreen() {
             </div>
           )}
         </aside>
+        )}
       </div>
     </div>
   );

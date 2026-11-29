@@ -67,7 +67,7 @@ export function deriveStudioWorkflow(input: {
   const canGenerate = issues.length === 0;
   const stageReady = [briefReady, assetsReady, input.hasPlan, input.hasExport];
   const firstIncomplete = stageReady.findIndex((ready) => !ready);
-  const labels = ["Brief", "素材", "方案", "精修与导出"] as const;
+  const labels = ["剪辑目标", "素材", "方案", "精修与导出"] as const;
   const ids = ["brief", "assets", "plan", "finish"] as const;
   const stages = ids.map((id, index): StudioWorkflowStage => {
     if (stageReady[index]) return { id, index: index + 1, label: labels[index], status: "complete" };
