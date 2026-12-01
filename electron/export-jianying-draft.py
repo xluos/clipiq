@@ -379,12 +379,24 @@ def add_audio_tracks(
     return count
 
 
+def resolve_free_font(candidates: list[str]) -> Any:
+    font_cls = getattr(draft, "FontType", None)
+    if font_cls is None:
+        return None
+    for name in candidates:
+        attr = getattr(font_cls, name, None)
+        if attr is not None and not getattr(getattr(attr, "value", None), "is_vip", False):
+            return attr
+    return None
+
+
 def add_caption_tracks(
     script: draft.ScriptFile,
     plan: dict[str, Any],
     track_names: dict[str, list[str]],
 ) -> int:
     count = 0
+    caption_font = resolve_free_font(["抖音美好体", "HarmonyOS_Sans_SC_Medium", "SourceHanSansCN_Medium"])
     for track in plan.get("tracks", []):
         if track.get("kind") != "caption":
             continue
@@ -400,20 +412,21 @@ def add_caption_tracks(
             segment = draft.TextSegment(
                 text,
                 draft.Timerange(start, duration),
+                font=caption_font,
                 style=draft.TextStyle(
-                    size=7.2,
+                    size=7.0,
                     color=(1.0, 1.0, 1.0),
                     align=1,
                     auto_wrapping=True,
                     max_line_width=0.78,
                 ),
                 clip_settings=draft.ClipSettings(transform_y=-0.78),
-                border=draft.TextBorder(color=(0.0, 0.0, 0.0), width=36),
+                border=draft.TextBorder(color=(0.06, 0.06, 0.08), width=34),
                 shadow=draft.TextShadow(
-                    alpha=0.5,
+                    alpha=0.45,
                     color=(0.0, 0.0, 0.0),
-                    diffuse=18,
-                    distance=4,
+                    diffuse=16,
+                    distance=3,
                 ),
             )
             script.add_segment(segment, track_name)
@@ -430,47 +443,102 @@ def build_styled_text_overlay(
     preset = str(item.get("textStylePreset") or "").strip()
     settings = overlay_clip_settings(item.get("transform"))
 
-    if preset == "hero_title":
-        seg = draft.TextSegment(
-            text,
-            draft.Timerange(start, duration),
-            style=draft.TextStyle(
-                size=12.5,
-                bold=True,
-                color=(1.0, 0.98, 0.94),
-                align=1,
-            ),
-            clip_settings=settings,
-            border=draft.TextBorder(color=(0.08, 0.08, 0.1), width=42),
-            shadow=draft.TextShadow(alpha=0.65, color=(0.0, 0.0, 0.0), diffuse=24, distance=6),
-        )
-    elif preset == "chapter_capsule":
-        bg_kwargs: dict[str, Any] = {"color": "#14151A", "alpha": 0.78, "round_radius": 0.25}
+    if preset == "chapter_capsule":
+        font = resolve_free_font(["得意黑", "HarmonyOS_Sans_SC_Bold", "优设标题圆"])
+        bg_kwargs: dict[str, Any] = {"color": "#16181D", "alpha": 0.56, "round_radius": 0.35}
         bg = draft.TextBackground(**bg_kwargs) if hasattr(draft, "TextBackground") else None
         seg = draft.TextSegment(
             text,
             draft.Timerange(start, duration),
+            font=font,
             style=draft.TextStyle(
-                size=6.8,
+                size=6.2,
                 bold=True,
-                color=(0.98, 0.98, 1.0),
+                color=(0.98, 0.98, 0.99),
                 align=0,
             ),
             clip_settings=settings,
             background=bg,
         )
-    else:
+    elif preset == "punch_handwriting":
+        font = resolve_free_font(["飒爽手写", "默陌手写", "仓耳小丸子"])
         seg = draft.TextSegment(
             text,
             draft.Timerange(start, duration),
+            font=font,
             style=draft.TextStyle(
-                size=9.5,
+                size=9.6,
                 bold=True,
-                color=(1.0, 0.95, 0.35) if preset == "punch_word" else (1.0, 1.0, 1.0),
+                color=(1.0, 0.94, 0.42),
                 align=1,
             ),
             clip_settings=settings,
-            border=draft.TextBorder(color=(0.06, 0.06, 0.08), width=38),
+            border=draft.TextBorder(color=(0.16, 0.10, 0.08), width=42),
+            shadow=draft.TextShadow(alpha=0.55, color=(0.0, 0.0, 0.0), diffuse=18, distance=5),
+        )
+    elif preset == "punch_bold_pop":
+        font = resolve_free_font(["抖音美好体", "优设标题黑", "站酷酷黑体"])
+        seg = draft.TextSegment(
+            text,
+            draft.Timerange(start, duration),
+            font=font,
+            style=draft.TextStyle(
+                size=9.2,
+                bold=True,
+                color=(1.0, 0.99, 0.96),
+                align=1,
+            ),
+            clip_settings=settings,
+            border=draft.TextBorder(color=(0.90, 0.34, 0.24), width=44),
+            shadow=draft.TextShadow(alpha=0.50, color=(0.12, 0.04, 0.03), diffuse=20, distance=5),
+        )
+    elif preset == "punch_editorial":
+        font = resolve_free_font(["LXGWWenKai_Bold", "思源粗宋", "SourceHanSerifCN_Bold"])
+        seg = draft.TextSegment(
+            text,
+            draft.Timerange(start, duration),
+            font=font,
+            style=draft.TextStyle(
+                size=8.8,
+                bold=True,
+                color=(0.99, 0.98, 0.94),
+                align=1,
+            ),
+            clip_settings=settings,
+            border=draft.TextBorder(color=(0.10, 0.11, 0.14), width=32),
+            shadow=draft.TextShadow(alpha=0.60, color=(0.0, 0.0, 0.0), diffuse=22, distance=4),
+        )
+    elif preset == "punch_mint":
+        font = resolve_free_font(["站酷仓耳渔阳体_W04", "优设标题圆", "抖音美好体"])
+        seg = draft.TextSegment(
+            text,
+            draft.Timerange(start, duration),
+            font=font,
+            style=draft.TextStyle(
+                size=8.8,
+                bold=True,
+                color=(0.74, 0.98, 0.90),
+                align=1,
+            ),
+            clip_settings=settings,
+            border=draft.TextBorder(color=(0.08, 0.18, 0.20), width=40),
+            shadow=draft.TextShadow(alpha=0.50, color=(0.0, 0.0, 0.0), diffuse=18, distance=4),
+        )
+    else:
+        font = resolve_free_font(["抖音美好体", "HarmonyOS_Sans_SC_Bold"])
+        seg = draft.TextSegment(
+            text,
+            draft.Timerange(start, duration),
+            font=font,
+            style=draft.TextStyle(
+                size=8.8,
+                bold=True,
+                color=(1.0, 0.96, 0.62),
+                align=1,
+            ),
+            clip_settings=settings,
+            border=draft.TextBorder(color=(0.08, 0.08, 0.10), width=38),
+            shadow=draft.TextShadow(alpha=0.50, color=(0.0, 0.0, 0.0), diffuse=18, distance=4),
         )
 
     intro_name = str(item.get("jianyingIntro") or "").strip()
@@ -479,9 +547,16 @@ def build_styled_text_overlay(
             seg.add_animation(getattr(draft.TextIntro, intro_name))
         except Exception:
             pass
-    elif hasattr(draft, "TextIntro") and hasattr(draft.TextIntro, "渐显"):
+    elif hasattr(draft, "TextIntro") and hasattr(draft.TextIntro, "弹入"):
         try:
-            seg.add_animation(draft.TextIntro.渐显)
+            seg.add_animation(draft.TextIntro.弹入)
+        except Exception:
+            pass
+
+    outro_name = str(item.get("jianyingOutro") or "").strip()
+    if outro_name and hasattr(draft, "TextOutro") and hasattr(draft.TextOutro, outro_name):
+        try:
+            seg.add_animation(getattr(draft.TextOutro, outro_name))
         except Exception:
             pass
     return seg

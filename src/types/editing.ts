@@ -484,7 +484,16 @@ export type OverlayItem = {
   assetPath?: string;
   resourceKey?: string;
   text?: string;
-  textStylePreset?: "hero_title" | "chapter_capsule" | "vlog_note" | "punch_word";
+  textStylePreset?:
+    | "hero_title"
+    | "chapter_capsule"
+    | "vlog_note"
+    | "punch_word"
+    | "punch_handwriting"
+    | "punch_bold_pop"
+    | "punch_editorial"
+    | "punch_mint"
+    | (string & {});
   jianyingIntro?: string;
   jianyingOutro?: string;
   anchorClipId?: string;

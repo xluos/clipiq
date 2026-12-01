@@ -81,7 +81,7 @@ const PACKAGING_OPTIONS: ReadonlyArray<{
 }> = [
   { value: "minimal", label: "克制素剪", fact: "仅保留切点与基础叠化" },
   { value: "standard", label: "标准包装", fact: "章节胶囊 · 跳切放大 · 微运镜" },
-  { value: "rich", label: "网感丰富", fact: "开场花字 · 空镜覆盖 · 多样转场" },
+  { value: "rich", label: "网感丰富", fact: "个性花字 · 空镜覆盖 · 多样转场" },
 ];
 
 export const DynamicDurationSliderCard: FunctionComponent<{

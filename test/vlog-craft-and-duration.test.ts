@@ -362,6 +362,7 @@ describe("方法论编译与多碎片 Vlog 剪辑技法引擎", () => {
             startSec: 6.0,
             endSec: 9.2,
             intent: "午后街景收尾余韵",
+            overlayPunch: "出炉太香了",
             transition: "film_burn",
           },
         ],
@@ -431,8 +432,9 @@ describe("方法论编译与多碎片 Vlog 剪辑技法引擎", () => {
     expect((musicClips[0].ducking?.duckWindowsUs?.length ?? 0)).toBeGreaterThanOrEqual(1);
     expect((musicClips[0].volumeKeyframes?.length ?? 0)).toBeGreaterThanOrEqual(2);
 
-    // Hero / Capsule / Punch overlays compiled
+    // Capsule + diversified Punch overlays compiled (and no poetic hero_title!)
     expect(overlayTrack.items.length).toBeGreaterThanOrEqual(2);
+    expect(overlayTrack.items.every((o) => o.textStylePreset !== "hero_title")).toBe(true);
 
     // Verify FFmpeg proxy args reflect punch_in crop, rich xfade, B-roll overlay, and speech ducking
     const spec = {
@@ -550,7 +552,7 @@ describe("方法论编译与多碎片 Vlog 剪辑技法引擎", () => {
             endSec: 2.7,
             intent: "开场镜头",
             technique: "cold_open",
-            overlayTitle: "周末漫游记",
+            overlayPunch: "出发逛湖",
             transition: "cut",
           },
           {

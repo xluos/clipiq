@@ -515,90 +515,120 @@ export function enrichCompiledPlanWithCraft(input: {
     }
   }
 
-  // 3a. Compile Overlays (Hero Title + Chapter Capsules + Punch Words)
+  // 3a. Compile Overlays (Sparse Location/Time Capsules + Diversified Reaction Flower Texts — NO poetic Hero Title)
   const overlays: OverlayItem[] = [];
   const seenChapters = new Set<string>();
   const chapterById = new Map(
     (input.storyStructure?.chapters || []).map((ch, idx) => [ch.chapterId, { ch, idx }]),
   );
+  const captionTrack = plan.tracks.find((t) => t.kind === "caption");
+  const existingCues = captionTrack?.kind === "caption" ? captionTrack.items : [];
+
+  const maxCapsules = packaging === "minimal" ? 0 : packaging === "rich" ? 5 : 4;
+  const maxPunches = packaging === "minimal" ? 0 : packaging === "rich" ? 4 : 2;
+  const minCapsuleGapUs = packaging === "rich" ? 12_000_000 : 15_000_000;
+  const minPunchGapUs = packaging === "rich" ? 14_000_000 : 18_000_000;
+
+  let capsuleCount = 0;
+  let punchCount = 0;
+  let lastCapsuleEndUs = -30_000_000;
+  let lastPunchEndUs = -30_000_000;
+
+  const PUNCH_STYLE_VARIANTS: ReadonlyArray<{
+    preset: string;
+    x: number;
+    y: number;
+    rotationDeg: number;
+    intro: string;
+    outro: string;
+  }> = [
+    { preset: "punch_handwriting", x: 0.73, y: 0.22, rotationDeg: -3.5, intro: "弹入", outro: "弹出" },
+    { preset: "punch_bold_pop", x: 0.28, y: 0.24, rotationDeg: 2.5, intro: "弹性伸缩", outro: "向上溶解" },
+    { preset: "punch_editorial", x: 0.50, y: 0.17, rotationDeg: 0, intro: "向上露出", outro: "向下擦除" },
+    { preset: "punch_mint", x: 0.71, y: 0.28, rotationDeg: -2.0, intro: "右上弹入", outro: "右上弹出" },
+  ];
 
   for (let i = 0; i < compiledClips.length; i++) {
     const clip = compiledClips[i];
     const guarded = input.guardedClips[i];
     if (!guarded) continue;
     const clipRenderDurUs = Math.round((clip.sourceOutUs - clip.sourceInUs) / clip.speed);
-    if (clipRenderDurUs < 600_000) continue;
+    if (clipRenderDurUs < 900_000) continue;
 
-    // Opening title on clip 0
-    if (i === 0 && packaging !== "minimal") {
-      const heroText = sanitizeOverlayText(
-        guarded.overlayTitle || input.storyStructure?.openingTitle,
-        18,
-      );
-      if (heroText) {
-        try {
-          const item = createTemplateOverlay({
-            id: `${plan.id}-ov-hero`,
-            templateKey: OVERLAY_TEMPLATE_KEYS.punch,
-            anchorClip: clip,
-            text: heroText,
-          });
-          item.textStylePreset = "hero_title";
-          item.jianyingIntro = "轻微放大";
-          item.transform.y = 0.22;
-          item.transform.rotationDeg = 0;
-          overlays.push(item);
-          continue;
-        } catch {
-          // Ignore if clip too short
-        }
+    // Chapter location/time corner note on explicit overlayCapsule or first clip of a new chapter
+    const chInfo = guarded.chapterId ? chapterById.get(guarded.chapterId) : undefined;
+    const isNewChapter = Boolean(guarded.chapterId && !seenChapters.has(guarded.chapterId));
+    if (guarded.chapterId) seenChapters.add(guarded.chapterId);
+    const rawCapsule =
+      guarded.overlayCapsule ||
+      (isNewChapter ? chInfo?.ch.capsuleLabel || "" : "");
+    const capsuleText = sanitizeOverlayText(rawCapsule, 16);
+    const isTeaserSlogan = /预告|开场|先看|悬念/.test(capsuleText);
+    if (
+      capsuleCount < maxCapsules &&
+      capsuleText &&
+      !isTeaserSlogan &&
+      i > 0 &&
+      clip.timelineInUs - lastCapsuleEndUs >= minCapsuleGapUs
+    ) {
+      try {
+        const item = createTemplateOverlay({
+          id: `${plan.id}-ov-cap-${i + 1}`,
+          templateKey: OVERLAY_TEMPLATE_KEYS.note,
+          anchorClip: clip,
+          text: capsuleText,
+        });
+        item.textStylePreset = "chapter_capsule";
+        item.jianyingIntro = "向右缓入";
+        item.jianyingOutro = "向左缓出";
+        item.transform.x = 0.08;
+        item.transform.y = 0.09;
+        item.transform.rotationDeg = 0;
+        overlays.push(item);
+        capsuleCount += 1;
+        lastCapsuleEndUs = item.endUs;
+        continue;
+      } catch {
+        // Ignore
       }
     }
 
-    // Chapter capsule on first clip of a new chapter
-    if (packaging !== "minimal" && guarded.chapterId && !seenChapters.has(guarded.chapterId)) {
-      seenChapters.add(guarded.chapterId);
-      const chInfo = chapterById.get(guarded.chapterId);
-      const rawCapsule =
-        guarded.overlayCapsule ||
-        chInfo?.ch.capsuleLabel ||
-        (chInfo && (input.storyStructure?.chapters.length || 0) >= 2
-          ? `0${chInfo.idx + 1} · ${chInfo.ch.title}`
-          : "");
-      const capsuleText = sanitizeOverlayText(rawCapsule, 24);
-      if (capsuleText && i > 0) {
+    // Sparse reaction flower text — only when no dialogue subtitle overlaps this window
+    const punchText = sanitizeOverlayText(guarded.overlayPunch, 12);
+    if (
+      punchText &&
+      punchCount < maxPunches &&
+      clip.timelineInUs - lastPunchEndUs >= minPunchGapUs
+    ) {
+      const checkStartUs = clip.timelineInUs + Math.min(450_000, Math.floor(clipRenderDurUs / 3));
+      const windowEndUs = Math.min(
+        clip.timelineInUs + clipRenderDurUs,
+        clip.timelineInUs + 1_800_000,
+      );
+      const overlapsCaption = existingCues.some(
+        (cue) => cue.startUs < windowEndUs && cue.endUs > checkStartUs,
+      );
+      if (!overlapsCaption) {
         try {
+          const variant = PUNCH_STYLE_VARIANTS[punchCount % PUNCH_STYLE_VARIANTS.length];
           const item = createTemplateOverlay({
-            id: `${plan.id}-ov-cap-${i + 1}`,
-            templateKey: OVERLAY_TEMPLATE_KEYS.note,
+            id: `${plan.id}-ov-punch-${i + 1}`,
+            templateKey: OVERLAY_TEMPLATE_KEYS.punch,
             anchorClip: clip,
-            text: capsuleText,
+            text: punchText,
           });
-          item.textStylePreset = "chapter_capsule";
-          item.jianyingIntro = "向右滑动";
+          item.textStylePreset = variant.preset;
+          item.jianyingIntro = variant.intro;
+          item.jianyingOutro = variant.outro;
+          item.transform.x = variant.x;
+          item.transform.y = variant.y;
+          item.transform.rotationDeg = variant.rotationDeg;
           overlays.push(item);
-          continue;
+          punchCount += 1;
+          lastPunchEndUs = item.endUs;
         } catch {
           // Ignore
         }
-      }
-    }
-
-    // Punch word emphasis (rich mode or explicitly authored)
-    const punchText = sanitizeOverlayText(guarded.overlayPunch, 18);
-    if (punchText && (packaging === "rich" || packaging === "standard")) {
-      try {
-        const item = createTemplateOverlay({
-          id: `${plan.id}-ov-punch-${i + 1}`,
-          templateKey: OVERLAY_TEMPLATE_KEYS.punch,
-          anchorClip: clip,
-          text: punchText,
-        });
-        item.textStylePreset = "punch_word";
-        item.jianyingIntro = "向上弹入";
-        overlays.push(item);
-      } catch {
-        // Ignore
       }
     }
   }

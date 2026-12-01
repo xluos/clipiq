@@ -203,7 +203,8 @@ export function buildStoryStructurePrompt(input: StoryStructureInput): {
     "2. 只能引用输入中真实存在的 videoId 与 segmentId，禁止虚构 ID。",
     "3. 同场景多次重拍（相同 sceneCluster）严禁重复入选同质镜头；优先挑选画质清晰、景别互补（wide 建立 + medium 人物 + close/detail 特写）的片段，并在 droppedMaterials 中记录淘汰原因。",
     "4. 如果提供了目标时长，请为每个章节分配合理的 targetDurationSec，使各章节预算之和贴近总目标时长，同时保证开头抓人、结尾收束完整。",
-    "5. 只输出一个合法 JSON 对象，字段：narrativeArc, narrativeSkeleton? (cold_open_flashback|climax_first|mood_montage|chaptered_daylog), openingTitle? (≤10字精炼片名), theme?, pacingStyle?, chapters: [{ chapterId, title, capsuleLabel? (≤8字章节角标), purpose, targetDurationSec?, pacing? (fast|medium|slow), selectedVideoIds, selectedSegmentIds }], selectedVideoIds, selectedSegmentIds, droppedMaterials: [{ videoId, reason }] 。",
+    "5. 标题与角标一律用日常白话纪实口吻：章节 title 和 capsuleLabel 只写客观地点/时间/事件（如“抵达郭庄”“竹林陡坡”“傍晚返程”），严禁文艺腔、散文抒情、古风造词或对仗押韵；capsuleLabel 只在跨大场景切换时填写（全片最多 3~5 个），冷开场章节不要加“高光预告”之类冗余角标。",
+    "6. 只输出一个合法 JSON 对象，字段：narrativeArc, narrativeSkeleton? (cold_open_flashback|climax_first|mood_montage|chaptered_daylog), theme?, pacingStyle?, chapters: [{ chapterId, title, capsuleLabel? (≤8字客观地点/时间角标), purpose, targetDurationSec?, pacing? (fast|medium|slow), selectedVideoIds, selectedSegmentIds }], selectedVideoIds, selectedSegmentIds, droppedMaterials: [{ videoId, reason }] 。",
   ].join("\n");
 
   const materialLines: string[] = [];
@@ -471,12 +472,12 @@ export function buildFreeformClipPlanPrompt(input: FreeformClipPlanInput): {
     "   - 空间转移/打卡切换可用 whip_pan（甩镜模糊）或 slide（横向滑动）；",
     "   - 情绪沉淀/章节跨越可用 dissolve（叠化）、film_burn（胶片闪光）或 fade（黑场过渡）。",
     "5. A-roll 垫 B-roll 声画叠化（brollOverlays，可选）：如果某段主镜头是有声讲述（>5s），可在其中段挂载 1 段相关特写/空镜画面 [{ videoId, startSec, endSec, offsetSec, intent }]，实现人声不断、画面切特写的专业效果。",
-    `6. 标题与花字包装（当前包装密度=${packaging}）：`,
-    "   - 第 1 个主镜头或正片起点可加 overlayTitle（≤10字精炼主标题）；",
-    "   - 章节首镜可加 overlayCapsule（≤10字左上角时间/场景胶囊，如“PART 01 · 海边出发”）；",
-    "   - 精彩反应或金句瞬间可加 overlayPunch（≤8字重点强调花字）；克制素剪(minimal)时少加，网感丰富(rich)时积极点缀。",
+    `6. 标题与花字克制点缀（当前包装密度=${packaging}）：`,
+    "   - 方案 title 用直白日常口语命名（只写地点+做什么，如“周四去郭庄拍照”“午潮山徒步小环线”），严禁文艺造词、抒情散文腔、双关对仗或微电影式片名；画面不叠片头大标题（不要输出 overlayTitle）。",
+    "   - 仅在切换大地点或时间段时可加 overlayCapsule（全片最多 3~5 处，≤8字客观地点/时间，如“14:30 · 郭庄”“进山竹林”）。",
+    "   - 仅在无对白字幕的纯表情/动作反应镜头上，可极少量点缀口语吐槽或感叹 overlayPunch（全片最多 2~4 处，2~6字自然大白话，绝不在有对白字幕的镜头上重复叠花字；minimal 时一律不加）。",
     "7. 可标记 technique（cold_open | punch_in | ken_burns_in | speed_montage | beat_cut | establishing | reaction | closing_hold）及 speed（纯走路/准备过程可用 1.35-1.6 倍速，高光慢动作可用 0.8）。",
-    "8. 只输出一个合法 JSON 对象，字段：title?, narrativeNotes?, selections: [{ videoId, startSec, endSec, intent, chapterId?, segmentId?, transition?, transitionDurationSec?, technique?, speed?, volume?, confidence?, emotion?: { tone, intensity, confidence, reason }, captionText?, voiceover?, overlayTitle?, overlayCapsule?, overlayPunch?, brollOverlays?: [{ videoId, startSec, endSec, offsetSec, intent? }] }], voiceovers?: [{ afterClipIndex, text }] 。",
+    "8. 只输出一个合法 JSON 对象，字段：title? (白话纪实命名), narrativeNotes?, selections: [{ videoId, startSec, endSec, intent, chapterId?, segmentId?, transition?, transitionDurationSec?, technique?, speed?, volume?, confidence?, emotion?: { tone, intensity, confidence, reason }, captionText?, voiceover?, overlayCapsule?, overlayPunch?, brollOverlays?: [{ videoId, startSec, endSec, offsetSec, intent? }] }], voiceovers?: [{ afterClipIndex, text }] 。",
   ].join("\n");
 
   const materialById = new Map(input.materials.map((m) => [m.videoId, m]));

@@ -2059,16 +2059,14 @@ export async function renderEditPlanProxy(
   );
 
   const cues = collectProxyCaptions(plan);
-  const overlays = collectProxyOverlays(plan);
   if (subtitleMode !== "none" && cues.length > 0) {
     await fs.writeFile(captionsPath, serializeSrt(cues), "utf8");
   }
-  const needsAssBurn = (subtitleMode === "burn" && cues.length > 0)
-    || overlays.length > 0;
+  const needsAssBurn = subtitleMode === "burn" && cues.length > 0;
   if (needsAssBurn) {
     await fs.writeFile(
       burnCaptionsPath,
-      serializeAss(subtitleMode === "burn" ? cues : [], spec, overlays),
+      serializeAss(cues, spec, []),
       "utf8",
     );
   }
@@ -2288,7 +2286,7 @@ export async function renderEditPlanProxy(
             registerChild: options.registerChild,
             onProgress: (ratio) => options.onProgress?.({
               progress: 92 + Math.round(ratio * 7),
-              stage: overlays.length > 0 ? "烧录字幕和视觉模板" : "烧录字幕",
+              stage: "烧录字幕",
             }),
           },
         );
@@ -2306,9 +2304,6 @@ export async function renderEditPlanProxy(
           if (subtitleMode === "burn" && cues.length > 0) {
             effectiveSubtitleMode = "external";
             warnings.push("当前 FFmpeg 不支持字幕烧录，已输出外挂 SRT。");
-          }
-          if (overlays.length > 0) {
-            warnings.push("当前 FFmpeg 不支持视觉模板烧录，代理预览已跳过。");
           }
           options.onProgress?.({
             progress: 99,
