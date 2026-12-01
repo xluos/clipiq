@@ -141,6 +141,9 @@ const CHANNELS = [
   { method: "listEditFeedbackEvents", channel: "editPlans:listFeedback", kind: "invoke" },
   { method: "applyEditPlanFeedback", channel: "editPlans:applyFeedback", kind: "invoke" },
   { method: "listEditReplacementCandidates", channel: "editPlans:listReplacementCandidates", kind: "invoke" },
+  { method: "listBuiltinMusic", channel: "music:listBuiltin", kind: "invoke" },
+  { method: "ensureBuiltinMusic", channel: "music:ensureBuiltin", kind: "invoke" },
+  { method: "openAudioFile", channel: "music:openFile", kind: "invoke" },
 
   // ── 分析 ──
   { method: "analyzeVideo", channel: "analysis:start", kind: "invoke" },

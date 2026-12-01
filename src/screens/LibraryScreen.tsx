@@ -11,9 +11,26 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import type { AppLocation, ExecutionTier, Person, Video, Shot } from "../types";
+import type {
+  AppLocation,
+  ExecutionTier,
+  PackagingDensity,
+  Person,
+  RoughCutMusicSelection,
+  Shot,
+  Video,
+} from "../types";
 import { useConfigStore } from "../stores/config";
 import { StudioTierBar } from "../features/studio/StudioTierBar";
+import {
+  DynamicDurationSliderCard,
+  RoughCutBgmSelector,
+  RoughCutPackagingSelector,
+} from "../features/studio/RoughCutControls";
+import {
+  derivePacingProfile,
+  recommendTargetDuration,
+} from "../lib/duration-recommender";
 import { invalidateTierRuntimeSnapshot } from "../features/settings/useTierRuntime";
 import {
   Folder,
@@ -817,7 +834,10 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
   const [directoryEstimatedSec, setDirectoryEstimatedSec] = useState(0);
   const [directoryDurationMeasured, setDirectoryDurationMeasured] = useState(false);
   const [stylePreset, setStylePreset] = useState<"freeform" | "vlog" | "talking_head" | "highlight_reel">("freeform");
-  const [durationChoice, setDurationChoice] = useState<string>("auto");
+  const [durationMode, setDurationMode] = useState<"auto" | "manual">("auto");
+  const [manualDurationSec, setManualDurationSec] = useState<number | undefined>(undefined);
+  const [packagingDensity, setPackagingDensity] = useState<PackagingDensity>("standard");
+  const [musicSelection, setMusicSelection] = useState<RoughCutMusicSelection>({ mode: "none" });
   const [canvasMode, setCanvasMode] = useState<"auto" | "landscape" | "portrait">("auto");
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [variantCount, setVariantCount] = useState<1 | 2 | 3>(1);
@@ -850,23 +870,46 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
   const runAutomaticCut = async (selection: SelectedVideoDirectory) => {
       setBusy("正在生成粗剪方案…");
       const trimmedGoal = goal.trim();
-      const parsedDuration = durationChoice === "auto" ? undefined : Number(durationChoice);
+      const autoRec = recommendTargetDuration({
+        totalRawDurationSec: directoryEstimatedSec,
+        clipCount: selection.files.length,
+        stylePreset: stylePreset !== "freeform" ? stylePreset : undefined,
+      });
+      const parsedDuration =
+        durationMode === "manual" && manualDurationSec && manualDurationSec > 0
+          ? manualDurationSec
+          : undefined;
+      const pacing = derivePacingProfile(
+        parsedDuration ?? autoRec.recommendedSec,
+        autoRec.recommendedSec,
+      );
       const explicitCanvas =
         canvasMode === "portrait"
           ? { width: 1080, height: 1920, fps: 25 }
           : canvasMode === "landscape"
             ? { width: 1920, height: 1080, fps: 25 }
             : undefined;
+      const useAdvanced = Boolean(
+        trimmedGoal ||
+        parsedDuration ||
+        explicitCanvas ||
+        variantCount > 1 ||
+        packagingDensity !== "standard" ||
+        musicSelection.mode !== "none",
+      );
       const result = await runAutoRoughCutWorkflow(
         window.videoAnalyzer as unknown as AutoRoughCutApi,
         selection,
         {
-          mode: trimmedGoal || parsedDuration ? "advanced" : "auto",
+          mode: useAdvanced ? "advanced" : "auto",
           engine: "v2",
           executionTier: selectedTier,
           ...(trimmedGoal ? { goal: trimmedGoal } : {}),
           ...(stylePreset !== "freeform" ? { stylePreset } : {}),
           ...(parsedDuration ? { targetDurationSec: parsedDuration } : {}),
+          packagingDensity,
+          pacingDensity: pacing.density,
+          musicSelection,
           ...(explicitCanvas ? { canvas: explicitCanvas } : {}),
           variantCount,
           enableCriticLoop,
@@ -1055,7 +1098,32 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
               />
             </label>
 
-            <div className="mt-4 grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <DynamicDurationSliderCard
+                totalRawDurationSec={directoryEstimatedSec}
+                clipCount={directoryFileCount}
+                stylePreset={stylePreset !== "freeform" ? stylePreset : undefined}
+                durationMode={durationMode}
+                manualDurationSec={manualDurationSec}
+                disabled={!!busy}
+                onChange={({ durationMode: nextMode, targetDurationSec: nextSec }) => {
+                  setDurationMode(nextMode);
+                  setManualDurationSec(nextMode === "manual" ? nextSec : undefined);
+                }}
+              />
+              <RoughCutBgmSelector
+                value={musicSelection}
+                disabled={!!busy}
+                onChange={setMusicSelection}
+              />
+            </div>
+
+            <div className="mt-2 grid grid-cols-1 sm:grid-cols-3 gap-3 items-start">
+              <RoughCutPackagingSelector
+                value={packagingDensity}
+                disabled={!!busy}
+                onChange={setPackagingDensity}
+              />
               <div>
                 <span className="block mb-1.5 text-[11px] font-mono tracking-wider text-slate-500 dark:text-slate-400">风格预设</span>
                 <Select value={stylePreset} onValueChange={(v) => setStylePreset(v as typeof stylePreset)} disabled={!!busy}>
@@ -1067,23 +1135,6 @@ export function LibraryUploadScreen({ studioEntry = false }: { studioEntry?: boo
                     <SelectItem value="vlog">叙事 Vlog</SelectItem>
                     <SelectItem value="talking_head">干货口播</SelectItem>
                     <SelectItem value="highlight_reel">快节奏集锦</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <div>
-                <span className="block mb-1.5 text-[11px] font-mono tracking-wider text-slate-500 dark:text-slate-400">目标时长</span>
-                <Select value={durationChoice} onValueChange={setDurationChoice} disabled={!!busy}>
-                  <SelectTrigger className="w-full h-9 rounded-lg border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[13px] shadow-none">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="auto">自动匹配素材</SelectItem>
-                    <SelectItem value="30">约 30 秒</SelectItem>
-                    <SelectItem value="60">约 1 分钟</SelectItem>
-                    <SelectItem value="90">约 90 秒</SelectItem>
-                    <SelectItem value="180">约 3 分钟</SelectItem>
-                    <SelectItem value="300">约 5 分钟</SelectItem>
-                    <SelectItem value="600">约 10 分钟</SelectItem>
                   </SelectContent>
                 </Select>
               </div>

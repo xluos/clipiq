@@ -33,6 +33,7 @@ import {
   AutoRoughCutRunPanel,
   CaptionEditor,
   collectMissingShots,
+  describeClipCraftBadges,
   editPlanToStudioSteps,
   formatTimeShort,
   KVRow,
@@ -41,6 +42,15 @@ import {
   ScriptReviewPanel,
   VoiceoverEditor,
 } from "../features/studio/StudioEditorPanels";
+import {
+  DynamicDurationSliderCard,
+  RoughCutBgmSelector,
+  RoughCutPackagingSelector,
+} from "../features/studio/RoughCutControls";
+import {
+  derivePacingProfile,
+  recommendTargetDuration,
+} from "../lib/duration-recommender";
 import {
   activeStudioSessionId,
   setActiveStudioSessionId,
@@ -57,10 +67,6 @@ import { ReplacementPickerDialog } from "../features/studio/ReplacementPickerDia
 import { useAccounts } from "../queries/accounts";
 import { useSessions, useUpsertSession } from "../queries/sessions";
 import { useVideos } from "../queries/videos";
-import {
-  formatStudioDuration,
-  parseStudioDuration,
-} from "./studio-duration";
 import type {
   AppLocation,
   AutoRoughCutRunSummary,
@@ -72,6 +78,8 @@ import type {
   MaterialAudit,
   OverlayItem,
   OverlayTemplateDefinition,
+  PackagingDensity,
+  RoughCutMusicSelection,
   StudioSession,
   StudioStep,
   Video,
@@ -153,7 +161,7 @@ function editPlanComparisonFacts(plan: EditPlan): {
   videoCount: number;
   emotionLabels: string;
 } {
-  const video = plan.tracks.find((track) => track.kind === "video");
+  const video = plan.tracks.find((track) => track.kind === "video" && track.role !== "broll");
   const clips = video?.kind === "video" ? video.items : [];
   return {
     clipCount: clips.length,
@@ -283,7 +291,6 @@ function EmptySessions({ onCreate, onAutomatic }: { onCreate: () => void; onAuto
 // ─────────────────────────────────────────────────────────────
 // 编辑器 — 三栏
 
-const AUTO_DURATION_OPTION = "自动";
 const PLATFORM_OPTIONS = ["B 站知识区", "B 站测评区", "抖音科技", "小红书种草", "YouTube"];
 const STYLE_PRESET_OPTIONS = [
   { value: "freeform", label: "自由发挥" },
@@ -291,22 +298,7 @@ const STYLE_PRESET_OPTIONS = [
   { value: "talking_head", label: "干货口播" },
   { value: "highlight_reel", label: "快节奏集锦" },
 ];
-const DURATION_OPTIONS = [
-  AUTO_DURATION_OPTION,
-  "30 sec",
-  "60 sec",
-  "90 sec",
-  "3 min ± 0.5",
-  "5 min ± 1",
-  "10 min ± 1",
-  "15 min ± 2",
-];
 const CANVAS_OPTIONS = ["横屏 16:9", "竖屏 9:16"];
-
-function parseOptionalStudioDuration(value: string): number | undefined {
-  if (!value || value === AUTO_DURATION_OPTION) return undefined;
-  return parseStudioDuration(value);
-}
 
 function canvasForMode(mode: string): EditPlan["canvas"] {
   return mode === "竖屏 9:16"
@@ -499,10 +491,18 @@ function StudioEditorScreen() {
 
   const [goalDraft, setGoalDraft] = useState(session?.goal || "");
   const [platform, setPlatform] = useState(session?.targetPlatform || PLATFORM_OPTIONS[0]);
-  const [stylePreset, setStylePreset] = useState<string>("freeform");
-  const [duration, setDuration] = useState(
-    formatStudioDuration(session?.targetDurationSec)
-    || AUTO_DURATION_OPTION,
+  const [stylePreset, setStylePreset] = useState<string>(session?.stylePreset || "freeform");
+  const [durationMode, setDurationMode] = useState<"auto" | "manual">(
+    session?.durationMode === "manual" ? "manual" : "auto",
+  );
+  const [manualDurationSec, setManualDurationSec] = useState<number | undefined>(
+    session?.durationMode === "manual" ? session?.targetDurationSec : undefined,
+  );
+  const [packagingDensity, setPackagingDensity] = useState<PackagingDensity>(
+    session?.packagingDensity || "standard",
+  );
+  const [musicSelection, setMusicSelection] = useState<RoughCutMusicSelection>(
+    session?.musicSelection || { mode: "none" },
   );
   const [canvasMode, setCanvasMode] = useState(modeForCanvas(session?.canvas));
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -621,10 +621,13 @@ function StudioEditorScreen() {
     if (!session) return;
     setGoalDraft(session.goal || "");
     setPlatform(session.targetPlatform || PLATFORM_OPTIONS[0]);
-    setDuration(
-      formatStudioDuration(session.targetDurationSec)
-      || AUTO_DURATION_OPTION,
+    setStylePreset(session.stylePreset || "freeform");
+    setDurationMode(session.durationMode === "manual" ? "manual" : "auto");
+    setManualDurationSec(
+      session.durationMode === "manual" ? session.targetDurationSec : undefined,
     );
+    setPackagingDensity(session.packagingDensity || "standard");
+    setMusicSelection(session.musicSelection || { mode: "none" });
     setCanvasMode(modeForCanvas(session.canvas));
     setAppliedMethodologies(session.appliedMethodologies || []);
     setUsedAssetIds(session.usedAssetIds || []);
@@ -655,13 +658,40 @@ function StudioEditorScreen() {
     return () => { disposed = true; };
   }, [session?.currentEditPlanId, session?.id]);
 
+  const autoDurationRecommendation = useMemo(
+    () =>
+      recommendTargetDuration({
+        totalRawDurationSec: selectedTotalDurationSec,
+        clipCount: usedAssetIds.length,
+        stylePreset: stylePreset !== "freeform" ? stylePreset : undefined,
+        targetPlatform: platform,
+      }),
+    [selectedTotalDurationSec, usedAssetIds.length, stylePreset, platform],
+  );
+  const effectiveTargetDurationSec =
+    durationMode === "manual" && manualDurationSec && manualDurationSec > 0
+      ? manualDurationSec
+      : autoDurationRecommendation.recommendedSec;
+  const pacingProfile = useMemo(
+    () =>
+      derivePacingProfile(
+        effectiveTargetDurationSec,
+        autoDurationRecommendation.recommendedSec,
+      ),
+    [effectiveTargetDurationSec, autoDurationRecommendation.recommendedSec],
+  );
+
   const save = (patch: Partial<StudioSession> = {}) => {
     if (!session) return;
     upsertSession({
       ...session,
       goal: goalDraft,
       targetPlatform: platform,
-      targetDurationSec: parseOptionalStudioDuration(duration),
+      stylePreset,
+      durationMode,
+      targetDurationSec: effectiveTargetDurationSec,
+      packagingDensity,
+      musicSelection,
       canvas: canvasForMode(canvasMode),
       appliedMethodologies,
       usedAssetIds,
@@ -672,7 +702,7 @@ function StudioEditorScreen() {
 
   const studioWorkflow = useMemo(() => deriveStudioWorkflow({
     goal: goalDraft,
-    targetDurationSec: parseOptionalStudioDuration(duration),
+    targetDurationSec: durationMode === "manual" ? manualDurationSec : undefined,
     selectedAssets: usedAssetIds.map((id) => {
       const asset = assetProjects.find((item) => item.id === id);
       return {
@@ -690,10 +720,11 @@ function StudioEditorScreen() {
   }), [
     assetProjects,
     currentPlan,
+    durationMode,
     exportResult,
     goalDraft,
-    duration,
     jianyingExportResult,
+    manualDurationSec,
     planningModelMessage,
     planningModelReady,
     preview,
@@ -738,16 +769,19 @@ function StudioEditorScreen() {
       }
       const effectiveVariantCount: 1 | 3 =
         variantCountOverride ?? (multiVariantEnabled ? 3 : 1);
-      const targetDurationSec = parseOptionalStudioDuration(duration);
       setGenProgress("理解素材并生成粗剪方案");
       const result = await window.videoAnalyzer.generateEditPlan({
         sessionId: session.id,
         engine: "v2",
         executionTier: selectedTier,
         goal: goalDraft,
+        targetPlatform: platform,
         ...(stylePreset !== "freeform" ? { stylePreset } : {}),
-        durationMode: targetDurationSec == null ? "auto" : "manual",
-        ...(targetDurationSec == null ? {} : { targetDurationSec }),
+        durationMode,
+        targetDurationSec: effectiveTargetDurationSec,
+        packagingDensity,
+        pacingDensity: pacingProfile.density,
+        musicSelection,
         videoIds: usedAssetIds,
         methodologyIds: appliedMethodologies,
         canvas: canvasForMode(canvasMode),
@@ -785,7 +819,11 @@ function StudioEditorScreen() {
         ...session,
         goal: activePlan.provenance.goal,
         targetPlatform: platform,
+        stylePreset,
+        durationMode,
         targetDurationSec: activePlan.targetDurationUs / 1_000_000,
+        packagingDensity,
+        musicSelection,
         canvas: canvasForMode(canvasMode),
         appliedMethodologies,
         usedAssetIds,
@@ -1231,7 +1269,9 @@ function StudioEditorScreen() {
   }
 
   const steps = session.steps || [];
-  const currentVideoTrack = currentPlan?.tracks.find((track) => track.kind === "video");
+  const currentVideoTrack = currentPlan?.tracks.find(
+    (track) => track.kind === "video" && track.role !== "broll",
+  );
   const currentCaptionTrack = currentPlan?.tracks.find((track) => track.kind === "caption");
   const currentAudioTrack = currentPlan?.tracks.find((track) => track.kind === "audio");
   const currentOverlayTrack = currentPlan?.tracks.find((track) => track.kind === "overlay");
@@ -1411,34 +1451,65 @@ function StudioEditorScreen() {
         <aside className="overflow-y-auto p-5 border-r border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/30">
           <div className="text-[10.5px] font-mono tracking-[0.14em] uppercase text-slate-500 mb-2">输入设置</div>
 
-          <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 mb-3.5">
-            <label className="block text-[10.5px] font-mono tracking-wider uppercase text-slate-500 mb-1.5">剪辑目标</label>
+          <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 mb-3">
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="block text-[10.5px] font-mono tracking-wider uppercase text-slate-500">剪辑想法</label>
+              <span className="text-[10.5px] text-slate-400">可选</span>
+            </div>
             <textarea
               ref={goalInputRef}
               value={goalDraft}
               onChange={(e) => setGoalDraft(e.target.value)}
               onBlur={() => save()}
-              placeholder="描述成片内容、节奏或结构重点"
-              rows={4}
-              className="w-full min-h-[112px] p-2.5 text-[13px] leading-relaxed resize-none rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-200 dark:focus:ring-indigo-900/40"
+              placeholder="留空由 AI 按素材自动组合故事线与高光钩子；也可补充主题或侧重点"
+              rows={3}
+              className="w-full min-h-[84px] p-2.5 text-[13px] leading-relaxed resize-none rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-200 dark:focus:ring-indigo-900/40"
             />
           </div>
+
+          <DynamicDurationSliderCard
+            totalRawDurationSec={selectedTotalDurationSec}
+            clipCount={usedAssetIds.length}
+            stylePreset={stylePreset !== "freeform" ? stylePreset : undefined}
+            targetPlatform={platform}
+            durationMode={durationMode}
+            manualDurationSec={manualDurationSec}
+            disabled={generating}
+            onChange={({ durationMode: nextMode, targetDurationSec: nextSec }) => {
+              setDurationMode(nextMode);
+              setManualDurationSec(nextMode === "manual" ? nextSec : undefined);
+              save({
+                durationMode: nextMode,
+                targetDurationSec: nextSec,
+              });
+            }}
+          />
+
+          <RoughCutBgmSelector
+            value={musicSelection}
+            disabled={generating}
+            onChange={(nextMusic) => {
+              setMusicSelection(nextMusic);
+              save({ musicSelection: nextMusic });
+            }}
+          />
+
+          <RoughCutPackagingSelector
+            value={packagingDensity}
+            disabled={generating}
+            onChange={(nextDensity) => {
+              setPackagingDensity(nextDensity);
+              save({ packagingDensity: nextDensity });
+            }}
+          />
 
           <KVRow
             label="风格预设"
             value={stylePreset}
             options={STYLE_PRESET_OPTIONS}
-            onChange={setStylePreset}
-          />
-          <KVRow
-            label="目标时长"
-            value={duration}
-            options={DURATION_OPTIONS.includes(duration)
-              ? DURATION_OPTIONS
-              : [duration, ...DURATION_OPTIONS]}
             onChange={(v) => {
-              setDuration(v);
-              save({ targetDurationSec: parseOptionalStudioDuration(v) });
+              setStylePreset(v);
+              save({ stylePreset: v });
             }}
           />
           <KVRow
@@ -2000,11 +2071,19 @@ function StudioEditorScreen() {
               <ol className="space-y-0">
                 {steps.map((s, i) => (
                   <li key={i} className="py-4 border-b border-slate-200 dark:border-slate-800 last:border-b-0">
-                    <div className="flex items-baseline gap-2.5 mb-2">
+                    <div className="flex flex-wrap items-baseline gap-2 mb-2">
                       <span className="text-[10.5px] font-mono tracking-wider text-indigo-600 dark:text-indigo-400">
                         {String(s.index).padStart(2, "0")}
                       </span>
                       <h3 className="text-[14px] font-semibold tracking-tight text-slate-900 dark:text-slate-100">{s.label}</h3>
+                      {describeClipCraftBadges(currentPlan, i).map((badge) => (
+                        <span
+                          key={badge}
+                          className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-mono text-slate-600 dark:text-slate-300"
+                        >
+                          {badge}
+                        </span>
+                      ))}
                     </div>
                     <p className="text-[13.5px] leading-relaxed text-slate-700 dark:text-slate-300 mb-2.5">{s.body}</p>
                     <div className="space-y-1">

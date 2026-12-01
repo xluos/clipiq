@@ -308,6 +308,60 @@ export type ClipEmotion = {
   source: "planner";
 };
 
+export type PackagingDensity = "minimal" | "standard" | "rich";
+
+export type PacingDensity = "compact" | "balanced" | "relaxed";
+
+export type BuiltinMusicTrack = {
+  id: string;
+  title: string;
+  subtitle: string;
+  genre: string;
+  mood: EmotionTone;
+  bpm: number;
+  durationSec: number;
+  tags: string[];
+  previewUrl?: string;
+};
+
+export type RoughCutMusicSelection =
+  | { mode: "none" }
+  | { mode: "builtin"; trackId: string }
+  | {
+    mode: "custom";
+    filePath: string;
+    label?: string;
+    mediaUrl?: string;
+    bpm?: number;
+    durationSec?: number;
+  };
+
+export type ClipTechnique =
+  | "cold_open"
+  | "punch_in"
+  | "ken_burns_in"
+  | "ken_burns_out"
+  | "speed_montage"
+  | "beat_cut"
+  | "broll_cutaway"
+  | "establishing"
+  | "reaction"
+  | "closing_hold";
+
+export type MotionKeyframe = {
+  /** Normalized clip offset in [0, 1]. */
+  offsetRatio: number;
+  scale: number;
+  x?: number;
+  y?: number;
+};
+
+export type VolumeKeyframe = {
+  /** Offset relative to audio clip start in microseconds. */
+  offsetUs: number;
+  volume: number;
+};
+
 export type VideoClip = {
   id: string;
   candidateId?: string;
@@ -319,6 +373,11 @@ export type VideoClip = {
   timelineInUs: number;
   speed: number;
   volume: number;
+  role?: "primary" | "broll";
+  anchorClipId?: string;
+  technique?: ClipTechnique | (string & {});
+  motionKeyframes?: MotionKeyframe[];
+  entryAnimation?: string;
   crop?: CropSpec;
   transform?: TransformSpec;
   selectionReason: string;
@@ -358,12 +417,15 @@ export type AudioClip = {
   id: string;
   kind: "original" | "voiceover" | "music";
   sourcePath?: string;
+  label?: string;
+  builtinTrackId?: string;
   ttsText?: string;
   anchorClipId?: string;
   timelineInUs: number;
   sourceInUs: number;
   sourceOutUs: number;
   volume: number;
+  volumeKeyframes?: VolumeKeyframe[];
   emotionSegmentId?: string;
   mood?: EmotionTone;
   fadeInUs?: number;
@@ -371,6 +433,7 @@ export type AudioClip = {
   ducking?: {
     enabled: boolean;
     targetVolume: number;
+    duckWindowsUs?: Array<{ startUs: number; endUs: number }>;
   };
   synthesis?: {
     engine: "macos-say";
@@ -421,6 +484,9 @@ export type OverlayItem = {
   assetPath?: string;
   resourceKey?: string;
   text?: string;
+  textStylePreset?: "hero_title" | "chapter_capsule" | "vlog_note" | "punch_word";
+  jianyingIntro?: string;
+  jianyingOutro?: string;
   anchorClipId?: string;
   anchorOffsetUs?: number;
   startUs: number;
@@ -433,17 +499,37 @@ export type OverlayItem = {
 };
 
 export type EditTrack =
-  | { id: string; kind: "video"; items: VideoClip[] }
+  | { id: string; kind: "video"; role?: "primary" | "broll"; items: VideoClip[] }
   | { id: string; kind: "audio"; items: AudioClip[] }
   | { id: string; kind: "caption"; items: CaptionCue[] }
   | { id: string; kind: "overlay"; items: OverlayItem[] };
+
+export type EditTransitionType =
+  | "cut"
+  | "dissolve"
+  | "fade"
+  | "slide"
+  | "flash_white"
+  | "zoom_in"
+  | "whip_pan"
+  | "film_burn"
+  | "glitch";
 
 export type EditTransition = {
   id: string;
   fromClipId: string;
   toClipId: string;
-  type: "cut" | "dissolve" | "fade" | "slide";
+  type: EditTransitionType;
+  jianyingTransitionName?: string;
   durationUs: number;
+};
+
+export type SceneEffectItem = {
+  id: string;
+  effectKey: "film_glow" | "vignette" | "ccd_flash" | "retro_dv";
+  jianyingEffectName: string;
+  startUs: number;
+  endUs: number;
 };
 
 export type EditPlanVariant = {
@@ -1041,6 +1127,7 @@ export type EditPlan = {
   actualDurationUs: number;
   tracks: EditTrack[];
   transitions: EditTransition[];
+  sceneEffects?: SceneEffectItem[];
   emotionSegments?: Array<{
     id: string;
     startUs: number;
@@ -1082,6 +1169,10 @@ export type EditPlan = {
     scriptReview?: EditScriptReviewState;
     evidenceQuality?: AnalysisEvidenceQualityReport;
     variant?: EditPlanVariant;
+    packagingDensity?: PackagingDensity;
+    pacingDensity?: PacingDensity;
+    targetPlatform?: string;
+    narrativeSkeleton?: string;
   };
   validation: {
     valid: boolean;

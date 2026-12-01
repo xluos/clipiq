@@ -4,9 +4,12 @@ import type {
   CaptionCue,
   EditPlan,
   EditPlanIssue,
+  EditTransitionType,
+  MotionKeyframe,
   PersonAppearance,
   Shot,
   SpeakerTrack,
+  TransformSpec,
   VideoClip,
   VideoClipSubtitleEvidence,
 } from "../../src/types";
@@ -33,11 +36,15 @@ export type PlannerCandidateSelection = {
   intent: string;
   confidence: number;
   emotion?: VideoClip["emotion"];
-  transition?: "cut" | "dissolve" | "fade";
+  transition?: EditTransitionType;
+  jianyingTransitionName?: string;
   transitionDurationUs?: number;
   speed?: number;
   volume?: number;
   technique?: string;
+  motionKeyframes?: MotionKeyframe[];
+  entryAnimation?: string;
+  transform?: TransformSpec;
 };
 
 export type EditPlanShotSource = {
@@ -731,6 +738,10 @@ export function compileEditPlan(
       timelineInUs: timelineUs,
       speed,
       volume,
+      ...(selection.technique ? { technique: selection.technique } : {}),
+      ...(selection.motionKeyframes?.length ? { motionKeyframes: structuredClone(selection.motionKeyframes) } : {}),
+      ...(selection.entryAnimation ? { entryAnimation: selection.entryAnimation } : {}),
+      ...(selection.transform ? { transform: structuredClone(selection.transform) } : {}),
       ...(crop ? { crop } : {}),
       selectionReason: selection.intent,
       confidence: selection.confidence,
@@ -802,6 +813,9 @@ export function compileEditPlan(
       fromClipId: prevClip.id,
       toClipId: clip.id,
       type,
+      ...(type !== "cut" && selection?.jianyingTransitionName
+        ? { jianyingTransitionName: selection.jianyingTransitionName }
+        : {}),
       durationUs,
     });
   }

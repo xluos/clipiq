@@ -7,7 +7,11 @@ import type {
   EditPlan,
   EditPlanCreativeBrief,
   MaterialAudit,
+  Methodology,
+  PackagingDensity,
+  PacingDensity,
   PersonAppearance,
+  RoughCutMusicSelection,
   Shot,
   ShotTranscriptSegment,
   SpeakerTrack,
@@ -15,6 +19,13 @@ import type {
   UsefulContentInventory,
   Video,
 } from "../../src/types";
+import { analyzeAudioBeatSource } from "../editing/audio-beat-runtime";
+import {
+  buildBuiltinMusicBeatAnalysis,
+  ensureBuiltinMusicFile,
+  getBuiltinMusicSpec,
+  listBuiltinMusicTracks,
+} from "../editing/builtin-bgm";
 import {
   ClipIQCloudClient,
   DEFAULT_CLOUD_AUTH_TOKEN,
@@ -36,8 +47,13 @@ import {
   type MachineSpecsInput,
 } from "../tiers";
 import {
+  compileEditingPlaybook,
+  derivePacingProfile,
+  recommendTargetDuration,
   runRoughCutV2,
   type ModelStageClient,
+  type PreparedBgmContext,
+  type RawMethodologyRecord,
   type RoughCutSourceVideo,
   type RoughCutV2ProgressEvent,
   type RoughCutV2Result,
@@ -94,9 +110,13 @@ export type GenerateEditPlanV2Payload = {
   sessionId: string;
   goal?: string;
   stylePreset?: string;
+  targetPlatform?: StudioSession["targetPlatform"];
   extraInstructions?: string;
   targetDurationSec?: number;
   durationMode?: "auto" | "manual";
+  packagingDensity?: PackagingDensity;
+  pacingDensity?: PacingDensity;
+  musicSelection?: RoughCutMusicSelection;
   videoIds?: string[];
   methodologyIds?: string[];
   canvas?: EditPlan["canvas"];
@@ -122,6 +142,11 @@ export type RoughCutV2HandlerDeps = {
   };
   getEditPlanRepository: () => {
     save: (plan: EditPlan) => unknown;
+  };
+  getDb?: () => {
+    prepare: (sql: string) => {
+      get: (...args: unknown[]) => any;
+    };
   };
   readConfig: () => AppConfigLike;
   commandPath: (bin: string) => Promise<string | null>;
@@ -176,10 +201,90 @@ const VARIANT_DIRECTIONS: ReadonlyArray<{
 
 export function registerRoughCutV2ProviderHandlers({
   ipcMain,
+  getUserDataPath,
+  dialog,
+  commandPath,
 }: {
   ipcMain: IpcRegistrar;
+  getUserDataPath?: () => string;
+  dialog?: {
+    showOpenDialog: (options: Record<string, unknown>) => Promise<{
+      canceled: boolean;
+      filePaths: string[];
+    }>;
+  };
+  commandPath?: (bin: string) => Promise<string | null>;
 }): void {
   ipcMain.handle("providers:listPresets", async () => listProviderPresets());
+
+  ipcMain.handle("music:listBuiltin", async () => {
+    const userDataDir = getUserDataPath
+      ? getUserDataPath()
+      : path.join(process.cwd(), ".cache-bgm");
+    return listBuiltinMusicTracks(path.join(userDataDir, "builtin-bgm"));
+  });
+
+  ipcMain.handle("music:ensureBuiltin", async (_event, trackId: unknown) => {
+    const userDataDir = getUserDataPath
+      ? getUserDataPath()
+      : path.join(process.cwd(), ".cache-bgm");
+    const ffmpegPath = commandPath ? await commandPath("ffmpeg") : null;
+    const ensured = await ensureBuiltinMusicFile({
+      trackId: String(trackId || ""),
+      cacheRoot: path.join(userDataDir, "builtin-bgm"),
+      ffmpegPath,
+    });
+    return {
+      ok: true as const,
+      ...ensured,
+    };
+  });
+
+  ipcMain.handle("music:openFile", async () => {
+    if (!dialog?.showOpenDialog) return { cancelled: true as const };
+    const picked = await dialog.showOpenDialog({
+      title: "选择本地配乐",
+      properties: ["openFile"],
+      filters: [
+        { name: "音频文件", extensions: ["mp3", "m4a", "wav", "aac", "flac", "ogg"] },
+      ],
+    });
+    if (picked.canceled || !picked.filePaths?.[0]) {
+      return { cancelled: true as const };
+    }
+    const filePath = picked.filePaths[0];
+    const label = path.basename(filePath);
+    const mediaUrl = `media://external/${encodeURIComponent(filePath)}`;
+    let bpm: number | undefined;
+    let durationSec: number | undefined;
+    try {
+      const ffmpegPath = commandPath ? await commandPath("ffmpeg") : null;
+      if (ffmpegPath && fsSync.existsSync(filePath)) {
+        const analysis = await analyzeAudioBeatSource({
+          ffmpegPath,
+          sourcePath: filePath,
+          maximumDurationUs: 180_000_000,
+        });
+        if (analysis.bpm && Number.isFinite(analysis.bpm)) {
+          bpm = Math.round(analysis.bpm);
+        }
+        const spanUs = analysis.analyzedEndUs - analysis.analyzedStartUs;
+        if (spanUs > 0) {
+          durationSec = Math.round(spanUs / 1_000_000);
+        }
+      }
+    } catch {
+      // 节拍预探测失败不阻塞用户选择本地音频。
+    }
+    return {
+      cancelled: false as const,
+      filePath,
+      label,
+      mediaUrl,
+      ...(bpm ? { bpm } : {}),
+      ...(durationSec ? { durationSec } : {}),
+    };
+  });
 }
 
 function shapeProviderFromSlot(
@@ -895,18 +1000,153 @@ export async function executeGenerateEditPlanV2(
   }
 
   const goal = String(payload.goal || session.goal || "").trim()
-    || "根据全部素材的内容与节奏，提炼有吸引力的完整粗剪成片";
+    || "根据全部素材的内容与节奏，自由组合画面与叙事弧线，剪出有呼吸感与高光钩子的成片";
+  const effectiveStylePreset = String(payload.stylePreset || session.stylePreset || "").trim() || undefined;
+  const effectiveTargetPlatform = payload.targetPlatform || session.targetPlatform || undefined;
+  const effectivePackagingDensity: PackagingDensity =
+    payload.packagingDensity || session.packagingDensity || "standard";
+  const effectiveMusicSelection: RoughCutMusicSelection | undefined =
+    payload.musicSelection ?? session.musicSelection;
+
+  const totalRawDurationSec = sourceVideos.reduce((sum, item) => sum + item.durationSec, 0);
+  const autoRecommendation = recommendTargetDuration({
+    totalRawDurationSec,
+    clipCount: sourceVideos.length,
+    stylePreset: effectiveStylePreset,
+    targetPlatform: effectiveTargetPlatform,
+  });
+
   const durationMode = payload.durationMode === "manual" ? "manual" : "auto";
-  const rawTargetDurationSec = payload.targetDurationSec ?? (
+  const rawManualDurationSec = payload.targetDurationSec ?? (
     durationMode === "manual" ? session.targetDurationSec : undefined
   );
-  const targetDurationSec = Number.isFinite(Number(rawTargetDurationSec)) && Number(rawTargetDurationSec) > 0
-    ? Number(rawTargetDurationSec)
+  const manualTargetDurationSec = Number.isFinite(Number(rawManualDurationSec)) && Number(rawManualDurationSec) > 0
+    ? Number(rawManualDurationSec)
     : undefined;
+  const effectiveTargetDurationSec = manualTargetDurationSec ?? autoRecommendation.recommendedSec;
+  const derivedPacing = derivePacingProfile(
+    effectiveTargetDurationSec,
+    autoRecommendation.recommendedSec,
+  );
+  const effectivePacingDensity: PacingDensity =
+    payload.pacingDensity || derivedPacing.density;
+
+  const requestedMethodologyRefs = [...new Set(
+    (Array.isArray(payload.methodologyIds) && payload.methodologyIds.length > 0
+      ? payload.methodologyIds
+      : session.appliedMethodologies || [])
+      .map(String)
+      .filter(Boolean),
+  )];
+  const resolvedMethodologyIds: string[] = [];
+  const loadedMethodologies: RawMethodologyRecord[] = [];
+  if (requestedMethodologyRefs.length > 0 && deps.getDb) {
+    try {
+      const db = deps.getDb();
+      const stmt = db.prepare(`
+        SELECT id, data FROM methodologies
+        WHERE id = ? OR account_id = ? OR collection_id = ?
+        ORDER BY version DESC
+        LIMIT 1
+      `);
+      for (const ref of requestedMethodologyRefs) {
+        const row = stmt.get(ref, ref, ref) as { id?: string; data?: string } | undefined;
+        if (!row?.data) continue;
+        try {
+          const parsed = JSON.parse(row.data) as Methodology;
+          const recordId = row.id || ref;
+          loadedMethodologies.push({ id: recordId, data: parsed });
+          resolvedMethodologyIds.push(recordId);
+        } catch {
+          // 跳过损坏的方法论记录。
+        }
+      }
+    } catch (error) {
+      deps.log?.warn(
+        "roughcut-v2:playbook",
+        `加载方法论失败: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  } else {
+    resolvedMethodologyIds.push(...requestedMethodologyRefs);
+  }
+
+  const playbook = compileEditingPlaybook({
+    methodologies: loadedMethodologies,
+    targetPlatform: effectiveTargetPlatform,
+    stylePreset: effectiveStylePreset,
+    packagingDensity: effectivePackagingDensity,
+    pacingDensity: effectivePacingDensity,
+    targetAslSec: derivedPacing.targetAslSec,
+  });
+
   const variantGroupId = variantCount > 1 ? `v2-group-${randomUUID().slice(0, 8)}` : undefined;
   const canvas = inferCanvas(availableVideos, payload.canvas);
-  const ffmpegPath = (await deps.commandPath("ffmpeg")) || "ffmpeg";
+  const ffmpegCmd = await deps.commandPath("ffmpeg");
+  const ffmpegPath = ffmpegCmd || "ffmpeg";
   const generatedAt = Date.now();
+
+  let bgmContext: PreparedBgmContext | undefined;
+  if (effectiveMusicSelection && effectiveMusicSelection.mode !== "none") {
+    try {
+      if (effectiveMusicSelection.mode === "builtin" && effectiveMusicSelection.trackId) {
+        const spec = getBuiltinMusicSpec(effectiveMusicSelection.trackId);
+        if (spec) {
+          const ensured = await ensureBuiltinMusicFile({
+            trackId: spec.id,
+            cacheRoot: path.join(deps.getUserDataPath(), "builtin-bgm"),
+            ffmpegPath: ffmpegCmd,
+          });
+          const beatAnalysis = buildBuiltinMusicBeatAnalysis(
+            spec.id,
+            Math.round(Math.max(120, effectiveTargetDurationSec * 1.4) * 1_000_000),
+          );
+          bgmContext = {
+            sourcePath: ensured.filePath,
+            label: spec.title,
+            builtinTrackId: spec.id,
+            durationSec: ensured.track.durationSec,
+            ...(beatAnalysis ? { beatAnalysis } : {}),
+          };
+        }
+      } else if (effectiveMusicSelection.mode === "custom" && effectiveMusicSelection.filePath) {
+        const customPath = effectiveMusicSelection.filePath;
+        if (fsSync.existsSync(customPath)) {
+          let beatAnalysis;
+          try {
+            beatAnalysis = await analyzeAudioBeatSource({
+              ffmpegPath,
+              sourcePath: customPath,
+              maximumDurationUs: Math.round(Math.max(120, effectiveTargetDurationSec * 1.5) * 1_000_000),
+              signal: deps.signal,
+            });
+          } catch (beatErr) {
+            deps.log?.warn(
+              "roughcut-v2:bgm",
+              `自定义配乐节拍检测降级: ${beatErr instanceof Error ? beatErr.message : String(beatErr)}`,
+            );
+          }
+          const spanUs = beatAnalysis
+            ? beatAnalysis.analyzedEndUs - beatAnalysis.analyzedStartUs
+            : 0;
+          const durationSec = spanUs > 0
+            ? spanUs / 1_000_000
+            : (effectiveMusicSelection.durationSec || 120);
+          bgmContext = {
+            sourcePath: customPath,
+            label: effectiveMusicSelection.label || path.basename(customPath),
+            durationSec,
+            ...(beatAnalysis ? { beatAnalysis } : {}),
+          };
+        }
+      }
+    } catch (bgmErr) {
+      deps.log?.warn(
+        "roughcut-v2:bgm",
+        `配乐准备降级跳过: ${bgmErr instanceof Error ? bgmErr.message : String(bgmErr)}`,
+      );
+    }
+  }
 
   const plans: EditPlan[] = [];
   let primaryResult: RoughCutV2Result | null = null;
@@ -939,10 +1179,12 @@ export async function executeGenerateEditPlanV2(
           sessionId,
           goal,
           videos: sourceVideos,
-          ...(payload.stylePreset ? { stylePreset: payload.stylePreset } : {}),
-          ...(targetDurationSec ? { targetDurationSec } : {}),
+          ...(effectiveStylePreset ? { stylePreset: effectiveStylePreset } : {}),
+          targetDurationSec: effectiveTargetDurationSec,
           ...(extraInstructions ? { extraInstructions } : {}),
           canvas,
+          playbook,
+          ...(bgmContext ? { bgm: bgmContext } : {}),
         },
         {
           flashClient: clients.flashClient,
@@ -985,7 +1227,7 @@ export async function executeGenerateEditPlanV2(
         ...result.plan,
         provenance: {
           ...result.plan.provenance,
-          methodologyIds: [...new Set(payload.methodologyIds || session.appliedMethodologies || [])],
+          methodologyIds: resolvedMethodologyIds,
           creativeBrief: compat.creativeBrief,
           materialAudit: compat.materialAudit,
           evidenceQuality: compat.evidenceQuality,
@@ -1046,7 +1288,13 @@ export async function executeGenerateEditPlanV2(
     ...session,
     id: sessionId,
     goal,
-    ...(targetDurationSec ? { targetDurationSec } : {}),
+    targetDurationSec: effectiveTargetDurationSec,
+    durationMode,
+    ...(effectiveStylePreset ? { stylePreset: effectiveStylePreset } : {}),
+    ...(effectiveTargetPlatform ? { targetPlatform: effectiveTargetPlatform } : {}),
+    packagingDensity: effectivePackagingDensity,
+    ...(effectiveMusicSelection ? { musicSelection: effectiveMusicSelection } : {}),
+    ...(resolvedMethodologyIds.length > 0 ? { appliedMethodologies: resolvedMethodologyIds } : {}),
     currentEditPlanId: primaryPlan.id,
     updatedAt: new Date().toISOString(),
   });
@@ -1069,9 +1317,9 @@ export async function executeGenerateEditPlanV2(
     creativeBrief: compat.creativeBrief,
     usefulContentInventory: compat.usefulContentInventory,
     materialAudit: compat.materialAudit,
-    targetDurationAdjusted: targetDurationSec == null,
+    targetDurationAdjusted: manualTargetDurationSec == null,
     durationMode,
-    recommendedTargetDurationSec: Number((primaryPlan.actualDurationUs / 1_000_000).toFixed(2)),
+    recommendedTargetDurationSec: autoRecommendation.recommendedSec,
     evidenceQuality: compat.evidenceQuality,
     v2Metrics: {
       totalDurationMs: primaryResult!.metrics.totalDurationMs,

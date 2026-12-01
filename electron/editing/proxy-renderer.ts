@@ -252,8 +252,20 @@ function clipDurationUs(clip: VideoClip): number {
 }
 
 function videoTrack(plan: EditPlan): VideoClip[] {
-  const track = plan.tracks.find((item) => item.kind === "video");
+  const track = plan.tracks.find((item) => item.kind === "video" && item.role !== "broll");
   return track?.kind === "video" ? track.items : [];
+}
+
+function brollTrack(plan: EditPlan): VideoClip[] {
+  return plan.tracks
+    .filter((item) => item.kind === "video" && item.role === "broll")
+    .flatMap((item) => item.kind === "video" ? item.items : [])
+    .filter((clip) => clip.sourceOutUs > clip.sourceInUs)
+    .sort((a, b) => a.timelineInUs - b.timelineInUs || a.id.localeCompare(b.id));
+}
+
+function allVideoClips(plan: EditPlan): VideoClip[] {
+  return [...videoTrack(plan), ...brollTrack(plan)];
 }
 
 function audioTrack(plan: EditPlan): AudioClip[] {
@@ -626,8 +638,18 @@ export function buildProxySegmentArgs(
 ): string[] {
   const durationUs = clipDurationUs(clip);
   if (durationUs <= 0) throw new Error(`片段 ${clip.id} 的时长无效`);
+  const punchScale =
+    clip.transform &&
+    Number.isFinite(clip.transform.scaleX) &&
+    clip.transform.scaleX > 1.01
+      ? Math.min(2.0, clip.transform.scaleX)
+      : null;
+  const punchCropFilter = punchScale
+    ? `crop=trunc(iw/${punchScale.toFixed(4)}/2)*2:trunc(ih/${punchScale.toFixed(4)}/2)*2:(iw-ow)/2:(ih-oh)/2`
+    : null;
   const preparedVideoFilters = [
     cropFilter(clip),
+    punchCropFilter,
     "setpts=(PTS-STARTPTS)/" + clip.speed.toFixed(6),
     lut ? `lut3d=file='${escapeSubtitleFilterPath(lut.sourcePath)}'` : null,
   ].filter(Boolean);
@@ -781,7 +803,7 @@ export function buildProxyAssemblyArgs(
   const inputs = segmentPaths.flatMap((segmentPath) => ["-i", segmentPath]);
   const filters: string[] = [];
   for (let index = 0; index < segmentPaths.length; index++) {
-    filters.push(`[${index}:v]setpts=PTS-STARTPTS[v${index}]`);
+    filters.push(`[${index}:v]settb=AVTB,setpts=PTS-STARTPTS[v${index}]`);
     filters.push(`[${index}:a]asetpts=PTS-STARTPTS[a${index}]`);
   }
   let videoLabel = "v0";
@@ -800,9 +822,17 @@ export function buildProxyAssemblyArgs(
     } else {
       const transitionName = boundary.type === "slide"
         ? "slideleft"
-        : boundary.type === "fade"
-          ? "fadeblack"
-          : "fade";
+        : boundary.type === "whip_pan"
+          ? "smoothleft"
+          : boundary.type === "flash_white"
+            ? "fadewhite"
+            : boundary.type === "zoom_in"
+              ? "circleopen"
+              : boundary.type === "glitch"
+                ? "pixelize"
+                : boundary.type === "fade"
+                  ? "fadeblack"
+                  : "fade";
       const offsetUs = Math.max(0, accumulatedUs - durationUs);
       filters.push(
         `[${videoLabel}][v${index}]xfade=transition=${transitionName}:duration=${secondsFromUs(durationUs)}:offset=${secondsFromUs(offsetUs)}[${nextVideo}]`,
@@ -879,11 +909,16 @@ export function buildAudioMixArgs(
     }
     chain.push(`adelay=${delayMs}|${delayMs}`);
     if (clip.kind === "music" && clip.ducking?.enabled) {
-      for (const voiceover of voiceovers) {
-        const startSec = secondsFromUs(voiceover.timelineInUs);
-        const endSec = secondsFromUs(
-          voiceover.timelineInUs + Math.max(0, voiceover.sourceOutUs - voiceover.sourceInUs),
-        );
+      const duckWindows = [
+        ...voiceovers.map((voiceover) => ({
+          startUs: voiceover.timelineInUs,
+          endUs: voiceover.timelineInUs + Math.max(0, voiceover.sourceOutUs - voiceover.sourceInUs),
+        })),
+        ...(clip.ducking.duckWindowsUs || []),
+      ];
+      for (const win of duckWindows) {
+        const startSec = secondsFromUs(win.startUs);
+        const endSec = secondsFromUs(win.endUs);
         chain.push(
           `volume=${Math.max(0, clip.ducking.targetVolume).toFixed(6)}:enable='between(t,${startSec},${endSec})'`,
         );
@@ -925,6 +960,47 @@ function buildBurnSubtitleArgs(
     "-i", inputPath,
     "-vf", `subtitles=filename='${escaped}'`,
     "-map", "0:v:0",
+    "-map", "0:a:0",
+    ...defaultVideoEncoderArgs(spec, videoEncoder),
+    "-c:a", "copy",
+    "-movflags", "+faststart",
+    "-progress", "pipe:2",
+    "-nostats",
+    outputPath,
+  ];
+}
+
+export function buildBrollCompositeArgs(
+  inputPath: string,
+  brollSegmentPaths: string[],
+  brollClips: VideoClip[],
+  outputPath: string,
+  spec: ProxyVideoSpec,
+  videoEncoder?: ResolvedVideoEncoder,
+): string[] {
+  const inputs: string[] = ["-i", inputPath];
+  for (const segPath of brollSegmentPaths) {
+    inputs.push("-i", segPath);
+  }
+  const graph: string[] = [];
+  let currentLabel = "0:v:0";
+  for (let i = 0; i < brollClips.length; i += 1) {
+    const clip = brollClips[i];
+    const startSec = secondsFromUs(clip.timelineInUs);
+    const endSec = secondsFromUs(clip.timelineInUs + clipDurationUs(clip));
+    const bLabel = `bv${i}`;
+    const outLabel = `vov${i}`;
+    graph.push(
+      `[${i + 1}:v:0]setpts=PTS-STARTPTS+${startSec}/TB[${bLabel}]`,
+      `[${currentLabel}][${bLabel}]overlay=0:0:eof_action=pass:enable='between(t,${startSec},${endSec})'[${outLabel}]`,
+    );
+    currentLabel = outLabel;
+  }
+  return [
+    "-y",
+    ...inputs,
+    "-filter_complex", graph.join(";"),
+    "-map", `[${currentLabel}]`,
     "-map", "0:a:0",
     ...defaultVideoEncoderArgs(spec, videoEncoder),
     "-c:a", "copy",
@@ -1339,7 +1415,7 @@ function proxySourceBindings(
 ): Record<string, string> {
   const bindings = new Map<string, string>();
   const videoPaths = new Set<string>();
-  for (const clip of videoTrack(plan)) {
+  for (const clip of allVideoClips(plan)) {
     assertAttestableSourceId(clip.videoId);
     const existing = bindings.get(clip.videoId);
     if (existing && existing !== clip.sourcePath) {
@@ -1513,7 +1589,7 @@ function assertMediaContentBindingsMatch(
     );
   }
   const expectedVideoIds = [...new Set([
-    ...videoTrack(plan).map((clip) => clip.videoId),
+    ...allVideoClips(plan).map((clip) => clip.videoId),
     ...Object.keys(requiredSourceBindings || {})
       .filter((sourceId) => !sourceId.startsWith("audio:")),
   ])].sort((left, right) => left.localeCompare(right));
@@ -1787,7 +1863,7 @@ export async function renderEditPlanProxy(
     // unattested cache identity and must not be used to create a receipt.
     fingerprints = await Promise.all(
       [...new Set([
-        ...clips.map((clip) => clip.sourcePath),
+        ...allVideoClips(plan).map((clip) => clip.sourcePath),
         ...audioTrack(plan).flatMap((clip) =>
           clip.sourcePath ? [clip.sourcePath] : []),
         ...(plan.color?.lut?.sourcePath ? [plan.color.lut.sourcePath] : []),
@@ -1999,12 +2075,14 @@ export async function renderEditPlanProxy(
 
   const workPrefix = path.join(outputDir, `.preview-${renderDigest.slice(0, 16)}`);
   const assembledPath = `${workPrefix}-assembled.mp4`;
+  const brollCompositePath = `${workPrefix}-broll.mp4`;
   const mixedPath = `${workPrefix}-mixed.mp4`;
   const burnedPath = `${workPrefix}-subtitled.mp4`;
   const finalizedPath = `${workPrefix}-finalized.mp4`;
   const concatPath = `${workPrefix}.ffconcat`;
   const temporaryPaths = [
     assembledPath,
+    brollCompositePath,
     mixedPath,
     burnedPath,
     finalizedPath,
@@ -2079,6 +2157,93 @@ export async function renderEditPlanProxy(
       } finally {
         await fs.rm(concatPath, { force: true });
       }
+    }
+
+    const brollClips = brollTrack(plan);
+    if (brollClips.length > 0) {
+      const brollSegmentPaths = new Array<string>(brollClips.length);
+      await runWithConcurrency(
+        brollClips,
+        segmentConcurrency,
+        async (clip, bIndex) => {
+          ensureNotAborted(options.signal);
+          const fingerprint = fingerprints.find((item) => item.sourcePath === clip.sourcePath);
+          const lutFingerprint = plan.color?.lut
+            ? fingerprints.find((item) => item.sourcePath === plan.color?.lut?.sourcePath)
+            : undefined;
+          const segmentDigest = digest({
+            clip: { ...clip, volume: 0 },
+            fingerprint,
+            ...(mediaContentBindings[clip.videoId]
+              ? { sourceContentSha256: mediaContentBindings[clip.videoId] }
+              : {}),
+            color: plan.color,
+            lutFingerprint,
+            spec,
+            rendererVersion: PROXY_RENDERER_VERSION,
+          });
+          const segmentPath = path.join(options.cacheRoot, `${segmentDigest}.mp4`);
+          brollSegmentPaths[bIndex] = segmentPath;
+          if (!attestedPreflight && await existingNonEmpty(segmentPath)) return;
+          const tempPath = `${segmentPath}.tmp-${process.pid}-b${bIndex}-${Date.now()}.mp4`;
+          const mediaProbe = await getSourceProbe(clip.sourcePath);
+          try {
+            await runFfmpegWithEncoderFallback(
+              options.ffmpegPath,
+              videoEncoder,
+              fallbackEncoder,
+              (activeEncoder) =>
+                buildProxySegmentArgs(
+                  { ...clip, volume: 0 },
+                  tempPath,
+                  spec,
+                  false,
+                  plan.color?.lut,
+                  {
+                    sourceWidth: mediaProbe.width,
+                    sourceHeight: mediaProbe.height,
+                    videoEncoder: activeEncoder,
+                  },
+                ),
+              {
+                signal: options.signal,
+                expectedDurationUs: clipDurationUs(clip),
+                registerChild: options.registerChild,
+              },
+            );
+            await replaceFile(tempPath, segmentPath);
+          } catch (error) {
+            await fs.rm(tempPath, { force: true });
+            throw error;
+          }
+        },
+        options.signal,
+      );
+      await runFfmpegWithEncoderFallback(
+        options.ffmpegPath,
+        videoEncoder,
+        fallbackEncoder,
+        (activeEncoder) =>
+          buildBrollCompositeArgs(
+            currentPath,
+            brollSegmentPaths,
+            brollClips,
+            brollCompositePath,
+            spec,
+            activeEncoder,
+          ),
+        {
+          signal: options.signal,
+          expectedDurationUs: plan.actualDurationUs,
+          registerChild: options.registerChild,
+          onProgress: (ratio) => options.onProgress?.({
+            progress: 82 + Math.round(ratio * 4),
+            stage: "合成空镜覆盖",
+          }),
+        },
+      );
+      await fs.rm(currentPath, { force: true });
+      currentPath = brollCompositePath;
     }
 
     const extraAudio = audioTrack(plan)

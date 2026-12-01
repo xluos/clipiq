@@ -1226,6 +1226,10 @@ export type StudioSession = {
   goal: string;
   targetPlatform?: string;       // "B 站知识区"
   targetDurationSec?: number;
+  durationMode?: "auto" | "manual";
+  stylePreset?: string;
+  packagingDensity?: import("./types/editing").PackagingDensity;
+  musicSelection?: import("./types/editing").RoughCutMusicSelection;
   canvas?: EditPlan["canvas"];
   mainShotRatio?: number;        // 0-1
   appliedMethodologies?: string[]; // Account.id[]

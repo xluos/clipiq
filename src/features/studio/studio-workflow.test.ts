@@ -4,7 +4,7 @@ import { deriveStudioWorkflow } from "./studio-workflow";
 const readyAsset = { id: "asset-1", title: "素材一", available: true };
 
 describe("deriveStudioWorkflow", () => {
-  it("points a new session to the first actionable missing input", () => {
+  it("points a new blank session without assets to select_assets (allowing unscripted empty goal)", () => {
     const state = deriveStudioWorkflow({
       goal: "",
       targetDurationSec: 60,
@@ -16,9 +16,42 @@ describe("deriveStudioWorkflow", () => {
     });
 
     expect(state.canGenerate).toBe(false);
+    expect(state.nextAction).toBe("select_assets");
+    expect(state.issues.map((issue) => issue.id)).toEqual(["assets"]);
+    expect(state.stages[0].status).toBe("complete");
+    expect(state.stages[1].status).toBe("current");
+  });
+
+  it("allows unscripted multi-clip vlog generation when goal is empty and assets are ready", () => {
+    const state = deriveStudioWorkflow({
+      goal: "",
+      targetDurationSec: undefined,
+      selectedAssets: [readyAsset],
+      planningModelReady: true,
+      hasPlan: false,
+      hasPreview: false,
+      hasExport: false,
+    });
+
+    expect(state.canGenerate).toBe(true);
+    expect(state.issues).toEqual([]);
+    expect(state.nextAction).toBe("generate_plan");
+  });
+
+  it("blocks when targetDurationSec is explicitly invalid", () => {
+    const state = deriveStudioWorkflow({
+      goal: "",
+      targetDurationSec: 0,
+      selectedAssets: [readyAsset],
+      planningModelReady: true,
+      hasPlan: false,
+      hasPreview: false,
+      hasExport: false,
+    });
+
+    expect(state.canGenerate).toBe(false);
     expect(state.nextAction).toBe("complete_brief");
-    expect(state.issues.map((issue) => issue.id)).toEqual(["brief", "assets"]);
-    expect(state.stages[0].status).toBe("current");
+    expect(state.issues.map((issue) => issue.id)).toEqual(["brief"]);
   });
 
   it("blocks generation when a remote planning model has no credentials", () => {

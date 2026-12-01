@@ -17,8 +17,10 @@ import {
   type PackageMediaOptions,
 } from "./media-packager";
 import type {
+  EditingPlaybook,
   ModelStageClient,
   PackagedMedia,
+  PreparedBgmContext,
   RoughCutSourceVideo,
   RoughCutV2ProgressEvent,
   RoughCutV2Result,
@@ -36,6 +38,8 @@ export type RunRoughCutV2Input = {
   targetDurationSec?: number;
   extraInstructions?: string;
   canvas?: EditPlan["canvas"];
+  playbook?: EditingPlaybook;
+  bgm?: PreparedBgmContext;
 };
 
 export type RunRoughCutV2Options = {
@@ -52,7 +56,17 @@ export type RunRoughCutV2Options = {
   clipPlanningOptions?: Omit<PlannerCallOptions, "signal">;
   boundaryGuardOptions?: Omit<
     BoundaryGuardOptions,
-    "planId" | "sessionId" | "canvas" | "goal" | "targetDurationSec" | "plannerProvider" | "plannerModel" | "storyStructure"
+    | "planId"
+    | "sessionId"
+    | "canvas"
+    | "goal"
+    | "targetDurationSec"
+    | "plannerProvider"
+    | "plannerModel"
+    | "storyStructure"
+    | "materials"
+    | "playbook"
+    | "bgm"
   >;
   signal?: AbortSignal;
   onProgress?: (event: RoughCutV2ProgressEvent) => void;
@@ -141,6 +155,7 @@ export async function runRoughCutV2(
   const pipelineStartedAt = Date.now();
   const flashClient = options.flashClient;
   const strongClient = options.strongClient || flashClient;
+  const bgmBpm = input.bgm?.beatAnalysis?.bpm;
 
   const stages: Record<RoughCutV2Stage, RoughCutV2StageMetrics> = {
     packaging: emptyStageMetrics(),
@@ -150,7 +165,7 @@ export async function runRoughCutV2(
     boundary_guard: emptyStageMetrics(),
   };
 
-  // Stage 1: Lightweight media packaging (direct-video proxy OR contact sheets + silence detect)
+  // Stage 1: Lightweight media packaging
   options.onProgress?.({
     stage: "packaging",
     completed: 0,
@@ -160,14 +175,14 @@ export async function runRoughCutV2(
   const packagingResult = await runPackagingStage(input.videos, flashClient, options);
   stages.packaging = packagingResult.metrics;
 
-  // Stage 2: High-concurrency cloud Flash understanding (1 multimodal call per video)
+  // Stage 2: High-concurrency multimodal understanding (with cinematography + audio roles)
   throwIfAborted(options.signal);
   const understandingStartedAt = Date.now();
   options.onProgress?.({
     stage: "understanding",
     completed: 0,
     total: input.videos.length,
-    message: `正在并发理解 ${input.videos.length} 条素材...`,
+    message: `正在并发理解 ${input.videos.length} 条素材与镜头景别...`,
   });
   const understandingResult = await analyzeMaterialsBatch(
     input.videos,
@@ -202,14 +217,14 @@ export async function runRoughCutV2(
     usage: understandingResult.usage,
   };
 
-  // Stage 3a: Global material selection & story structure (ALL videos, no 120/200 cap)
+  // Stage 3a: Global material selection, scene-cluster dedup & non-linear story structure
   throwIfAborted(options.signal);
   const structureStartedAt = Date.now();
   options.onProgress?.({
     stage: "structure_planning",
     completed: 0,
     total: 1,
-    message: `正在基于全部 ${understandingResult.materials.length} 条素材规划叙事结构...`,
+    message: `正在基于全部 ${understandingResult.materials.length} 条素材规划非线性结构...`,
   });
   const structureResult = await planStoryStructure(
     {
@@ -218,6 +233,8 @@ export async function runRoughCutV2(
       stylePreset: input.stylePreset,
       targetDurationSec: input.targetDurationSec,
       extraInstructions: input.extraInstructions,
+      playbook: input.playbook,
+      ...(bgmBpm ? { bgmBpm } : {}),
     },
     strongClient,
     {
@@ -239,14 +256,14 @@ export async function runRoughCutV2(
     message: `已选定 ${structureResult.structure.selectedVideoIds.length} 条素材，共 ${structureResult.structure.chapters.length} 个章节`,
   });
 
-  // Stage 3b: Freeform clip selection & explicit [startSec, endSec] trimming
+  // Stage 3b: Freeform clip selection, rhythm & B-roll / transition authoring
   throwIfAborted(options.signal);
   const clipStartedAt = Date.now();
   options.onProgress?.({
     stage: "clip_planning",
     completed: 0,
     total: 1,
-    message: "正在为已选素材编排自由入出点与转场...",
+    message: "正在编排自由入出点、景别节奏、B-roll 与包装转场...",
   });
   const clipPlanResult = await planFreeformClips(
     {
@@ -257,6 +274,8 @@ export async function runRoughCutV2(
       stylePreset: input.stylePreset,
       targetDurationSec: input.targetDurationSec,
       extraInstructions: input.extraInstructions,
+      playbook: input.playbook,
+      ...(bgmBpm ? { bgmBpm } : {}),
     },
     strongClient,
     {
@@ -278,14 +297,14 @@ export async function runRoughCutV2(
     message: `已生成 ${clipPlanResult.draft.selections.length} 个粗剪片段方案`,
   });
 
-  // Stage 3c: Deterministic local boundary guard & EditPlan compilation
+  // Stage 3c: Deterministic boundary guard + Craft Engine + EditPlan compilation
   throwIfAborted(options.signal);
   const guardStartedAt = Date.now();
   options.onProgress?.({
     stage: "boundary_guard",
     completed: 0,
     total: 1,
-    message: "正在执行语音边界保护、相邻片段合并与时间线校验...",
+    message: "正在执行语音保护、剪辑技法注入、鼓点吸附与多轨编译...",
   });
   const guardResult = applyBoundaryGuardAndCompile(clipPlanResult.draft, input.videos, {
     ...options.boundaryGuardOptions,
@@ -297,6 +316,9 @@ export async function runRoughCutV2(
     plannerProvider: strongClient.providerId,
     plannerModel: strongClient.model,
     storyStructure: structureResult.structure,
+    materials: understandingResult.materials,
+    playbook: input.playbook,
+    bgm: input.bgm,
   });
   stages.boundary_guard = {
     durationMs: Date.now() - guardStartedAt,

@@ -8,6 +8,9 @@ import type {
   AutoRoughCutVariantRun,
   EditPlan,
   ExecutionTier,
+  PackagingDensity,
+  PacingDensity,
+  RoughCutMusicSelection,
   Shot,
   StudioSession,
   Video,
@@ -36,7 +39,11 @@ export type AutoRoughCutSettings = {
   executionTier?: ExecutionTier;
   goal?: string;
   stylePreset?: AutoRoughCutStylePreset;
+  targetPlatform?: string;
   targetDurationSec?: number;
+  packagingDensity?: PackagingDensity;
+  pacingDensity?: PacingDensity;
+  musicSelection?: RoughCutMusicSelection;
   canvas?: EditPlan["canvas"];
   variantCount?: 1 | 2 | 3;
   enableCriticLoop?: boolean;
@@ -92,8 +99,12 @@ export type AutoRoughCutApi = {
     executionTier?: ExecutionTier;
     goal: string;
     stylePreset?: string;
+    targetPlatform?: string;
     targetDurationSec?: number;
     durationMode?: "auto" | "manual";
+    packagingDensity?: PackagingDensity;
+    pacingDensity?: PacingDensity;
+    musicSelection?: RoughCutMusicSelection;
     minimumUsefulContentRecall?: number;
     maximumCandidates?: number;
     videoIds: string[];
@@ -173,7 +184,11 @@ export function resolveAutoRoughCutSettings(
   executionTier?: ExecutionTier;
   goal: string;
   stylePreset?: string;
+  targetPlatform?: string;
   targetDurationSec?: number;
+  packagingDensity?: PackagingDensity;
+  pacingDensity?: PacingDensity;
+  musicSelection?: RoughCutMusicSelection;
   canvas: EditPlan["canvas"];
   variantCount: 1 | 2 | 3;
   enableCriticLoop: boolean;
@@ -190,6 +205,13 @@ export function resolveAutoRoughCutSettings(
   const rawStylePreset = String(settings.stylePreset || "").trim();
   const stylePreset =
     rawStylePreset && rawStylePreset !== "freeform" ? rawStylePreset : undefined;
+  const targetPlatform = String(settings.targetPlatform || "").trim() || undefined;
+  const packagingDensity = settings.packagingDensity;
+  const pacingDensity = settings.pacingDensity;
+  const musicSelection =
+    settings.musicSelection && settings.musicSelection.mode !== "none"
+      ? settings.musicSelection
+      : undefined;
 
   if (mode === "auto") {
     return {
@@ -198,6 +220,10 @@ export function resolveAutoRoughCutSettings(
       ...(executionTier ? { executionTier } : {}),
       goal: "",
       ...(stylePreset ? { stylePreset } : {}),
+      ...(targetPlatform ? { targetPlatform } : {}),
+      ...(packagingDensity ? { packagingDensity } : {}),
+      ...(pacingDensity ? { pacingDensity } : {}),
+      ...(musicSelection ? { musicSelection } : {}),
       canvas: automaticCanvas(videos),
       variantCount:
         engine === "legacy" ? (selection.files.length >= 40 ? 3 : 2) : 1,
@@ -208,7 +234,7 @@ export function resolveAutoRoughCutSettings(
   }
 
   const goal = String(settings.goal || "").trim();
-  if (!goal) throw new Error("请先填写剪辑目标");
+  if (!goal && engine === "legacy") throw new Error("请先填写剪辑目标");
 
   let targetDurationSec: number | undefined;
   if (settings.targetDurationSec !== undefined && settings.targetDurationSec !== null) {
@@ -225,8 +251,12 @@ export function resolveAutoRoughCutSettings(
     ...(executionTier ? { executionTier } : {}),
     goal,
     ...(stylePreset ? { stylePreset } : {}),
+    ...(targetPlatform ? { targetPlatform } : {}),
     ...(targetDurationSec === undefined ? {} : { targetDurationSec }),
-    canvas: settings.canvas || { width: 1920, height: 1080, fps: 25 },
+    ...(packagingDensity ? { packagingDensity } : {}),
+    ...(pacingDensity ? { pacingDensity } : {}),
+    ...(musicSelection ? { musicSelection } : {}),
+    canvas: settings.canvas || automaticCanvas(videos),
     variantCount: settings.variantCount || 1,
     enableCriticLoop,
     subtitleMode,
@@ -427,6 +457,11 @@ export async function runAutoRoughCutWorkflow(
   const session: StudioSession = {
     id: sessionId,
     goal,
+    ...(resolved.targetPlatform ? { targetPlatform: resolved.targetPlatform } : {}),
+    ...(resolved.stylePreset ? { stylePreset: resolved.stylePreset } : {}),
+    ...(resolved.packagingDensity ? { packagingDensity: resolved.packagingDensity } : {}),
+    ...(resolved.musicSelection ? { musicSelection: resolved.musicSelection } : {}),
+    durationMode: resolved.targetDurationSec == null ? "auto" : "manual",
     ...(resolved.targetDurationSec == null
       ? {}
       : { targetDurationSec: resolved.targetDurationSec }),
@@ -446,6 +481,10 @@ export async function runAutoRoughCutWorkflow(
     ...(resolved.executionTier ? { executionTier: resolved.executionTier } : {}),
     goal,
     ...(resolved.stylePreset ? { stylePreset: resolved.stylePreset } : {}),
+    ...(resolved.targetPlatform ? { targetPlatform: resolved.targetPlatform } : {}),
+    ...(resolved.packagingDensity ? { packagingDensity: resolved.packagingDensity } : {}),
+    ...(resolved.pacingDensity ? { pacingDensity: resolved.pacingDensity } : {}),
+    ...(resolved.musicSelection ? { musicSelection: resolved.musicSelection } : {}),
     ...(resolved.targetDurationSec == null
       ? {}
       : { targetDurationSec: resolved.targetDurationSec }),

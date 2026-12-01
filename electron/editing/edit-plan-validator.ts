@@ -604,6 +604,8 @@ export function validateEditPlan(
     }
     seenTrackIds.add(track.id);
     const trackKind = String((track as { kind?: unknown }).kind || "");
+    const trackRole = track.kind === "video" && track.role === "broll" ? ":broll" : "";
+    const uniqueTrackKey = `${trackKind}${trackRole}`;
     if (!supportedTrackKinds.has(trackKind)) {
       add(
         target,
@@ -612,7 +614,7 @@ export function validateEditPlan(
         "轨道类型不受支持。",
         `${trackPath}.kind`,
       );
-    } else if (seenTrackKinds.has(trackKind)) {
+    } else if (seenTrackKinds.has(uniqueTrackKey)) {
       add(
         target,
         "error",
@@ -622,7 +624,7 @@ export function validateEditPlan(
         { kind: trackKind },
       );
     }
-    seenTrackKinds.add(trackKind);
+    seenTrackKinds.add(uniqueTrackKey);
 
     let previousEndUs = 0;
     let previousVideoClip: VideoClip | undefined;
@@ -633,7 +635,32 @@ export function validateEditPlan(
       }
       seenItemIds.add(item.id);
 
-      if (track.kind === "video") {
+      if (track.kind === "video" && track.role === "broll") {
+        const clip = item as VideoClip;
+        const durationUs = validateClip(target, clip, itemPath, options);
+        const endUs = validIntegerTime(clip.timelineInUs)
+          ? clip.timelineInUs + durationUs
+          : previousEndUs;
+        if (clip.timelineInUs < previousEndUs) {
+          add(
+            target,
+            "error",
+            "BROLL_TRACK_OVERLAP",
+            "B-roll 覆盖片段不能相互重叠。",
+            itemPath,
+          );
+        }
+        if (endUs > plan.actualDurationUs) {
+          add(
+            target,
+            "error",
+            "BROLL_OUTSIDE_TIMELINE",
+            "B-roll 覆盖片段超出成片时间线。",
+            itemPath,
+          );
+        }
+        previousEndUs = Math.max(previousEndUs, endUs);
+      } else if (track.kind === "video") {
         const clip = item as VideoClip;
         const durationUs = validateClip(target, clip, itemPath, options);
         const endUs = validIntegerTime(clip.timelineInUs)
@@ -1108,7 +1135,17 @@ export function validateEditPlan(
       );
     }
     transitionBoundaries.add(boundaryKey);
-    if (!["cut", "dissolve", "fade", "slide"].includes(transition.type)) {
+    if (![
+      "cut",
+      "dissolve",
+      "fade",
+      "slide",
+      "flash_white",
+      "zoom_in",
+      "whip_pan",
+      "film_burn",
+      "glitch",
+    ].includes(transition.type)) {
       add(
         target,
         "error",

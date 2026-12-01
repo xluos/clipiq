@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type {
+  CameraMotionKind,
   MaterialUnderstanding,
   ModelStageClient,
   MultimodalInputPart,
@@ -11,11 +12,13 @@ import type {
   NormalizedUsage,
   PackagedMedia,
   RoughCutSourceVideo,
+  SegmentAudioRole,
+  ShotScaleKind,
   SilenceInterval,
 } from "./types";
 import { addUsage, throwIfAborted, zeroUsage } from "./types";
 
-export const MATERIAL_ANALYSIS_PROMPT_VERSION = "roughcut-v2-material-1";
+export const MATERIAL_ANALYSIS_PROMPT_VERSION = "roughcut-v2-material-2";
 
 const VALID_SEGMENT_KINDS = new Set<NaturalSegmentKind>([
   "dialogue",
@@ -24,6 +27,28 @@ const VALID_SEGMENT_KINDS = new Set<NaturalSegmentKind>([
   "hook",
   "ending",
   "filler",
+]);
+
+const VALID_SHOT_SCALES = new Set<ShotScaleKind>([
+  "wide",
+  "medium",
+  "close",
+  "detail",
+]);
+
+const VALID_CAMERA_MOTIONS = new Set<CameraMotionKind>([
+  "static",
+  "pan",
+  "push",
+  "walk_pov",
+  "action",
+  "shaky",
+]);
+
+const VALID_AUDIO_ROLES = new Set<SegmentAudioRole>([
+  "highlight_speech",
+  "clean_ambient",
+  "noisy_mute",
 ]);
 
 export type AnalyzeMaterialOptions = {
@@ -76,6 +101,42 @@ function normalizeSegmentKind(raw: unknown): NaturalSegmentKind {
     return "filler";
   }
   return "action";
+}
+
+function normalizeShotScale(raw: unknown): ShotScaleKind | undefined {
+  const value = String(raw || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (VALID_SHOT_SCALES.has(value as ShotScaleKind)) return value as ShotScaleKind;
+  if (value === "establishing" || value === "long" || value === "full") return "wide";
+  if (value === "closeup" || value === "close_up") return "close";
+  if (value === "macro" || value === "insert" || value === "extreme_close") return "detail";
+  return undefined;
+}
+
+function normalizeCameraMotion(raw: unknown): CameraMotionKind | undefined {
+  const value = String(raw || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (VALID_CAMERA_MOTIONS.has(value as CameraMotionKind)) return value as CameraMotionKind;
+  if (value === "fixed" || value === "still" || value === "tripod") return "static";
+  if (value === "zoom" || value === "dolly" || value === "push_in" || value === "pull_out") return "push";
+  if (value === "tilt" || value === "pan_tilt" || value === "sweep") return "pan";
+  if (value === "pov" || value === "walking" || value === "follow" || value === "tracking") return "walk_pov";
+  if (value === "dynamic" || value === "fast" || value === "whip") return "action";
+  if (value === "shake" || value === "unstable") return "shaky";
+  return undefined;
+}
+
+function normalizeAudioRole(
+  raw: unknown,
+  kind: NaturalSegmentKind,
+  hasSpeech: boolean,
+): SegmentAudioRole {
+  const value = String(raw || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (VALID_AUDIO_ROLES.has(value as SegmentAudioRole)) return value as SegmentAudioRole;
+  if (value === "speech" || value === "dialogue" || value === "must_keep") return "highlight_speech";
+  if (value === "mute" || value === "noisy" || value === "noise") return "noisy_mute";
+  if (value === "ambient" || value === "natural") return "clean_ambient";
+  if (hasSpeech || kind === "dialogue") return "highlight_speech";
+  if (kind === "filler") return "noisy_mute";
+  return "clean_ambient";
 }
 
 function toMediaUrl(filePath: string): string {
@@ -151,15 +212,22 @@ export function buildMaterialAnalysisPrompt(
   options: { goalHint?: string } = {},
 ): { systemText: string; parts: MultimodalInputPart[] } {
   const systemText = [
-    "你是专业视频粗剪素材理解助手。请结合画面、时间戳字幕与静音区间，一次性输出整条素材的结构化语义理解（严格 JSON）。",
+    "你是专业视频粗剪与分镜师。请结合画面、时间戳字幕与静音区间，一次性输出整条素材的结构化语义与镜头语言理解（严格 JSON）。",
     "关键规则：",
-    "1. 按自然语义边界切分 segments（完整的一句话/讲解、完整动作过程、空镜、开场钩子、收尾或无效废片）。",
-    "2. 严禁机械按固定秒数（如每 5-6 秒）切碎连续内容：一段连续 18 秒的精彩讲解就保持 18 秒，一个利落的 2 秒动作就保持 2 秒。",
+    "1. 按自然语义与动作边界切分 segments（完整的一句话/反应、完整动作过程、空镜、开场钩子、收尾或无效废片）。",
+    "2. 严禁机械按固定秒数切碎连续内容：一段连续 18 秒的精彩讲述就保持 18 秒，一个利落的 2 秒特写就保持 2 秒。",
     "3. 每个 segment 的 startSec 和 endSec 必须严格落在 [0, durationSec] 内且 endSec > startSec。",
     "4. kind 只能取: dialogue | action | broll | hook | ending | filler。",
-    "5. 如果素材完全模糊、严重过曝/黑屏、剧烈晃动或纯误拍，设 usable=false 并填写 skipReason。",
-    "6. 只输出一个合法 JSON 对象，不要包含额外说明文字。",
-    "JSON 字段：summary, sceneType, usabilityScore (0-1), overallMood, usable (boolean), skipReason?, segments: [{ startSec, endSec, kind, summary, highlightScore (0-1), keepRecommended (boolean), tags: string[], speechText? }]。",
+    "5. 为每个 segment 额外标注镜头与声音属性，供后期非线性套剪：",
+    "   - sceneCluster: 2-6 字场景/事件聚类短词（如“咖啡店门头”“手冲拉花”“海边漫步”），方便识别多条重拍同场景素材；",
+    "   - shotScale: wide(远景/全景建立) | medium(人物中景/互动) | close(近景表情/动作) | detail(食物/物件微距特写)；",
+    "   - cameraMotion: static(固定机位) | pan(横摇/俯仰) | push(推拉变焦) | walk_pov(移动跟拍/主观视角) | action(快速动势) | shaky(剧烈晃动废片)；",
+    "   - audioRole: highlight_speech(有价值的现场对话/笑声/感叹，必须保留原声) | clean_ambient(自然环境音，可低音量铺底) | noisy_mute(杂乱底噪/风噪/无声，建议静音只配乐)；",
+    "   - hookScore: 0-1，评估该片段单独抽出 1-3 秒作为全片前 3 秒 Cold Open 悬念钩子的冲击力；",
+    "   - suggestedTagText: 可选 2-8 字精炼视觉标签（仅基于真实画面，如“日落海岸”“第一口惊艳”，不确定可省略）。",
+    "6. 如果整条素材完全模糊、严重过曝/黑屏、剧烈晃动或纯误拍，设 usable=false 并填写 skipReason。",
+    "7. 只输出一个合法 JSON 对象，不要包含额外说明文字。",
+    "JSON 字段：summary, sceneType, usabilityScore (0-1), overallMood, usable (boolean), skipReason?, segments: [{ startSec, endSec, kind, summary, highlightScore (0-1), hookScore (0-1), sceneCluster, shotScale, cameraMotion, audioRole, suggestedTagText?, keepRecommended (boolean), tags: string[], speechText? }]。",
   ].join("\n");
 
   const parts: MultimodalInputPart[] = [];
@@ -258,6 +326,12 @@ export function parseMaterialUnderstandingResponse(
       : kind === "filler"
         ? 0.2
         : 0.65;
+    const rawHook = Number(rec.hookScore ?? rec.hook_score);
+    const hookScore = Number.isFinite(rawHook)
+      ? Number(clamp(rawHook, 0, 1).toFixed(4))
+      : kind === "hook"
+        ? Math.max(0.75, highlightScore)
+        : Number((highlightScore * 0.85).toFixed(4));
     const keepRecommended = typeof rec.keepRecommended === "boolean"
       ? rec.keepRecommended
       : typeof rec.keep_recommended === "boolean"
@@ -267,6 +341,20 @@ export function parseMaterialUnderstandingResponse(
       ? [...new Set(rec.tags.map((tag) => String(tag || "").trim()).filter(Boolean))].slice(0, 8)
       : [];
     const speechText = String(rec.speechText ?? rec.speech_text ?? "").trim() || undefined;
+    const overlappingTranscript = !speechText && (video.transcriptSegments || []).some(
+      (t) => t.startSec < endSec && t.endSec > startSec && Boolean(t.text?.trim()),
+    );
+    const sceneCluster = String(rec.sceneCluster ?? rec.scene_cluster ?? "").trim().slice(0, 16) || undefined;
+    const shotScale = normalizeShotScale(rec.shotScale ?? rec.shot_scale);
+    const cameraMotion = normalizeCameraMotion(rec.cameraMotion ?? rec.camera_motion);
+    const audioRole = normalizeAudioRole(
+      rec.audioRole ?? rec.audio_role,
+      kind,
+      Boolean(speechText) || overlappingTranscript,
+    );
+    const suggestedTagText = String(rec.suggestedTagText ?? rec.suggested_tag_text ?? "")
+      .trim()
+      .slice(0, 12) || undefined;
 
     parsedSegments.push({
       videoId: video.videoId,
@@ -275,9 +363,15 @@ export function parseMaterialUnderstandingResponse(
       kind,
       summary: segSummary,
       highlightScore,
+      hookScore,
       keepRecommended,
       tags,
+      audioRole,
       ...(speechText ? { speechText } : {}),
+      ...(sceneCluster ? { sceneCluster } : {}),
+      ...(shotScale ? { shotScale } : {}),
+      ...(cameraMotion ? { cameraMotion } : {}),
+      ...(suggestedTagText ? { suggestedTagText } : {}),
     });
   }
 
@@ -296,8 +390,10 @@ export function parseMaterialUnderstandingResponse(
       kind: combinedSpeech ? "dialogue" : "action",
       summary,
       highlightScore: usabilityScore,
+      hookScore: Number((usabilityScore * 0.85).toFixed(4)),
       keepRecommended: true,
       tags: [],
+      audioRole: combinedSpeech ? "highlight_speech" : "clean_ambient",
       ...(combinedSpeech ? { speechText: combinedSpeech } : {}),
     });
   }
@@ -378,7 +474,7 @@ export async function analyzeSingleMaterial(
     systemText: prompt.systemText,
     parts: prompt.parts,
     temperature: options.temperature ?? 0.2,
-    maxTokens: options.maxTokens ?? 2048,
+    maxTokens: options.maxTokens ?? 2560,
     responseFormat: { type: "json_object" },
     ...(client.capabilities.supportsThinkingControl
       ? { enableThinking: options.enableThinking ?? false }
@@ -471,7 +567,8 @@ export async function analyzeMaterialsBatch(
   return {
     materials: results,
     usage: totalUsage,
-    cacheHits,
+    cacheHits:
+      cacheHits,
     durationMs: Date.now() - startedAt,
   };
 }

@@ -584,11 +584,88 @@ export function collectMissingShots(steps: StudioStep[]): string[] {
     .filter((value): value is string => Boolean(value));
 }
 
+const TECHNIQUE_BADGE_LABELS: Record<string, string> = {
+  cold_open: "高光开场",
+  punch_in: "跳切放大 1.14x",
+  ken_burns_in: "缓慢推镜",
+  ken_burns_out: "缓慢拉远",
+  broll_cutaway: "空镜切入",
+  beat_cut: "鼓点卡点",
+  speed_montage: "加速蒙太奇",
+  chapter_open: "章节引入",
+};
+
+const TRANSITION_BADGE_LABELS: Record<string, string> = {
+  dissolve: "叠化",
+  fade: "渐隐",
+  slide: "横滑",
+  flash_white: "闪白",
+  zoom_in: "推进",
+  whip_pan: "甩镜",
+  film_burn: "胶片闪光",
+  glitch: "故障切",
+};
+
+export function describeClipCraftBadges(
+  plan: EditPlan | null | undefined,
+  clipIndex: number,
+): string[] {
+  if (!plan) return [];
+  const primary = plan.tracks.find(
+    (track) => track.kind === "video" && track.role !== "broll",
+  );
+  if (!primary || primary.kind !== "video") return [];
+  const clip = primary.items[clipIndex];
+  if (!clip) return [];
+
+  const badges: string[] = [];
+  if (clip.technique && TECHNIQUE_BADGE_LABELS[clip.technique]) {
+    badges.push(TECHNIQUE_BADGE_LABELS[clip.technique]);
+  } else if (clip.motionKeyframes && clip.motionKeyframes.length >= 2) {
+    const delta =
+      clip.motionKeyframes[clip.motionKeyframes.length - 1].scale -
+      clip.motionKeyframes[0].scale;
+    badges.push(delta >= 0 ? "缓慢推镜" : "缓慢拉远");
+  }
+
+  if (clip.speed && Math.abs(clip.speed - 1) >= 0.08) {
+    badges.push(`${clip.speed.toFixed(2).replace(/\.?0+$/, "")}x`);
+  }
+
+  const incoming = plan.transitions.find(
+    (item) => item.toClipId === clip.id && item.type !== "cut",
+  );
+  if (incoming && TRANSITION_BADGE_LABELS[incoming.type]) {
+    badges.push(`转场 · ${TRANSITION_BADGE_LABELS[incoming.type]}`);
+  }
+
+  const clipEndUs =
+    clip.timelineInUs + Math.round((clip.sourceOutUs - clip.sourceInUs) / clip.speed);
+  const brollClips = plan.tracks
+    .filter((track) => track.kind === "video" && track.role === "broll")
+    .flatMap((track) => (track.kind === "video" ? track.items : []));
+  const hasBroll = brollClips.some((broll) => {
+    const brollEndUs =
+      broll.timelineInUs + Math.round((broll.sourceOutUs - broll.sourceInUs) / broll.speed);
+    return (
+      broll.anchorClipId === clip.id ||
+      (broll.timelineInUs < clipEndUs && brollEndUs > clip.timelineInUs)
+    );
+  });
+  if (hasBroll) {
+    badges.push("空镜覆盖");
+  }
+
+  return badges;
+}
+
 export function editPlanToStudioSteps(
   plan: EditPlan,
   assets: Video[],
 ): StudioStep[] {
-  const videoTrack = plan.tracks.find((track) => track.kind === "video");
+  const videoTrack = plan.tracks.find(
+    (track) => track.kind === "video" && track.role !== "broll",
+  );
   if (!videoTrack || videoTrack.kind !== "video") return [];
   const captionTrack = plan.tracks.find((track) => track.kind === "caption");
   const durationWarning = plan.validation.warnings

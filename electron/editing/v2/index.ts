@@ -1,4 +1,7 @@
 export * from "./types";
+export * from "./duration-recommender";
+export * from "./playbook-compiler";
+export * from "./craft-engine";
 export * from "./media-packager";
 export * from "./material-analyzer";
 export * from "./freeform-planner";

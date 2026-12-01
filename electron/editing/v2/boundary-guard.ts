@@ -16,11 +16,18 @@ import {
   speechSafeCutBoundaries,
 } from "../speech-boundaries";
 import type { PlannerVoiceover } from "../vlog-planner";
+import {
+  applyPreCompileCraftRules,
+  enrichCompiledPlanWithCraft,
+} from "./craft-engine";
 import type {
   BoundaryGuardAdjustment,
   BoundaryGuardResult,
+  EditingPlaybook,
   FreeformRoughCutDraft,
   GuardedClip,
+  MaterialUnderstanding,
+  PreparedBgmContext,
   RoughCutSourceVideo,
   StoryStructure,
 } from "./types";
@@ -40,6 +47,9 @@ export type BoundaryGuardOptions = {
   plannerProvider?: string;
   plannerModel?: string;
   storyStructure?: StoryStructure;
+  materials?: MaterialUnderstanding[];
+  playbook?: EditingPlaybook;
+  bgm?: PreparedBgmContext;
   maxSnapWindowSec?: number;
   maxMergeGapSec?: number;
   minClipDurationSec?: number;
@@ -96,10 +106,6 @@ function collectSafeStartBoundaries(
     .sort((a, b) => a - b);
 }
 
-/**
- * Gently snaps a clip's [startUs, endUs] out of mid-word or mid-utterance cuts
- * using word/segment timings within ±maxSnapWindowUs without overriding model intent.
- */
 export function snapRangeToSpeechBoundaries(input: {
   startUs: number;
   endUs: number;
@@ -123,10 +129,8 @@ export function snapRangeToSpeechBoundaries(input: {
 
   const safePoints = collectSafeStartBoundaries(subtitles, videoDurationUs);
 
-  // Snap start boundary if cutting inside a word or utterance
   const startBoundary = classifySpeechBoundary(subtitles, startUs);
   if (startBoundary.status !== "safe") {
-    // Prefer snapping backward to start of interrupted word/utterance (don't chop first syllable)
     const backwardCandidates = safePoints.filter(
       (pt) => pt < startUs && startUs - pt <= maxSnapWindowUs && endUs - pt >= minClipDurationUs,
     );
@@ -135,7 +139,6 @@ export function snapRangeToSpeechBoundaries(input: {
       startUs = backward;
       snappedStart = true;
     } else {
-      // Otherwise try snapping forward within window
       const forward = safePoints.find(
         (pt) => pt > startUs && pt - startUs <= maxSnapWindowUs && endUs - pt >= minClipDurationUs,
       );
@@ -146,10 +149,8 @@ export function snapRangeToSpeechBoundaries(input: {
     }
   }
 
-  // Snap end boundary if cutting inside a word or utterance
   const endBoundary = classifySpeechBoundary(subtitles, endUs);
   if (endBoundary.status !== "safe") {
-    // Prefer snapping forward to finish the interrupted word/utterance (don't chop last syllable)
     const forward = safePoints.find(
       (pt) => pt > endUs && pt - endUs <= maxSnapWindowUs && pt - startUs >= minClipDurationUs,
     );
@@ -157,7 +158,6 @@ export function snapRangeToSpeechBoundaries(input: {
       endUs = forward;
       snappedEnd = true;
     } else {
-      // Otherwise try snapping backward within window
       const backwardCandidates = safePoints.filter(
         (pt) => pt < endUs && endUs - pt <= maxSnapWindowUs && pt - startUs >= minClipDurationUs,
       );
@@ -172,11 +172,6 @@ export function snapRangeToSpeechBoundaries(input: {
   return { startUs, endUs, snappedStart, snappedEnd };
 }
 
-/**
- * Merges consecutive clips from the same source video when they share speed/volume,
- * use a hard cut between them, and are separated by a tiny gap (<= maxMergeGapUs)
- * or slightly overlap after boundary snapping.
- */
 export function mergeAdjacentSameSourceClips(
   clips: GuardedClip[],
   maxMergeGapUs: number,
@@ -240,6 +235,7 @@ export function applyBoundaryGuardAndCompile(
 ): BoundaryGuardResult {
   const sourceByVideoId = new Map(sources.map((s) => [s.videoId, s]));
   const shotByVideoId = new Map<string, Shot>();
+  const shotIdByVideoId = new Map<string, string>();
   const subtitlesByVideoId = new Map<string, VideoClipSubtitleEvidence[]>();
   const validationShots = new Map<string, ShotValidationSource>();
 
@@ -247,6 +243,7 @@ export function applyBoundaryGuardAndCompile(
     const syntheticShot = buildSyntheticShot(video);
     const subtitles = shotSubtitleEvidence(syntheticShot);
     shotByVideoId.set(video.videoId, syntheticShot);
+    shotIdByVideoId.set(video.videoId, syntheticShot.id);
     subtitlesByVideoId.set(video.videoId, subtitles);
     validationShots.set(syntheticShot.id, {
       shotId: syntheticShot.id,
@@ -273,7 +270,6 @@ export function applyBoundaryGuardAndCompile(
 
   const adjustments: BoundaryGuardAdjustment[] = [];
   const preMergeClips: GuardedClip[] = [];
-  // Track original draft clip index -> preMergeClips index for voiceovers mapping
   const draftToPreMergeIndex = new Map<number, number>();
 
   for (const [index, sel] of draft.selections.entries()) {
@@ -367,6 +363,7 @@ export function applyBoundaryGuardAndCompile(
       ...(sel.segmentId ? { segmentId: sel.segmentId } : {}),
       transition,
       ...(transitionDurationUs != null ? { transitionDurationUs } : {}),
+      ...(sel.technique ? { technique: sel.technique } : {}),
       speed: sel.speed != null && Number.isFinite(sel.speed) && sel.speed > 0 ? sel.speed : 1,
       volume: sel.volume != null && Number.isFinite(sel.volume) && sel.volume >= 0 ? sel.volume : 1,
       confidence: sel.confidence != null && Number.isFinite(sel.confidence)
@@ -375,14 +372,30 @@ export function applyBoundaryGuardAndCompile(
       ...(sel.emotion ? { emotion: sel.emotion } : {}),
       ...(sel.captionText ? { captionText: sel.captionText } : {}),
       ...(sel.voiceover ? { voiceover: sel.voiceover } : {}),
+      ...(sel.overlayTitle ? { overlayTitle: sel.overlayTitle } : {}),
+      ...(sel.overlayCapsule ? { overlayCapsule: sel.overlayCapsule } : {}),
+      ...(sel.overlayPunch ? { overlayPunch: sel.overlayPunch } : {}),
+      ...(sel.brollOverlays ? { brollOverlays: sel.brollOverlays } : {}),
     });
   }
 
   const mergeResult = mergeAdjacentSameSourceClips(preMergeClips, maxMergeGapUs);
   adjustments.push(...mergeResult.adjustments);
-  const guardedClips = mergeResult.merged;
 
-  // Build compiler inputs (unique candidateId per clip, soft target duration mode)
+  // Apply deterministic Vlog craft rules (duration convergence, beat snap, punch-in, Ken Burns, audio mix)
+  const craftPreResult = applyPreCompileCraftRules({
+    clips: mergeResult.merged,
+    materials: options.materials || [],
+    sourcesById: sourceByVideoId,
+    subtitlesByVideoId,
+    targetDurationSec: options.targetDurationSec,
+    playbook: options.playbook,
+    bgm: options.bgm,
+    minClipDurationUs,
+  });
+  adjustments.push(...craftPreResult.adjustments);
+  const guardedClips = craftPreResult.clips;
+
   const usedCandidateIds = new Set<string>();
   const shotSources: EditPlanShotSource[] = [];
   const plannerSelections: PlannerCandidateSelection[] = [];
@@ -417,14 +430,19 @@ export function applyBoundaryGuardAndCompile(
       intent: clip.intent,
       confidence: clip.confidence,
       transition: clip.transition,
+      ...(clip.jianyingTransitionName
+        ? { jianyingTransitionName: clip.jianyingTransitionName }
+        : {}),
       ...(clip.transitionDurationUs != null ? { transitionDurationUs: clip.transitionDurationUs } : {}),
+      ...(clip.technique ? { technique: String(clip.technique) } : {}),
+      ...(clip.motionKeyframes?.length ? { motionKeyframes: clip.motionKeyframes } : {}),
+      ...(clip.entryAnimation ? { entryAnimation: clip.entryAnimation } : {}),
       speed: clip.speed,
       volume: clip.volume,
       ...(clip.emotion ? { emotion: clip.emotion } : {}),
     });
   }
 
-  // Collect voiceovers anchored strictly to non-last clips
   const voiceovers: PlannerVoiceover[] = [];
   if (guardedClips.length >= 2) {
     const maxAnchorIdx = guardedClips.length - 2;
@@ -483,6 +501,9 @@ export function applyBoundaryGuardAndCompile(
     canvas,
     goal: options.goal,
     generatedAt: options.generatedAt ?? Date.now(),
+    ...(options.playbook?.methodologyIds?.length
+      ? { methodologyIds: options.playbook.methodologyIds }
+      : {}),
     ...(options.plannerProvider ? { plannerProvider: options.plannerProvider } : {}),
     ...(options.plannerModel ? { plannerModel: options.plannerModel } : {}),
     ...(storyOutline ? { storyOutline } : {}),
@@ -490,7 +511,6 @@ export function applyBoundaryGuardAndCompile(
     ...(options.sourceExists ? { sourceExists: options.sourceExists } : {}),
   });
 
-  // Record any transition fallback adjustments reported by compiler
   for (const warning of plan.validation.warnings) {
     if (warning.code === "TRANSITION_FALLBACK_TO_CUT") {
       adjustments.push({
@@ -502,8 +522,7 @@ export function applyBoundaryGuardAndCompile(
     }
   }
 
-  // Inject model-authored captionText cues on clips that have no ASR subtitles
-  const videoTrack = plan.tracks.find((t) => t.kind === "video");
+  const videoTrack = plan.tracks.find((t) => t.kind === "video" && t.role !== "broll");
   let needsRevalidation = false;
 
   if (videoTrack?.kind === "video") {
@@ -541,8 +560,27 @@ export function applyBoundaryGuardAndCompile(
     }
   }
 
-  // If no targetDurationSec was specified, align targetDurationUs with actualDurationUs
-  // so the plan doesn't emit a spurious TARGET_DURATION_MISS warning.
+  // Post-compile multi-track craft enrichment (Overlays, B-roll V2 track, BGM + speech ducking, Scene Effects)
+  const postCraft = enrichCompiledPlanWithCraft({
+    plan,
+    guardedClips,
+    sourcesById: sourceByVideoId,
+    shotIdByVideoId,
+    storyStructure: options.storyStructure,
+    playbook: options.playbook,
+    bgm: options.bgm,
+  });
+  plan = postCraft.plan;
+  if (
+    postCraft.adjustments.length > 0 ||
+    options.playbook ||
+    options.bgm ||
+    options.storyStructure
+  ) {
+    adjustments.push(...postCraft.adjustments);
+    needsRevalidation = true;
+  }
+
   if (explicitTargetUs == null && plan.actualDurationUs > 0 && plan.targetDurationUs !== plan.actualDurationUs) {
     plan.targetDurationUs = plan.actualDurationUs;
     needsRevalidation = true;

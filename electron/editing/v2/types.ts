@@ -1,16 +1,18 @@
 import type {
+  AudioBeatAnalysis,
   ClipEmotion,
+  ClipTechnique,
   EditPlan,
   EditTransition,
+  EditTransitionType,
+  MotionKeyframe,
+  PackagingDensity,
+  PacingDensity,
   PersonAppearance,
   ShotTranscriptSegment,
   SpeakerTrack,
 } from "../../../src/types";
 
-/**
- * Structurally compatible with `electron/providers/types.ts` without introducing
- * circular dependencies between `electron/editing/v2` and `electron/providers`.
- */
 export type MultimodalInputPart =
   | { type: "text"; text: string }
   | { type: "image_url"; url: string; detail?: "low" | "high" | "auto" }
@@ -154,6 +156,21 @@ export type NaturalSegmentKind =
   | "ending"
   | "filler";
 
+export type ShotScaleKind = "wide" | "medium" | "close" | "detail";
+
+export type CameraMotionKind =
+  | "static"
+  | "pan"
+  | "push"
+  | "walk_pov"
+  | "action"
+  | "shaky";
+
+export type SegmentAudioRole =
+  | "highlight_speech"
+  | "clean_ambient"
+  | "noisy_mute";
+
 export type NaturalSegment = {
   segmentId: string;
   videoId: string;
@@ -165,6 +182,12 @@ export type NaturalSegment = {
   keepRecommended: boolean;
   tags: string[];
   speechText?: string;
+  sceneCluster?: string;
+  shotScale?: ShotScaleKind;
+  cameraMotion?: CameraMotionKind;
+  audioRole?: SegmentAudioRole;
+  hookScore?: number;
+  suggestedTagText?: string;
 };
 
 export type MaterialUnderstanding = {
@@ -186,12 +209,37 @@ export type MaterialUnderstanding = {
   analyzedAt: number;
 };
 
+export type NarrativeSkeleton =
+  | "cold_open_flashback"
+  | "climax_first"
+  | "mood_montage"
+  | "chaptered_daylog";
+
+export type EditingPlaybook = {
+  methodologyIds: string[];
+  methodologySourceLabels: string[];
+  targetPlatform?: string;
+  stylePreset: string;
+  packagingDensity: PackagingDensity;
+  pacingDensity: PacingDensity;
+  targetAslSec: number;
+  preferredSkeleton: NarrativeSkeleton | "auto";
+  hookRule: string;
+  structureRule: string;
+  pacingRule: string;
+  visualRule: string;
+  methodologyItems: string[];
+};
+
 export type StoryChapterPlan = {
   chapterId: string;
   title: string;
   purpose: string;
   selectedVideoIds: string[];
   selectedSegmentIds: string[];
+  targetDurationSec?: number;
+  pacing?: "fast" | "medium" | "slow";
+  capsuleLabel?: string;
 };
 
 export type DroppedMaterialDecision = {
@@ -201,12 +249,22 @@ export type DroppedMaterialDecision = {
 
 export type StoryStructure = {
   narrativeArc: string;
+  narrativeSkeleton?: NarrativeSkeleton;
+  openingTitle?: string;
   theme?: string;
   pacingStyle?: string;
   chapters: StoryChapterPlan[];
   selectedVideoIds: string[];
   selectedSegmentIds: string[];
   droppedMaterials: DroppedMaterialDecision[];
+};
+
+export type BrollOverlaySpec = {
+  videoId: string;
+  startSec: number;
+  endSec: number;
+  offsetSec: number;
+  intent?: string;
 };
 
 export type FreeformClipSelection = {
@@ -216,14 +274,19 @@ export type FreeformClipSelection = {
   intent: string;
   chapterId?: string;
   segmentId?: string;
-  transition?: "cut" | "dissolve" | "fade";
+  transition?: EditTransitionType;
   transitionDurationSec?: number;
+  technique?: ClipTechnique | string;
   speed?: number;
   volume?: number;
   confidence?: number;
   emotion?: ClipEmotion;
   captionText?: string;
   voiceover?: string;
+  overlayTitle?: string;
+  overlayCapsule?: string;
+  overlayPunch?: string;
+  brollOverlays?: BrollOverlaySpec[];
 };
 
 export type FreeformRoughCutDraft = {
@@ -243,7 +306,13 @@ export type BoundaryGuardAdjustmentKind =
   | "merged_adjacent"
   | "dropped_invalid"
   | "transition_clamped"
-  | "transition_fallback_cut";
+  | "transition_fallback_cut"
+  | "beat_snapped"
+  | "punch_in_applied"
+  | "ken_burns_applied"
+  | "duration_budget_trimmed"
+  | "audio_mix_balanced"
+  | "broll_overlay_compiled";
 
 export type BoundaryGuardAdjustment = {
   clipIndex: number;
@@ -259,14 +328,30 @@ export type GuardedClip = {
   intent: string;
   chapterId?: string;
   segmentId?: string;
-  transition: "cut" | "dissolve" | "fade";
+  transition: EditTransitionType;
+  jianyingTransitionName?: string;
   transitionDurationUs?: number;
+  technique?: ClipTechnique | string;
+  motionKeyframes?: MotionKeyframe[];
+  entryAnimation?: string;
   speed: number;
   volume: number;
   confidence: number;
   emotion?: ClipEmotion;
   captionText?: string;
   voiceover?: string;
+  overlayTitle?: string;
+  overlayCapsule?: string;
+  overlayPunch?: string;
+  brollOverlays?: BrollOverlaySpec[];
+};
+
+export type PreparedBgmContext = {
+  sourcePath: string;
+  label: string;
+  builtinTrackId?: string;
+  durationSec?: number;
+  beatAnalysis?: AudioBeatAnalysis;
 };
 
 export type BoundaryGuardResult = {

@@ -31,6 +31,10 @@ import type {
   UsefulRetentionMetrics,
   VlogReviewReport,
   OverlayTemplateDefinition,
+  BuiltinMusicTrack,
+  PackagingDensity,
+  PacingDensity,
+  RoughCutMusicSelection,
   LocalFitLevel,
   MachineSpecs,
   Methodology,
@@ -725,6 +729,10 @@ declare global {
         executionTier?: ExecutionTier;
         stylePreset?: string;
         extraInstructions?: string;
+        targetPlatform?: string;
+        packagingDensity?: PackagingDensity;
+        pacingDensity?: PacingDensity;
+        musicSelection?: RoughCutMusicSelection;
       }) => Promise<{
         ok: true;
         plan: EditPlan;
@@ -920,6 +928,24 @@ declare global {
         clipId: string;
         limit?: number;
       }) => Promise<EditReplacementCandidate[]>;
+      listBuiltinMusic: () => Promise<BuiltinMusicTrack[]>;
+      ensureBuiltinMusic: (trackId: string) => Promise<{
+        ok: true;
+        track: BuiltinMusicTrack;
+        filePath: string;
+        mediaUrl: string;
+      }>;
+      openAudioFile: () => Promise<
+        | { cancelled: true }
+        | {
+          cancelled: false;
+          filePath: string;
+          label: string;
+          mediaUrl: string;
+          bpm?: number;
+          durationSec?: number;
+        }
+      >;
 
       // 后台拉取
       startAccountFetch: (payload: { accountId: string; url: string; range: AccountFetchRange; name?: string }) => Promise<{ ok: true; accepted: boolean; reason?: string; taskId?: string; status?: QueueTaskStatus }>;

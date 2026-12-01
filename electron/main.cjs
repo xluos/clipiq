@@ -9640,7 +9640,7 @@ app.whenReady().then(async () => {
     redactSensitiveText,
     redactSensitiveValue,
   });
-  registerRoughCutV2ProviderHandlers({ ipcMain });
+  registerRoughCutV2ProviderHandlers({ ipcMain, getUserDataPath: () => app.getPath("userData"), dialog, commandPath });
   registerWindowHandlers({
     ipcMain,
     getMainWindow: () => mainWindowRef,
@@ -11320,6 +11320,7 @@ app.whenReady().then(async () => {
         getShotRepository,
         getIdentityRepository,
         getEditPlanRepository,
+        getDb,
         readConfig: () => migrateConfigV1ToV2(readConfig()),
         commandPath,
         getVideoDir,

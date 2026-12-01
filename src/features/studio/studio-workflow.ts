@@ -37,7 +37,6 @@ export function deriveStudioWorkflow(input: {
   const durationValid = input.targetDurationSec === undefined
     || (Number.isFinite(input.targetDurationSec) && input.targetDurationSec > 0);
   const briefProblems = [
-    ...(input.goal.trim().length > 0 ? [] : ["填写剪辑目标"]),
     ...(durationValid ? [] : ["设置有效目标时长"]),
   ];
   const briefReady = briefProblems.length === 0;
@@ -67,7 +66,7 @@ export function deriveStudioWorkflow(input: {
   const canGenerate = issues.length === 0;
   const stageReady = [briefReady, assetsReady, input.hasPlan, input.hasExport];
   const firstIncomplete = stageReady.findIndex((ready) => !ready);
-  const labels = ["剪辑目标", "素材", "方案", "精修与导出"] as const;
+  const labels = ["剪辑设定", "素材", "方案", "精修与导出"] as const;
   const ids = ["brief", "assets", "plan", "finish"] as const;
   const stages = ids.map((id, index): StudioWorkflowStage => {
     if (stageReady[index]) return { id, index: index + 1, label: labels[index], status: "complete" };
