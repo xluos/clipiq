@@ -250,6 +250,14 @@ def add_video_tracks(
                 material_cache[source_path] = material
             source_start = positive_int(item.get("sourceInUs"))
             source_duration = positive_int(item.get("sourceOutUs")) - source_start
+            mat_duration = getattr(material, "duration", None)
+            if isinstance(mat_duration, (int, float)) and mat_duration > 0:
+                max_avail = int(mat_duration) - source_start
+                if max_avail <= 0:
+                    warnings.append(f"跳过起始时间超出素材时长的视频片段 {item.get('id', '')}")
+                    continue
+                if source_duration > max_avail:
+                    source_duration = max_avail
             speed = positive_float(item.get("speed"), 1.0)
             target_duration = positive_int(source_duration / speed)
             if source_duration <= 0 or target_duration <= 0:
@@ -331,6 +339,14 @@ def add_audio_tracks(
                 material_cache[source_path] = material
             source_start = positive_int(item.get("sourceInUs"))
             source_duration = positive_int(item.get("sourceOutUs")) - source_start
+            mat_duration = getattr(material, "duration", None)
+            if isinstance(mat_duration, (int, float)) and mat_duration > 0:
+                max_avail = int(mat_duration) - source_start
+                if max_avail <= 0:
+                    warnings.append(f"跳过起始时间超出素材时长的音频片段 {item.get('id', '')}")
+                    continue
+                if source_duration > max_avail:
+                    source_duration = max_avail
             if source_duration <= 0:
                 warnings.append(f"跳过无有效时长的音频片段 {item.get('id', '')}")
                 continue

@@ -439,7 +439,7 @@ export async function planStoryStructure(
     ...(client.capabilities.supportsThinkingControl
       ? { enableThinking: options.enableThinking ?? true }
       : {}),
-    ...(options.timeoutMs != null ? { timeoutMs: options.timeoutMs } : {}),
+    timeoutMs: options.timeoutMs ?? 240_000,
     ...(options.seed != null ? { seed: options.seed } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   });
@@ -756,7 +756,7 @@ export async function planFreeformClips(
     ...(client.capabilities.supportsThinkingControl
       ? { enableThinking: options.enableThinking ?? true }
       : {}),
-    ...(options.timeoutMs != null ? { timeoutMs: options.timeoutMs } : {}),
+    timeoutMs: options.timeoutMs ?? 240_000,
     ...(options.seed != null ? { seed: options.seed } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   });
